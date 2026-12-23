@@ -340,7 +340,7 @@ impl Process {
         // size, begins like the smaller struct and outlives the call.
         unsafe { K32GetProcessMemoryInfo(self.handle(), (&raw mut memory).cast(), size) }
             .as_bool()
-            .then_some(memory.PrivateWorkingSetSize as u64)
+            .then(|| private_part(&memory))?
     }
 
     pub(crate) fn is_running(&self) -> bool {
@@ -381,6 +381,13 @@ unsafe extern "system" fn close_window(window: HWND, pid: LPARAM) -> BOOL {
     true.into()
 }
 
+/// None if Windows only filled a smaller struct, which older versions do without
+/// an error. `cb` is the size of what it filled.
+fn private_part(memory: &PROCESS_MEMORY_COUNTERS_EX2) -> Option<u64> {
+    let is_whole = memory.cb as usize >= size_of_val(memory);
+    is_whole.then_some(memory.PrivateWorkingSetSize as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,6 +397,7 @@ mod tests {
     use std::thread;
     use std::time::SystemTime;
 
+    use windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, GetMessageW, MSG, SW_HIDE, SW_SHOWMINNOACTIVE, ShowWindow,
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
@@ -400,6 +408,19 @@ mod tests {
     const HELPER_MODE: &str = "TANDEM_TEST_HELPER";
     const HELPER_ARGS: [&str; 3] = ["--exact", "processes::tests::helper", "--ignored"];
     const CLOSED_ITSELF: i32 = 7;
+
+    #[test]
+    fn an_older_windows_does_not_tell_the_private_part() {
+        let filled = |size: usize, private| PROCESS_MEMORY_COUNTERS_EX2 {
+            cb: size as u32,
+            PrivateWorkingSetSize: private,
+            ..Default::default()
+        };
+        let whole = size_of::<PROCESS_MEMORY_COUNTERS_EX2>();
+        let older = size_of::<PROCESS_MEMORY_COUNTERS_EX>();
+        assert_eq!(private_part(&filled(whole, 300)), Some(300));
+        assert_eq!(private_part(&filled(older, 0)), None);
+    }
 
     /// A program with a window that these tests may close: this test program,
     /// started again with only `helper` to run.

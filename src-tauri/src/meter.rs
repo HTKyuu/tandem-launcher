@@ -105,7 +105,9 @@ fn answer(questions: &Receiver<Question>, program: &'static str) {
         let mut gauge = Gauge::new(program);
         let mut paced = Paced::default();
         loop {
-            let reading = paced.read(question.asked_at, || gauge.measure(&question.pids));
+            let reading = paced.read(question.asked_at, &RealClock, || {
+                gauge.measure(&question.pids)
+            });
             // Fails only if nobody waits for it anymore.
             let _ = question.answer.send(reading);
             match questions.recv_timeout(CLOSE_AFTER) {
@@ -116,8 +118,27 @@ fn answer(questions: &Receiver<Question>, program: &'static str) {
     }
 }
 
+/// So that tests don't depend on the time.
+trait Clock {
+    fn now(&self) -> Instant;
+    fn sleep(&self, time: Duration);
+}
+
+struct RealClock;
+
+impl Clock for RealClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep(&self, time: Duration) {
+        thread::sleep(time);
+    }
+}
+
 /// Repeats the last reading until it is time for a new one.
 struct Paced<T> {
+    /// With the time at which measuring it started.
     last: Option<(Instant, T)>,
 }
 
@@ -128,18 +149,19 @@ impl<T> Default for Paced<T> {
 }
 
 impl<T: Clone> Paced<T> {
-    fn read(&mut self, asked_at: Instant, measure: impl FnOnce() -> T) -> T {
-        let mut measured_at = asked_at;
-        if let Some((last_at, reading)) = &self.last {
-            let left = EVERY.saturating_sub(asked_at.saturating_duration_since(*last_at));
-            if left > TOO_EARLY {
+    fn read(&mut self, asked_at: Instant, clock: &impl Clock, measure: impl FnOnce() -> T) -> T {
+        if let Some((started_at, reading)) = &self.last {
+            let left =
+                |at: Instant| EVERY.saturating_sub(at.saturating_duration_since(*started_at));
+            if left(asked_at) > TOO_EARLY {
                 return reading.clone();
             }
-            thread::sleep(left);
-            measured_at += left;
+            // Often over by now, if the question had to wait for its turn.
+            clock.sleep(left(clock.now()));
         }
+        let started_at = clock.now();
         let reading = measure();
-        self.last = Some((measured_at, reading.clone()));
+        self.last = Some((started_at, reading.clone()));
         reading
     }
 }
@@ -435,6 +457,7 @@ fn free_to_reserve() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::env;
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Child, Command, Stdio};
@@ -543,13 +566,29 @@ mod tests {
         assert_eq!(time(7, 108, 3600).percent_since(&before, 16), None);
     }
 
+    /// Only goes on when it is told to.
+    struct FakeClock(Cell<Instant>);
+
+    impl Clock for FakeClock {
+        fn now(&self) -> Instant {
+            self.0.get()
+        }
+
+        fn sleep(&self, time: Duration) {
+            self.0.set(self.now() + time);
+        }
+    }
+
     #[test]
     fn two_questions_within_a_second_measure_once() {
         let began = Instant::now();
+        let clock = FakeClock(Cell::new(began));
         let mut paced = Paced::default();
         let mut measured = 0;
         let mut ask = |after| {
-            paced.read(began + Duration::from_millis(after), || {
+            let asked_at = began + Duration::from_millis(after);
+            clock.0.set(asked_at);
+            paced.read(asked_at, &clock, || {
                 measured += 1;
                 measured
             })
@@ -563,6 +602,25 @@ mod tests {
         assert_eq!(ask(1800), 2);
         assert_eq!(ask(2000), 3);
         assert_eq!(ask(7000), 4);
+    }
+
+    #[test]
+    fn a_slow_reading_brings_the_next_ones_no_closer() {
+        let began = Instant::now();
+        let clock = FakeClock(Cell::new(began));
+        let mut paced = Paced::default();
+        let mut starts = Vec::new();
+        // When it was asked, and how long measuring would take, in milliseconds.
+        for (asked, takes) in [(0, 2000), (1100, 3), (2150, 3), (2950, 3)] {
+            let asked_at = began + Duration::from_millis(asked);
+            // Its turn comes once the one before is answered.
+            clock.0.set(clock.now().max(asked_at));
+            paced.read(asked_at, &clock, || {
+                starts.push(clock.now().duration_since(began).as_millis());
+                clock.sleep(Duration::from_millis(takes));
+            });
+        }
+        assert_eq!(starts, [0, 2000, 3000]);
     }
 
     #[test]
