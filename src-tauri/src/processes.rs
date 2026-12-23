@@ -115,22 +115,30 @@ fn list(name: &str) -> Option<Vec<u32>> {
 /// Start one at a time: two at once could both get the same process id.
 pub async fn start(link: &Secret, use_fishstrap: bool) -> Result<Opened, StartError> {
     let local = env::var_os("LOCALAPPDATA").ok_or(StartError::NotInstalled)?;
-    // Without this list an open client would be taken for the new one.
-    let old = first_list(|| list(ROBLOX), START_WAITS).await?;
-
     let link = link.clone();
-    let spawning = spawn_blocking(move || {
-        commands(Path::new(&local), &link, use_fishstrap)
-            .iter_mut()
-            .find_map(|command| command.spawn().ok().map(|_| is_roblox(command)))
-    });
-    let directly = spawning
-        .await
-        .ok()
-        .flatten()
-        .ok_or(StartError::NotInstalled)?;
-    let pid = wait_for_new(old, || list(ROBLOX), START_WAITS).await?;
+    let open = async move {
+        let spawning = spawn_blocking(move || {
+            commands(Path::new(&local), &link, use_fishstrap)
+                .iter_mut()
+                .find_map(|command| command.spawn().ok().map(|_| is_roblox(command)))
+        });
+        spawning.await.ok().flatten()
+    };
+    let (pid, directly) = new_after(|| list(ROBLOX), open).await?;
     Ok(Opened { pid, directly })
+}
+
+/// The new process there is after `open`, and what that gave. Every process
+/// from before counts as old, also one that an earlier start gave up on.
+async fn new_after<T>(
+    list: impl Fn() -> Option<Vec<u32>>,
+    open: impl Future<Output = Option<T>>,
+) -> Result<(u32, T), StartError> {
+    // Without this list an open client would be taken for the new one.
+    let old = first_list(&list, START_WAITS).await?;
+    let opened = open.await.ok_or(StartError::NotInstalled)?;
+    let pid = wait_for_new(old, list, START_WAITS).await?;
+    Ok((pid, opened))
 }
 
 /// The processes there are before the start.
@@ -572,6 +580,41 @@ mod tests {
         assert_eq!(found, Ok(3));
         assert!(after >= Duration::from_secs(62), "{after:?}");
         assert!(after < Duration::from_secs(63), "{after:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_came_late_counts_as_old() {
+        // The first start gives up, and its client 2 comes 5 seconds later.
+        let started = Instant::now();
+        let list = || {
+            Some(match started.elapsed().as_secs() {
+                0..125 => vec![1],
+                125..140 => vec![1, 2],
+                _ => vec![1, 2, 3],
+            })
+        };
+        let found = new_after(list, async { Some(()) }).await;
+        assert_eq!(found, Err(StartError::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(125));
+
+        sleep(Duration::from_secs(10)).await;
+        let found = new_after(list, async { Some("opened") }).await;
+
+        assert_eq!(found, Ok((3, "opened")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_comes_while_opening_is_new() {
+        let started = Instant::now();
+        let list = || Some(vec![1, 2][..1 + started.elapsed().as_secs().min(1) as usize].to_vec());
+        let open = async {
+            sleep(Duration::from_secs(2)).await;
+            Some(())
+        };
+
+        assert_eq!(new_after(list, open).await, Ok((2, ())));
+        let failed = new_after(list, async { None::<()> }).await;
+        assert_eq!(failed, Err(StartError::NotInstalled));
     }
 
     #[tokio::test(start_paused = true)]

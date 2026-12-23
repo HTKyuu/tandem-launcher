@@ -5,6 +5,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 use std::{env, fs, io, thread};
@@ -170,6 +171,8 @@ struct Inner<W> {
     folder: PathBuf,
     /// See `Turn`.
     turn: Arc<tokio::sync::Mutex<HashSet<PathBuf>>>,
+    /// Counts the clients that didn't come in time.
+    timeouts: AtomicU64,
     /// By the process id in their `Started`. It keeps naming the client when an
     /// update replaced it by another one.
     clients: Mutex<HashMap<u32, Client>>,
@@ -228,6 +231,7 @@ impl<W> RobloxStarter<W> {
                 system,
                 folder,
                 turn: Arc::default(),
+                timeouts: AtomicU64::new(0),
                 clients: Mutex::default(),
             }),
         }
@@ -236,7 +240,13 @@ impl<W> RobloxStarter<W> {
 
 impl<W: System + 'static> Starter for RobloxStarter<W> {
     async fn start(&self, user_id: u64, target: &Target) -> Result<Started, PlayError> {
+        let timeouts = self.inner.timeouts.load(Ordering::SeqCst);
         let turn = self.inner.turn.clone().lock_owned().await;
+        if self.inner.timeouts.load(Ordering::SeqCst) != timeouts {
+            // That client could still come and be taken for this one. The one
+            // who started it may have cancelled, so it isn't told otherwise.
+            return Err(PlayError::TimedOut);
+        }
         let (answer, result) = oneshot::channel();
         let (accept, accepted) = oneshot::channel();
         // On its own, so that cancelling this breaks nothing off halfway.
@@ -255,6 +265,12 @@ impl<W: System + 'static> Starter for RobloxStarter<W> {
 impl<W> Inner<W> {
     fn clients(&self) -> MutexGuard<'_, HashMap<u32, Client>> {
         self.clients.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes that a client may still come that nobody waits for anymore.
+    fn timed_out(&self) -> PlayError {
+        self.timeouts.fetch_add(1, Ordering::SeqCst);
+        PlayError::TimedOut
     }
 
     fn is_closing(&self, name: u32) -> bool {
@@ -312,7 +328,7 @@ impl<W: System + 'static> Inner<W> {
 
         let mut turn = Some(turn);
         let mut again = false;
-        loop {
+        let result = loop {
             let known = self.system.clients().await;
             let progress = self.watch(&client, &mut turn, &events).await;
             self.set_client(name, None);
@@ -326,17 +342,20 @@ impl<W: System + 'static> Inner<W> {
                 new_version: false,
             };
             let ended_at = SystemTime::now();
-            let Some(known) = known else { break };
             if !self.was_update(name, end, client.since).await {
-                break;
+                break Ok(());
             }
             if progress == Progress::Joining {
                 // Nothing comes of that join anymore.
                 let _ = events.send(LogEvent::Left).await;
             }
             // Also if it is being closed: the update may still open a client.
-            client = match self.wait_for_update(known, &mut turn).await {
-                None => break,
+            let next = match known {
+                Some(known) => self.wait_for_update(known, &mut turn).await,
+                None => None,
+            };
+            client = match next {
+                None => break Err(self.timed_out()),
                 Some(Next::Use(pid)) => Found {
                     pid,
                     directly: false,
@@ -347,7 +366,8 @@ impl<W: System + 'static> Inner<W> {
                     let closing = || self.is_closing(name);
                     match self.open(user_id, &target, closing).await {
                         Ok(Some(client)) => client,
-                        _ => break,
+                        Ok(None) => break Ok(()),
+                        Err(error) => break Err(error),
                     }
                 }
             };
@@ -355,9 +375,9 @@ impl<W: System + 'static> Inner<W> {
             if self.set_client(name, Some(client.pid)) {
                 self.system.close(client.pid).await;
             }
-        }
+        };
         self.clients().remove(&name);
-        let _ = ended.send(());
+        let _ = ended.send(result);
     }
 
     async fn close(&self, name: u32) {
@@ -389,7 +409,7 @@ impl<W: System + 'static> Inner<W> {
         let since = SystemTime::now();
         let opened = self.system.open(&link).await.map_err(|error| match error {
             StartError::NotInstalled => PlayError::NotInstalled,
-            StartError::TimedOut => PlayError::TimedOut,
+            StartError::TimedOut => self.timed_out(),
         })?;
         Ok(Some(Found {
             pid: opened.pid,
@@ -610,6 +630,9 @@ mod tests {
         clients: Vec<u32>,
         next_pid: u32,
         installer_runs: bool,
+        list_fails: bool,
+        ticket_error: Option<PlayError>,
+        times_out: bool,
         tickets: usize,
         ticket_takes: Duration,
         /// When a client was opened, in seconds.
@@ -653,6 +676,9 @@ mod tests {
             let takes = self.world().ticket_takes;
             sleep(takes).await;
             let mut world = self.world();
+            if let Some(error) = world.ticket_error {
+                return Err(error);
+            }
             world.tickets += 1;
             Ok(Secret::new(format!("ticket-{}", world.tickets)))
         }
@@ -668,6 +694,11 @@ mod tests {
                 assert!(link.expose().contains(&ticket));
                 let after = world.began.elapsed().as_secs();
                 world.opened.push(after);
+            }
+            if self.world().times_out {
+                sleep(120 * SECOND).await;
+                self.world().opening = false;
+                return Err(StartError::TimedOut);
             }
             let pid = self.appear();
             sleep(2 * SECOND).await;
@@ -692,7 +723,8 @@ mod tests {
         }
 
         async fn clients(&self) -> Option<Vec<u32>> {
-            Some(self.world().clients.clone())
+            let world = self.world();
+            (!world.list_fails).then(|| world.clients.clone())
         }
 
         async fn installer_runs(&self) -> Option<bool> {
@@ -711,6 +743,9 @@ mod tests {
             clients: vec![1],
             next_pid: 2,
             installer_runs: false,
+            list_fails: false,
+            ticket_error: None,
+            times_out: false,
             tickets: 0,
             ticket_takes: Duration::ZERO,
             opened: Vec::new(),
@@ -751,7 +786,7 @@ mod tests {
         // Its end is told, and one that was opened by Fishstrap stays closed.
         fake.world().installer_runs = true;
         fake.end(a.pid);
-        a.ended.await.unwrap();
+        a.ended.await.unwrap().unwrap();
         assert!(!is_over(&mut b));
         assert_eq!(fake.world().opened.len(), 2);
     }
@@ -841,6 +876,59 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_failed_start_after_an_update_is_told() {
+        for error in [PlayError::LoginExpired, PlayError::TimedOut] {
+            let (starter, fake) = starter(true);
+            let started = start_outdated(&starter, &fake).await;
+            sleep(SECOND).await;
+            {
+                let mut world = fake.world();
+                world.installer_runs = false;
+                match error {
+                    PlayError::TimedOut => world.times_out = true,
+                    _ => world.ticket_error = Some(error),
+                }
+            }
+
+            assert_eq!(started.ended.await.unwrap(), Err(error));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn if_windows_cannot_tell_who_came_back_it_fails_in_the_end() {
+        let (starter, fake) = starter(true);
+        let started = start_outdated(&starter, &fake).await;
+        sleep(SECOND).await;
+        fake.world().list_fails = true;
+
+        // Its client may be there without being seen, so the next one can't
+        // start now either.
+        let target = place();
+        let (ended, waiting) = tokio::join!(started.ended, starter.start(2, &target));
+
+        assert_eq!(ended.unwrap(), Err(PlayError::TimedOut));
+        assert_eq!(waiting.unwrap_err(), PlayError::TimedOut);
+        assert_eq!(fake.world().opened, [0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_also_fails_the_starts_that_wait() {
+        let (starter, fake) = starter(false);
+        fake.world().times_out = true;
+        let target = place();
+        let start = tokio::time::timeout(SECOND, starter.start(1, &target));
+        assert!(start.await.is_err());
+
+        // The cancelled client may still open while this one would start.
+        let waiting = starter.start(2, &target).await;
+        assert_eq!(waiting.unwrap_err(), PlayError::TimedOut);
+        assert_eq!(fake.world().opened, [0]);
+
+        fake.world().times_out = false;
+        assert!(starter.start(2, &target).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_client_the_update_opens_is_used() {
         for installer_runs in [true, false] {
             let (starter, fake) = starter(true);
@@ -859,7 +947,7 @@ mod tests {
             // It is closed by the process id of the first client.
             starter.close(started.pid).await;
             assert_eq!(fake.world().closed, [appeared]);
-            started.ended.await.unwrap();
+            started.ended.await.unwrap().unwrap();
             assert_eq!(fake.world().clients, [1]);
         }
     }

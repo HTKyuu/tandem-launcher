@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::link::Target;
@@ -16,6 +16,8 @@ use crate::log_reader::LogEvent;
 /// open.
 const GAME_ID_WITHIN: Duration = Duration::from_secs(60);
 const JOIN_WITHIN: Duration = Duration::from_secs(60);
+/// How many a slow listener may leave unread. More than there are accounts.
+const LATE_NOTICES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -64,8 +66,9 @@ pub enum Notice {
 pub struct Started {
     pub pid: u32,
     pub events: mpsc::Receiver<LogEvent>,
-    /// Comes when the client is gone.
-    pub ended: oneshot::Receiver<()>,
+    /// Comes when the client is gone, with an error if an update ended it and it
+    /// couldn't be opened again.
+    pub ended: oneshot::Receiver<Result<(), PlayError>>,
 }
 
 /// Opens and closes Roblox.
@@ -93,6 +96,9 @@ struct Inner<S> {
     entries: Mutex<Vec<Entry>>,
     /// Counts the changes of `entries`.
     changes: watch::Sender<u64>,
+    late_notices: broadcast::Sender<Notice>,
+    /// Counts the clients that didn't come back in time after an update.
+    late_timeouts: AtomicU64,
     /// Counts the entries there have been.
     runs: AtomicU64,
     /// Held by the `play` whose accounts are starting.
@@ -132,6 +138,8 @@ impl<S: Starter + 'static> Sessions<S> {
                 starter,
                 entries: Mutex::default(),
                 changes: watch::Sender::new(0),
+                late_notices: broadcast::Sender::new(LATE_NOTICES),
+                late_timeouts: AtomicU64::new(0),
                 runs: AtomicU64::new(0),
                 one_group: tokio::sync::Mutex::default(),
             }),
@@ -139,7 +147,9 @@ impl<S: Starter + 'static> Sessions<S> {
     }
 
     /// Starts the accounts one after another, without a place only the Roblox
-    /// app. Returns when each one is open or failed.
+    /// app. Returns when each one is open or failed. If one doesn't open in
+    /// time, the rest fails too: its Roblox could still come and be taken for
+    /// theirs.
     pub async fn play(
         &self,
         users: &[u64],
@@ -158,13 +168,24 @@ impl<S: Starter + 'static> Sessions<S> {
             wait_until: Instant::now(),
             maybe_different: false,
         };
+        let late_timeouts = inner.late_timeouts.load(Ordering::SeqCst);
+        let mut timed_out = false;
         for (run, user_id) in accepted {
+            if timed_out {
+                if inner.remove(run).is_some() {
+                    notices.push(Notice::Failed(user_id, PlayError::TimedOut));
+                }
+                continue;
+            }
             // Closed while it waited for its turn.
             if inner.is_gone(run) {
                 continue;
             }
             let start = async {
                 let game_id = inner.server_for(&mut group).await;
+                if inner.late_timeouts.load(Ordering::SeqCst) != late_timeouts {
+                    return Err(PlayError::TimedOut);
+                }
                 let target = Target { place_id, game_id };
                 inner.starter.start(user_id, &target).await
             };
@@ -180,7 +201,8 @@ impl<S: Starter + 'static> Sessions<S> {
                     }
                 }
                 Err(error) => {
-                    if inner.remove(run) {
+                    timed_out = error == PlayError::TimedOut;
+                    if inner.remove(run).is_some() {
                         notices.push(Notice::Failed(user_id, error));
                     }
                 }
@@ -222,6 +244,12 @@ impl<S: Starter + 'static> Sessions<S> {
     /// Changes whenever `running` does.
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.inner.changes.subscribe()
+    }
+
+    /// Notices that come after `play` has returned. Only those from now on, so
+    /// listen before the first `play`.
+    pub fn late_notices(&self) -> broadcast::Receiver<Notice> {
+        self.inner.late_notices.subscribe()
     }
 }
 
@@ -279,12 +307,11 @@ impl<S> Inner<S> {
         (accepted, notices)
     }
 
-    /// False if it wasn't listed anymore.
-    fn remove(&self, run: u64) -> bool {
+    /// None if it wasn't listed anymore.
+    fn remove(&self, run: u64) -> Option<Entry> {
         self.change(|entries| {
-            let before = entries.len();
-            entries.retain(|entry| entry.run != run);
-            entries.len() < before
+            let index = entries.iter().position(|entry| entry.run == run)?;
+            Some(entries.remove(index))
         })
     }
 
@@ -388,10 +415,10 @@ impl<S: Starter + 'static> Inner<S> {
         // The place and game id it went to last, unless it left there.
         let mut server = None;
         let mut join_until: Option<Instant> = None;
-        loop {
+        let ended = loop {
             tokio::select! {
                 biased;
-                _ = &mut ended => break,
+                ended = &mut ended => break ended,
                 Some(event) = events.recv() => {
                     match &event {
                         LogEvent::Player { .. } => continue,
@@ -407,8 +434,22 @@ impl<S: Starter + 'static> Inner<S> {
                     });
                 }
             }
+        };
+        let Ok(Err(error)) = ended else {
+            self.remove(run);
+            return;
+        };
+        if error == PlayError::TimedOut {
+            // Before the entry goes, because then the next one may start.
+            self.late_timeouts.fetch_add(1, Ordering::SeqCst);
         }
-        self.remove(run);
+        if let Some(entry) = self.remove(run)
+            && !entry.closing
+        {
+            // Fails only if nobody listens.
+            let notice = Notice::Failed(entry.running.user_id, error);
+            let _ = self.late_notices.send(notice);
+        }
     }
 
     fn update(&self, run: u64, f: impl FnOnce(&mut Running)) {
@@ -499,7 +540,7 @@ mod tests {
 
     struct Client {
         events: mpsc::Sender<LogEvent>,
-        _ended: oneshot::Sender<()>,
+        ended: oneshot::Sender<Result<(), PlayError>>,
     }
 
     /// Notes the end of a start, also of a cancelled one.
@@ -523,8 +564,9 @@ mod tests {
             sleep(Duration::from_millis(1)).await;
         }
 
-        async fn end(&self, user_id: u64) {
-            self.state().clients.remove(&pid(user_id)).unwrap();
+        async fn end(&self, user_id: u64, how: Result<(), PlayError>) {
+            let client = self.state().clients.remove(&pid(user_id)).unwrap();
+            client.ended.send(how).unwrap();
             sleep(Duration::from_millis(1)).await;
         }
 
@@ -563,7 +605,7 @@ mod tests {
             }
 
             let (sender, events) = mpsc::channel(8);
-            let (_ended, ended) = oneshot::channel();
+            let (end, ended) = oneshot::channel();
             if let (Some(after), Some(place_id)) = (joins_after, target.place_id) {
                 let sender = sender.downgrade();
                 let game_id = target.game_id.clone().unwrap_or(server_of(user_id));
@@ -576,7 +618,7 @@ mod tests {
             }
             let client = Client {
                 events: sender,
-                _ended,
+                ended: end,
             };
             self.state().clients.insert(pid(user_id), client);
             Ok(Started {
@@ -711,6 +753,65 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn after_a_timeout_nothing_more_of_the_group_starts() {
+        let (sessions, fake) = sessions(Some(SECOND));
+        fake.state().errors.insert(2, PlayError::TimedOut);
+        let playing = play(&sessions, &[1, 2, 3, 4]);
+        sleep(2 * OPENING).await;
+        // Closed by the person, so there is nothing to tell about it.
+        sessions.close(4).await;
+
+        let notices = [2, 3].map(|user_id| Notice::Failed(user_id, PlayError::TimedOut));
+        assert_eq!(playing.await.unwrap(), notices);
+        assert_eq!(fake.targets().len(), 2);
+        assert_eq!(users(&sessions), [1]);
+
+        // A new `play` works as always.
+        assert_eq!(sessions.play(&[3, 4], Some(PLACE), true).await, []);
+        assert_eq!(users(&sessions), [1, 3, 4]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_does_not_come_back_is_told_later() {
+        let (sessions, fake) = sessions(None);
+        let mut late = sessions.late_notices();
+        sessions.play(&[1, 2, 3], None, false).await;
+
+        fake.end(1, Err(PlayError::LoginExpired)).await;
+        assert_eq!(users(&sessions), [2, 3]);
+        assert_eq!(
+            late.try_recv(),
+            Ok(Notice::Failed(1, PlayError::LoginExpired))
+        );
+
+        // Not if it just ended, or if the person closed it.
+        fake.end(2, Ok(())).await;
+        let closing = async {
+            sleep(SECOND / 2).await;
+            let client = fake.state().clients.remove(&pid(3)).unwrap();
+            client.ended.send(Err(PlayError::NoConnection)).unwrap();
+        };
+        tokio::join!(sessions.close(3), closing);
+        assert_eq!(sessions.running(), []);
+        assert!(late.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_timeout_stops_the_group_too() {
+        let (sessions, fake) = sessions(None);
+        let mut late = sessions.late_notices();
+        let playing = play(&sessions, &[1, 2, 3]);
+        sleep(20 * SECOND).await;
+
+        fake.end(1, Err(PlayError::TimedOut)).await;
+
+        let notices = [2, 3].map(|user_id| Notice::Failed(user_id, PlayError::TimedOut));
+        assert_eq!(playing.await.unwrap(), notices);
+        assert_eq!(late.try_recv(), Ok(Notice::Failed(1, PlayError::TimedOut)));
+        assert_eq!(fake.targets().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn if_the_first_fails_the_next_one_leads() {
         let (sessions, fake) = sessions(Some(10 * SECOND));
         fake.state().errors.insert(1, PlayError::NoConnection);
@@ -734,7 +835,7 @@ mod tests {
             if closed {
                 sessions.close(1).await;
             } else {
-                fake.end(1).await;
+                fake.end(1, Ok(())).await;
             }
             sleep(2 * OPENING).await;
             fake.say(2, joining(&server_of(2), PLACE)).await;
@@ -878,7 +979,7 @@ mod tests {
         sleep(2 * SECOND).await;
         let changes = sessions.changes();
 
-        fake.end(1).await;
+        fake.end(1, Ok(())).await;
 
         assert!(changes.has_changed().unwrap());
         assert_eq!(users(&sessions), [2]);
