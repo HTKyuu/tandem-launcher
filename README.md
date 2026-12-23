@@ -1,34 +1,41 @@
 # Tandem Launcher
 
-Starts several of your own Roblox accounts side by side, so you can test your multiplayer game alone. Pick accounts, pick a game, press Play once: all of them join the same server, each in its own window.
+Starts several of your own Roblox accounts side by side, so you can test your multiplayer game alone. Pick accounts, pick a game, press Play once: they join the same server, each in its own window.
 
 It doesn't change Roblox: no modified files, no injected code, no automation in games.
 
 ## Use it
 
 1. Close all Roblox windows, then start Tandem Launcher.
-2. Click the picture at the top right and choose **Add account**. You log in on Roblox's own page. The launcher never sees your password.
-3. Choose players at the bottom, choose a saved game or enter a place ID or game link, and press **Play**. Without a game, only Roblox opens.
+2. Click the icon at the top right and choose **Add account**. You log in on Roblox's own page. The launcher doesn't read your password, only the login that Roblox gives out afterwards.
+3. Choose players at the bottom, choose a saved game or enter a place ID or game link, and press **Play**. Without a game the button says **Open Roblox** and does only that.
 4. **Home** shows what is running. You can copy the place ID and game ID there and close single windows.
 
-While Roblox runs, closing the launcher's window only hides it. It goes on in the tray, because without it a new Roblox window closes the others. Click the tray icon to open it again, or right-click it and choose **Quit**. Quitting never closes your Roblox windows.
+While accounts you started here are running, closing the launcher's window only hides it. It goes on in the tray, because without it a new Roblox window closes the others. Click the tray icon to open it again, or right-click it and choose **Quit**. If you can't find the icon, start the launcher again: that shows the window.
+
+In all other cases closing the window quits the launcher, also if a Roblox window is open that you started yourself. Quitting never closes your Roblox windows. Quit the launcher before updating or uninstalling it.
 
 ## Limits
 
 - Windows only. Tested on Windows 11.
 - If Roblox was open before the launcher, close Roblox once. Until then the launcher can't start accounts.
+- If Roblox doesn't tell within a minute which server the first account is in, the others join any server. The launcher says so.
 - Every Roblox window needs its own memory, about 2 to 4 GB.
 - Up to 50 accounts.
 - The app isn't signed, so Windows may warn you when you install it.
 
 ## Your data
 
-Everything stays on this PC, in `%APPDATA%\com.tandemlauncher.app`:
+Everything is saved only on this PC, in `%APPDATA%\com.tandemlauncher.app`:
 
 - `state.json`: account names, games and settings.
 - `sessions.json`: your logins, encrypted by Windows so that only your Windows user can read them. This doesn't protect them from malware that runs as you.
 
-The built-in browser keeps its files in `%LOCALAPPDATA%\com.tandemlauncher.app`. Logins are only ever sent to Roblox. **Remove** in Settings deletes an account and its login from this PC.
+If one of them is damaged, it is kept as a copy with `.bad` in its name. The launcher's window keeps its browser files in `%LOCALAPPDATA%\com.tandemlauncher.app`.
+
+The window for logging in uses a temporary folder in `%TEMP%\tandem-launcher-login`. It holds the Roblox login while you log in. It is deleted after the login, or at the launcher's next start if that didn't work. If you remove the launcher before that, the folder stays, and you can delete it yourself.
+
+Logins are only ever sent to Roblox. **Remove** in Settings deletes an account and its login from the two files above. After uninstalling, your saved logins stay on this PC unless you tick `Delete the application data` in the uninstaller.
 
 ## Build it
 
@@ -39,7 +46,7 @@ npm ci
 npm run tauri build
 ```
 
-The installer is then in `src-tauri/target/release/bundle/nsis`. It installs for your Windows user only and needs no administrator rights. The first build downloads NSIS, the tool that makes the installer.
+The installer is then in `src-tauri/target/release/bundle/nsis`. It installs for your Windows user only and needs no administrator rights. The first build downloads NSIS, which makes the installer.
 
 To work on it, use `npm run tauri dev`. The tests run with `npm test` and, in `src-tauri`, `cargo test`.
 
