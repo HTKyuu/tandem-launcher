@@ -29,7 +29,7 @@ use windows::core::{BOOL, PWSTR};
 
 use crate::model::Secret;
 
-const ROBLOX: &str = "RobloxPlayerBeta.exe";
+pub(crate) const ROBLOX: &str = "RobloxPlayerBeta.exe";
 /// Runs while Roblox updates itself.
 const INSTALLER: &str = "RobloxPlayerInstaller.exe";
 /// How long a client has to close its windows before it is ended.
@@ -79,7 +79,7 @@ pub async fn installer_runs() -> Option<bool> {
 
 /// The process ids of all programs with this file name, in the order Windows
 /// has them, which is oldest first. `None` if the list isn't complete.
-fn list(name: &str) -> Option<Vec<u32>> {
+pub(crate) fn list(name: &str) -> Option<Vec<u32>> {
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
@@ -274,15 +274,15 @@ async fn program_ended(pid: u32, name: &str) -> bool {
 }
 
 /// An open process. Windows doesn't reuse its id while this exists.
-struct Process {
-    pid: u32,
+pub(crate) struct Process {
+    pub(crate) pid: u32,
     handle: OwnedHandle,
 }
 
 impl Process {
     /// Opens it if its program has this file name, with the rights to wait for
     /// its end and read that name, and with the `extra` ones.
-    fn open(pid: u32, name: &str, extra: PROCESS_ACCESS_RIGHTS) -> Option<Process> {
+    pub(crate) fn open(pid: u32, name: &str, extra: PROCESS_ACCESS_RIGHTS) -> Option<Process> {
         let rights = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | extra;
         // SAFETY: it is a new handle that only the `OwnedHandle` owns.
         let handle = unsafe {
@@ -295,7 +295,7 @@ impl Process {
         same.then_some(process)
     }
 
-    fn handle(&self) -> HANDLE {
+    pub(crate) fn handle(&self) -> HANDLE {
         HANDLE(self.handle.as_raw_handle())
     }
 
@@ -316,7 +316,7 @@ impl Process {
         Some(OsString::from_wide(&path[..length as usize]).into())
     }
 
-    fn is_running(&self) -> bool {
+    pub(crate) fn is_running(&self) -> bool {
         // SAFETY: the handle is open and has the right to wait.
         unsafe { WaitForSingleObject(self.handle(), 0) == WAIT_TIMEOUT }
     }

@@ -5,6 +5,7 @@ pub mod log_reader;
 pub mod login;
 pub mod model;
 pub mod processes;
+pub mod quiet;
 pub mod requests;
 pub mod sessions;
 pub mod storage;

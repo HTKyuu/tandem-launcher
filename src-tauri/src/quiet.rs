@@ -1,0 +1,662 @@
+//! Hides Roblox clients so that they need less of the computer.
+//!
+//! Uses only what Windows offers for every program: showing and hiding its
+//! windows, its priority and its memory limits. Never looks inside a client.
+
+use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Threading::{
+    IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_STATE, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
+    ProcessPowerThrottling, SetPriorityClass, SetProcessInformation, SetProcessWorkingSetSize,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SHOW_WINDOW_CMD, SW_HIDE,
+    SW_RESTORE, SW_SHOWMINNOACTIVE, SetForegroundWindow, ShowWindowAsync,
+};
+use windows::core::BOOL;
+
+use crate::processes::{Process, ROBLOX, list};
+
+/// A client, safe against a reused process id: keeps its handle open.
+pub struct Client(Process);
+
+impl Client {
+    /// None if it is gone or its program isn't RobloxPlayerBeta.exe.
+    pub fn open(pid: u32) -> Option<Client> {
+        Client::open_program(pid, ROBLOX)
+    }
+
+    fn open_program(pid: u32, name: &str) -> Option<Client> {
+        let process = Process::open(pid, name, PROCESS_SET_INFORMATION | PROCESS_SET_QUOTA)?;
+        process.is_running().then_some(Client(process))
+    }
+
+    /// Minimizes its windows, takes them off the taskbar, low priority,
+    /// efficiency mode.
+    pub fn hide(&self) {
+        for window in self.windows() {
+            // Only a minimized window isn't drawn, a hidden one still is.
+            show_window(window, SW_SHOWMINNOACTIVE);
+            show_window(window, SW_HIDE);
+        }
+        self.set_priority(IDLE_PRIORITY_CLASS);
+        self.set_efficiency_mode(true);
+    }
+
+    /// Undoes all of it and brings the window to the front.
+    pub fn show(&self) {
+        if let Some(front) = self.bring_back() {
+            // SAFETY: a window that is gone only gives an error.
+            let _ = unsafe { SetForegroundWindow(front) };
+        }
+    }
+
+    /// Undoes `hide` and returns the window that belongs in front.
+    fn bring_back(&self) -> Option<HWND> {
+        self.full_power();
+        let windows = self.windows();
+        for &window in &windows {
+            // Restoring a window that isn't minimized would make a maximized
+            // one small.
+            show_window(window, SW_SHOWMINNOACTIVE);
+            show_window(window, SW_RESTORE);
+        }
+        windows.first().copied()
+    }
+
+    /// Frees memory it isn't using if more than `above` bytes are in RAM.
+    pub fn trim(&self, above: u64) {
+        if self.in_ram().is_some_and(|bytes| bytes > above) {
+            // This special size only frees memory, it sets no limit.
+            // SAFETY: the handle is open and has the right to set quotas.
+            let _ = unsafe { SetProcessWorkingSetSize(self.0.handle(), usize::MAX, usize::MAX) };
+        }
+    }
+
+    /// Whether one of its windows is on the screen or minimized on the taskbar.
+    pub fn has_visible_window(&self) -> bool {
+        windows_of(self.0.pid).into_iter().any(is_visible)
+    }
+
+    /// The windows that are visible or that `hide` hid.
+    fn windows(&self) -> Vec<HWND> {
+        let mut windows = windows_of(self.0.pid);
+        windows.retain(|&window| is_visible(window) || is_hidden_by_us(window));
+        windows
+    }
+
+    fn full_power(&self) {
+        self.set_priority(NORMAL_PRIORITY_CLASS);
+        self.set_efficiency_mode(false);
+    }
+
+    fn set_priority(&self, priority: PROCESS_CREATION_FLAGS) {
+        // Fails only if the client just ended.
+        // SAFETY: the handle is open and has the right to set information.
+        let _ = unsafe { SetPriorityClass(self.0.handle(), priority) };
+    }
+
+    fn set_efficiency_mode(&self, on: bool) {
+        // Without the bit in both masks Windows decides, as it does by default.
+        let speed = if on {
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        };
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: speed,
+            StateMask: speed,
+        };
+        // SAFETY: the handle has the right to set information, and `state` has
+        // the given size and outlives the call.
+        let _ = unsafe {
+            SetProcessInformation(
+                self.0.handle(),
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                size_of_val(&state) as u32,
+            )
+        };
+    }
+
+    /// How many bytes it has in RAM.
+    fn in_ram(&self) -> Option<u64> {
+        let mut memory = PROCESS_MEMORY_COUNTERS::default();
+        let size = size_of_val(&memory) as u32;
+        // SAFETY: the handle has the right to query, and `memory` has the given
+        // size and outlives the call.
+        unsafe { K32GetProcessMemoryInfo(self.0.handle(), &mut memory, size) }
+            .as_bool()
+            .then_some(memory.WorkingSetSize as u64)
+    }
+}
+
+/// Puts every hidden Roblox window back on the taskbar, for after a crash.
+pub fn show_leftovers() {
+    show_leftovers_of(ROBLOX);
+}
+
+fn show_leftovers_of(name: &str) {
+    let clients = list(name).unwrap_or_default();
+    for client in clients
+        .into_iter()
+        .filter_map(|pid| Client::open_program(pid, name))
+    {
+        let mut hidden = windows_of(client.0.pid);
+        hidden.retain(|&window| is_hidden_by_us(window));
+        if hidden.is_empty() {
+            continue;
+        }
+        client.full_power();
+        for window in hidden {
+            show_window(window, SW_SHOWMINNOACTIVE);
+        }
+    }
+}
+
+/// Tells the window without waiting for it, because its program may hang. It
+/// does everything it is told in this order.
+fn show_window(window: HWND, how: SHOW_WINDOW_CMD) {
+    // SAFETY: a window that is gone only gives an error.
+    let _ = unsafe { ShowWindowAsync(window, how) };
+}
+
+fn is_visible(window: HWND) -> bool {
+    // SAFETY: a window that is gone only gives false.
+    unsafe { IsWindowVisible(window).as_bool() }
+}
+
+/// Only `Client::hide` leaves a window minimized and hidden. A helper window
+/// that was never visible isn't minimized. This also holds after a crash.
+fn is_hidden_by_us(window: HWND) -> bool {
+    // SAFETY: a window that is gone only gives false.
+    !is_visible(window) && unsafe { IsIconic(window).as_bool() }
+}
+
+/// All windows of the process on the top level, the front one first.
+fn windows_of(pid: u32) -> Vec<HWND> {
+    let mut search = Search {
+        pid,
+        found: Vec::new(),
+    };
+    // SAFETY: `add_window` has the needed signature and gets a `Search` that
+    // outlives the call and that nothing else uses meanwhile.
+    let _ = unsafe { EnumWindows(Some(add_window), LPARAM(&raw mut search as isize)) };
+    search.found
+}
+
+struct Search {
+    pid: u32,
+    found: Vec<HWND>,
+}
+
+/// Called for every window on the top level, with a `Search` in `search`.
+unsafe extern "system" fn add_window(window: HWND, search: LPARAM) -> BOOL {
+    let mut owner = 0;
+    // SAFETY: `windows_of` gives a valid `Search`, and `owner` outlives the
+    // call. A window that is gone only gives an error.
+    unsafe {
+        let search = &mut *(search.0 as *mut Search);
+        GetWindowThreadProcessId(window, Some(&mut owner));
+        if owner == search.pid {
+            search.found.push(window);
+        }
+    }
+    true.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+    use std::{env, fs, thread};
+
+    use windows::Win32::Foundation::{LRESULT, POINT, WPARAM};
+    use windows::Win32::System::Threading::{
+        GetCurrentThreadId, GetPriorityClass, GetProcessInformation,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_WNDPROC,
+        GetForegroundWindow, GetMessageW, GetWindowTextW, HCBT_ACTIVATE, IsZoomed, MINMAXINFO, MSG,
+        SW_MAXIMIZE, SW_SHOWNA, SetWindowLongPtrW, SetWindowsHookExW, ShowWindow, WH_CBT,
+        WM_GETMINMAXINFO, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+    };
+    use windows::core::{PCWSTR, w};
+
+    const HELPER_MODE: &str = "TANDEM_TEST_QUIET";
+    const HELPER_ARGS: [&str; 3] = ["--exact", "quiet::tests::helper", "--ignored"];
+    const SOON: Duration = Duration::from_secs(5);
+    /// Time enough for a window to do everything it was told.
+    const SETTLED: Duration = Duration::from_millis(400);
+    const MB: u64 = 1024 * 1024;
+    /// How much a helper has in RAM at least.
+    const BALLAST: u64 = 100 * MB;
+
+    const MAIN: &str = "Tandem test";
+    const TITLED_HELPER: &str = "Tandem test helper window";
+
+    /// A program with windows that these tests may hide: this test program,
+    /// started again with only `helper` to run.
+    struct Helper(Child);
+
+    impl Helper {
+        fn start(mode: &str) -> Helper {
+            Helper::start_from(&env::current_exe().unwrap(), mode)
+        }
+
+        fn start_from(program: &Path, mode: &str) -> Helper {
+            let mut child = Command::new(program)
+                .args(HELPER_ARGS)
+                .env(HELPER_MODE, mode)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let output = BufReader::new(child.stdout.take().unwrap());
+            let helper = Helper(child);
+            assert!(
+                output.lines().any(|line| line.unwrap().contains("ready")),
+                "the helper didn't start"
+            );
+            helper
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+
+        fn client(&self) -> Client {
+            Client::open_program(self.pid(), &own_name()).unwrap()
+        }
+
+        /// Its window with this title.
+        fn window(&self, title: &str) -> HWND {
+            windows_of(self.pid())
+                .into_iter()
+                .find(|&window| title_of(window) == title)
+                .unwrap()
+        }
+
+        fn main(&self) -> State {
+            state(self.window(MAIN))
+        }
+    }
+
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct State {
+        visible: bool,
+        minimized: bool,
+        maximized: bool,
+    }
+
+    const SHOWN: State = State {
+        visible: true,
+        minimized: false,
+        maximized: false,
+    };
+    const HIDDEN: State = State {
+        visible: false,
+        minimized: true,
+        maximized: false,
+    };
+    const NEVER_SHOWN: State = State {
+        visible: false,
+        minimized: false,
+        maximized: false,
+    };
+
+    fn state(window: HWND) -> State {
+        unsafe {
+            State {
+                visible: IsWindowVisible(window).as_bool(),
+                minimized: IsIconic(window).as_bool(),
+                maximized: IsZoomed(window).as_bool(),
+            }
+        }
+    }
+
+    fn title_of(window: HWND) -> String {
+        let mut title = [0; 64];
+        let length = unsafe { GetWindowTextW(window, &mut title) };
+        String::from_utf16_lossy(&title[..length as usize])
+    }
+
+    /// Whether it has low priority, and whether it is in efficiency mode.
+    fn slowed(client: &Client) -> (bool, bool) {
+        let mut throttling = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ..Default::default()
+        };
+        let priority = unsafe {
+            GetProcessInformation(
+                client.0.handle(),
+                ProcessPowerThrottling,
+                (&raw mut throttling).cast(),
+                size_of_val(&throttling) as u32,
+            )
+            .unwrap();
+            GetPriorityClass(client.0.handle())
+        };
+        (
+            priority == IDLE_PRIORITY_CLASS.0,
+            throttling.StateMask == PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        )
+    }
+
+    /// Waits until `actual` gives `expected`.
+    #[track_caller]
+    fn soon<T: PartialEq + std::fmt::Debug>(actual: impl Fn() -> T, expected: T) {
+        let started = Instant::now();
+        while actual() != expected && started.elapsed() < SOON {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(actual(), expected);
+    }
+
+    /// The file name of this program and so of every `Helper`.
+    fn own_name() -> String {
+        file_name(&env::current_exe().unwrap())
+    }
+
+    fn file_name(path: &Path) -> String {
+        path.file_name().unwrap().to_str().unwrap().to_string()
+    }
+
+    /// Keeps a maximized window as small as the others.
+    unsafe extern "system" fn small_window(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == WM_GETMINMAXINFO {
+            let limits = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+            limits.ptMaxPosition = POINT { x: 0, y: 0 };
+            limits.ptMaxSize = POINT { x: 260, y: 90 };
+            return LRESULT(0);
+        }
+        unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    }
+
+    /// Refuses the focus for every window of this thread.
+    unsafe extern "system" fn refuse_focus(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code == HCBT_ACTIVATE as i32 {
+            return LRESULT(1);
+        }
+        unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    }
+
+    /// A hidden one in the corner of the screen.
+    fn create_window(title: PCWSTR) -> HWND {
+        let procedure = small_window as *const () as isize;
+        unsafe {
+            let window = CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                title,
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                240,
+                80,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            SetWindowLongPtrW(window, GWLP_WNDPROC, procedure);
+            window
+        }
+    }
+
+    #[test]
+    #[ignore = "not a test, other tests start it as a program"]
+    fn helper() {
+        let Ok(mode) = env::var(HELPER_MODE) else {
+            return;
+        };
+        thread::spawn(|| {
+            thread::sleep(Duration::from_secs(30));
+            std::process::exit(1);
+        });
+        let ballast = vec![1u8; BALLAST as usize];
+        if mode != "focusable" {
+            let thread = unsafe { GetCurrentThreadId() };
+            unsafe { SetWindowsHookExW(WH_CBT, Some(refuse_focus), None, thread) }.unwrap();
+        }
+        let main = create_window(w!("Tandem test"));
+        create_window(w!("Tandem test helper window"));
+        create_window(w!(""));
+        let shown = match mode.as_str() {
+            "maximized" => SW_MAXIMIZE,
+            _ => SW_SHOWNA,
+        };
+        let _ = unsafe { ShowWindow(main, shown) };
+        // Not `println!`, whose output the test runner holds back.
+        writeln!(std::io::stdout(), "ready").unwrap();
+
+        let mut message = MSG::default();
+        while unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
+            unsafe { DispatchMessageW(&message) };
+        }
+        drop(ballast);
+    }
+
+    #[test]
+    fn hiding_minimizes_and_takes_off_the_taskbar() {
+        let helper = Helper::start("normal");
+        let client = helper.client();
+        soon(|| helper.main(), SHOWN);
+        assert!(client.has_visible_window());
+
+        client.hide();
+
+        soon(|| helper.main(), HIDDEN);
+        assert!(!client.has_visible_window());
+        assert_eq!(slowed(&client), (true, true));
+
+        client.bring_back();
+
+        soon(|| helper.main(), SHOWN);
+        assert!(client.has_visible_window());
+        assert_eq!(slowed(&client), (false, false));
+    }
+
+    #[test]
+    fn showing_brings_back_a_maximized_window() {
+        let helper = Helper::start("maximized");
+        let client = helper.client();
+        let maximized = State {
+            maximized: true,
+            ..SHOWN
+        };
+        soon(|| helper.main(), maximized);
+
+        client.hide();
+        soon(|| helper.main(), HIDDEN);
+        client.bring_back();
+
+        soon(|| helper.main(), maximized);
+    }
+
+    #[test]
+    fn a_shown_window_stays_maximized() {
+        let helper = Helper::start("maximized");
+        let client = helper.client();
+        let maximized = State {
+            maximized: true,
+            ..SHOWN
+        };
+        soon(|| helper.main(), maximized);
+
+        client.bring_back();
+
+        thread::sleep(SETTLED);
+        assert_eq!(helper.main(), maximized);
+    }
+
+    #[test]
+    #[ignore = "takes the focus, and Windows may refuse that while somebody types"]
+    fn showing_brings_the_window_to_the_front() {
+        let before = unsafe { GetForegroundWindow() };
+        let helper = Helper::start("focusable");
+        let client = helper.client();
+        client.hide();
+        soon(|| helper.main(), HIDDEN);
+        assert_ne!(unsafe { GetForegroundWindow() }, helper.window(MAIN));
+
+        client.show();
+
+        soon(|| helper.main(), SHOWN);
+        soon(|| unsafe { GetForegroundWindow() }, helper.window(MAIN));
+        let _ = unsafe { SetForegroundWindow(before) };
+    }
+
+    #[test]
+    fn a_helper_window_stays_hidden() {
+        let helper = Helper::start("normal");
+        let client = helper.client();
+        let others = || {
+            let mut windows = windows_of(helper.pid());
+            windows.retain(|&window| window != helper.window(MAIN));
+            windows
+        };
+        // One with a title and one without, and maybe some of Windows itself.
+        assert!(others().contains(&helper.window(TITLED_HELPER)));
+        assert!(others().contains(&helper.window("")));
+        let unchanged = || {
+            others()
+                .into_iter()
+                .all(|window| state(window) == NEVER_SHOWN)
+        };
+        assert!(unchanged());
+
+        client.hide();
+        soon(|| helper.main(), HIDDEN);
+        thread::sleep(SETTLED);
+        assert!(unchanged());
+
+        client.bring_back();
+        soon(|| helper.main(), SHOWN);
+        thread::sleep(SETTLED);
+        assert!(unchanged());
+    }
+
+    #[test]
+    fn another_program_is_never_touched() {
+        let helper = Helper::start("normal");
+        let other = Helper::start("normal");
+
+        // Not Roblox, and so what a reused process id would lead to.
+        assert!(Client::open(other.pid()).is_none());
+        assert!(Client::open_program(other.pid(), "Other.exe").is_none());
+
+        let client = helper.client();
+        client.hide();
+        client.trim(0);
+        soon(|| helper.main(), HIDDEN);
+        thread::sleep(SETTLED);
+
+        let untouched = other.client();
+        assert_eq!(other.main(), SHOWN);
+        assert_eq!(slowed(&untouched), (false, false));
+        assert!(untouched.in_ram().unwrap() > BALLAST);
+    }
+
+    #[test]
+    fn a_program_that_ended_is_gone() {
+        let mut helper = Helper::start("normal");
+        let client = helper.client();
+        helper.0.kill().unwrap();
+        helper.0.wait().unwrap();
+
+        // `client` still holds its handle, so this process id isn't reused.
+        assert!(Client::open_program(helper.pid(), &own_name()).is_none());
+        client.hide();
+        client.trim(0);
+        client.bring_back();
+        assert!(!client.has_visible_window());
+    }
+
+    #[test]
+    fn trimming_keeps_small_clients_alone() {
+        let helper = Helper::start("normal");
+        let client = helper.client();
+        assert!(client.in_ram().unwrap() > BALLAST);
+
+        client.trim(10 * BALLAST);
+        thread::sleep(SETTLED);
+        assert!(client.in_ram().unwrap() > BALLAST);
+
+        client.trim(BALLAST / 2);
+        soon(|| client.in_ram().unwrap() < BALLAST / 2, true);
+    }
+
+    #[test]
+    fn hiding_twice_and_showing_once_is_shown() {
+        let helper = Helper::start("normal");
+        let client = helper.client();
+
+        client.hide();
+        soon(|| helper.main(), HIDDEN);
+        client.hide();
+        thread::sleep(SETTLED);
+        assert_eq!(helper.main(), HIDDEN);
+        client.bring_back();
+        soon(|| helper.main(), SHOWN);
+
+        // Also without giving the window time in between.
+        client.hide();
+        client.hide();
+        client.bring_back();
+        thread::sleep(SETTLED);
+        assert_eq!(helper.main(), SHOWN);
+        assert_eq!(slowed(&client), (false, false));
+
+        client.hide();
+        client.bring_back();
+        client.hide();
+        thread::sleep(SETTLED);
+        assert_eq!(helper.main(), HIDDEN);
+    }
+
+    #[test]
+    fn leftovers_are_back_on_the_taskbar() {
+        // Its own name, so that the helpers of other tests aren't leftovers.
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("tandem-test-leftover.exe");
+        fs::copy(env::current_exe().unwrap(), &program).unwrap();
+        let name = file_name(&program);
+        let helper = Helper::start_from(&program, "normal");
+        let open = Helper::start_from(&program, "normal");
+        // Dropped right away, as after a crash.
+        Client::open_program(helper.pid(), &name).unwrap().hide();
+        soon(|| helper.main(), HIDDEN);
+
+        show_leftovers_of(&name);
+
+        let on_the_taskbar = State {
+            visible: true,
+            ..HIDDEN
+        };
+        soon(|| helper.main(), on_the_taskbar);
+        let client = Client::open_program(helper.pid(), &name).unwrap();
+        assert_eq!(slowed(&client), (false, false));
+        assert_eq!(state(helper.window(TITLED_HELPER)), NEVER_SHOWN);
+        thread::sleep(SETTLED);
+        assert_eq!(open.main(), SHOWN);
+    }
+}
