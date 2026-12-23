@@ -54,14 +54,20 @@ impl Client {
         }
     }
 
+    /// Undoes `hide`, but leaves its windows minimized on the taskbar.
+    pub fn put_back(&self) {
+        self.full_power();
+        minimize(&self.windows());
+    }
+
     /// Undoes `hide` and returns the window that belongs in front.
     fn bring_back(&self) -> Option<HWND> {
         self.full_power();
         let windows = self.windows();
+        // Restoring a window that isn't minimized would make a maximized one
+        // small.
+        minimize(&windows);
         for &window in &windows {
-            // Restoring a window that isn't minimized would make a maximized
-            // one small.
-            show_window(window, SW_SHOWMINNOACTIVE);
             show_window(window, SW_RESTORE);
         }
         windows.first().copied()
@@ -156,11 +162,16 @@ fn show_leftovers_of(name: &str) {
     {
         // Also one without a hidden window: it may have opened it after `hide`.
         client.full_power();
-        for window in windows_of(client.0.pid) {
-            if is_hidden_by_us(window) {
-                show_window(window, SW_SHOWMINNOACTIVE);
-            }
-        }
+        let mut hidden = windows_of(client.0.pid);
+        hidden.retain(|&window| is_hidden_by_us(window));
+        minimize(&hidden);
+    }
+}
+
+/// Puts the windows on the taskbar, also hidden ones.
+fn minimize(windows: &[HWND]) {
+    for &window in windows {
+        show_window(window, SW_SHOWMINNOACTIVE);
     }
 }
 
@@ -487,6 +498,32 @@ mod tests {
         soon(|| helper.main(), SHOWN);
         assert_eq!(visible(), both);
         assert_eq!(slowed(&client), (false, false));
+    }
+
+    #[test]
+    fn putting_back_leaves_it_minimized_on_the_taskbar() {
+        let helper = Helper::start("normal");
+        let client = helper.client();
+        let on_the_taskbar = State {
+            visible: true,
+            ..HIDDEN
+        };
+        client.hide();
+        soon(|| helper.main(), HIDDEN);
+
+        client.put_back();
+
+        soon(|| helper.main(), on_the_taskbar);
+        assert_eq!(slowed(&client), (false, false));
+        assert_eq!(state(helper.window(TITLED_HELPER)), NEVER_SHOWN);
+
+        // Also without giving the window time to hide first.
+        client.bring_back();
+        soon(|| helper.main(), SHOWN);
+        client.hide();
+        client.put_back();
+        thread::sleep(SETTLED);
+        soon(|| helper.main(), on_the_taskbar);
     }
 
     #[test]

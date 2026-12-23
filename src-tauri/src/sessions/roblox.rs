@@ -103,6 +103,7 @@ impl System for Windows {
                 match action {
                     Action::Hide => client.hide(),
                     Action::Show => client.show(),
+                    Action::PutBack => client.put_back(),
                     Action::Trim { above } => client.trim(above),
                 }
             }

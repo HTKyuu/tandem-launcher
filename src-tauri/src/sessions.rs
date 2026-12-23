@@ -2,7 +2,7 @@
 
 pub mod roblox;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -30,11 +30,14 @@ const EARLY: Duration = Duration::from_secs(30);
 const HIDE_WITHIN: Duration = Duration::from_secs(1);
 /// A game that loads needs its memory, and lets go of most of it afterwards.
 const TRIM_AFTER_JOINING: Duration = Duration::from_secs(15);
+/// How long after its first window a client counts as in the game if its log
+/// never said anything.
+const LOADED_WITHOUT_LOG: Duration = Duration::from_secs(60);
 const TRIM_EVERY: Duration = Duration::from_secs(60);
 /// From the second time on. So many bytes are fine.
 const TRIM_ABOVE: u64 = 500 * 1024 * 1024;
-/// How long quitting waits for the windows to be shown.
-const SHOW_WITHIN: Duration = Duration::from_secs(5);
+/// How long quitting waits for the windows to be back.
+const PUT_BACK_WITHIN: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,6 +117,8 @@ pub enum Action {
     Hide,
     /// Undoes that and brings its window to the front.
     Show,
+    /// Undoes it too, but leaves the window minimized on the taskbar.
+    PutBack,
     /// Frees unused memory if the client has more than so many bytes in RAM.
     Trim { above: u64 },
 }
@@ -162,6 +167,8 @@ struct Inner<S> {
     late_timeouts: AtomicU64,
     /// Counts the entries there have been.
     runs: AtomicU64,
+    /// Hidden windows go back on the taskbar instead of being shown.
+    quits: AtomicBool,
     /// Held by the `play` whose accounts are starting.
     one_group: tokio::sync::Mutex<()>,
 }
@@ -195,29 +202,55 @@ struct Window {
     visible: Option<bool>,
     /// When it was told to hide, until it has done so.
     told_at: Option<Instant>,
+    /// When its first window was seen, and until then when its process was found.
+    began_at: Option<Instant>,
+    /// Whether a window was seen since its process was found.
+    had_window: bool,
+    /// Its log said something, so it will also say when it is in the game.
+    has_log: bool,
     /// When it got into a game the last time.
     joined_at: Option<Instant>,
     trimmed_at: Option<Instant>,
 }
 
 impl Window {
-    fn is_early(&self) -> bool {
-        self.joined_at.is_none_or(|at| at.elapsed() < EARLY)
+    /// Of a client whose process was just found.
+    fn opened() -> Window {
+        Window {
+            began_at: Some(Instant::now()),
+            ..Window::default()
+        }
     }
 
-    fn has_to_hide(&self) -> bool {
-        self.visible == Some(true) && self.told_at.is_none_or(|at| at.elapsed() >= HIDE_WITHIN)
+    fn is_early(&self) -> bool {
+        match self.joined_at {
+            Some(at) => at.elapsed() < EARLY,
+            None => !self.is_loaded_without_log(),
+        }
+    }
+
+    fn is_loaded_without_log(&self) -> bool {
+        let began_at = self.began_at.filter(|_| !self.has_log);
+        began_at.is_some_and(|at| at.elapsed() >= LOADED_WITHOUT_LOG)
+    }
+
+    /// Whether the look at `looked_at` saw a window that it wasn't told about, or
+    /// that it should have hidden by then.
+    fn has_to_hide(&self, looked_at: Option<Instant>) -> bool {
+        let had_time = |told_at| {
+            looked_at.is_some_and(|at| at.saturating_duration_since(told_at) >= HIDE_WITHIN)
+        };
+        self.visible == Some(true) && self.told_at.is_none_or(had_time)
     }
 
     /// The next `Trim` if it is time for it.
     fn trim(&self) -> Option<Action> {
-        let joined_at = self.joined_at?;
-        match self.trimmed_at {
-            None => {
-                (joined_at.elapsed() >= TRIM_AFTER_JOINING).then_some(Action::Trim { above: 0 })
-            }
-            Some(at) => (at.elapsed() >= TRIM_EVERY).then_some(Action::Trim { above: TRIM_ABOVE }),
-        }
+        let (is_time, above) = match (self.trimmed_at, self.joined_at) {
+            (Some(at), _) => (at.elapsed() >= TRIM_EVERY, TRIM_ABOVE),
+            (None, Some(at)) => (at.elapsed() >= TRIM_AFTER_JOINING, 0),
+            (None, None) => (self.is_loaded_without_log(), 0),
+        };
+        is_time.then_some(Action::Trim { above })
     }
 }
 
@@ -259,7 +292,7 @@ impl Entry {
 
     fn set_updating(&mut self, updating: bool) {
         self.updating = updating;
-        self.window = Window::default();
+        self.window = Window::opened();
         if updating {
             self.running.phase = Phase::Starting;
             self.running.game_id = None;
@@ -322,6 +355,7 @@ impl<S: Starter + 'static> Sessions<S> {
                 changes: watch::Sender::new(0),
                 late_timeouts: AtomicU64::new(0),
                 runs: AtomicU64::new(0),
+                quits: AtomicBool::new(false),
                 one_group: tokio::sync::Mutex::default(),
             }),
         }
@@ -438,18 +472,19 @@ impl<S: Starter + 'static> Sessions<S> {
         });
     }
 
-    /// Shows every hidden window and returns once that is done, because the app
-    /// quits. Needs `watch_windows`, and gives up after 5 seconds.
-    pub async fn show_hidden(&self) {
+    /// Puts every hidden window back on the taskbar and returns once that is done,
+    /// because the app quits. Needs `watch_windows`, and gives up after 5 seconds.
+    pub async fn put_back_hidden(&self) {
         let inner = &self.inner;
         let mut changes = self.changes();
+        inner.quits.store(true, Ordering::SeqCst);
         inner.change(|entries| {
             for entry in entries {
                 entry.running.hidden = false;
             }
         });
-        let all_shown = |_: &u64| !inner.entries().iter().any(|entry| entry.window.hidden);
-        let _ = timeout(SHOW_WITHIN, changes.wait_for(all_shown)).await;
+        let all_back = |_: &u64| !inner.entries().iter().any(|entry| entry.window.hidden);
+        let _ = timeout(PUT_BACK_WITHIN, changes.wait_for(all_back)).await;
     }
 
     /// Hides and shows the windows. Never ends. One loop does it for all
@@ -555,7 +590,12 @@ impl<S> Inner<S> {
         if let Some((entry, handle)) =
             opened.find(|(entry, _)| entry.window.hidden && !entry.running.hidden)
         {
-            return act(entry.run, handle, Action::Show);
+            let back = if self.quits.load(Ordering::SeqCst) {
+                Action::PutBack
+            } else {
+                Action::Show
+            };
+            return act(entry.run, handle, back);
         }
         let mut hidden: Vec<(&mut Entry, u64)> = entries
             .iter_mut()
@@ -563,7 +603,7 @@ impl<S> Inner<S> {
             .filter_map(|entry| entry.handle.map(|handle| (entry, handle)))
             .collect();
         for (entry, handle) in &mut hidden {
-            if entry.window.has_to_hide() {
+            if entry.window.has_to_hide(looked_at) {
                 entry.window.hidden = true;
                 entry.window.told_at = Some(now);
                 return act(entry.run, *handle, Action::Hide);
@@ -602,6 +642,10 @@ impl<S> Inner<S> {
             };
             let is_visible = visible.contains(&handle);
             entry.window.visible = Some(is_visible);
+            if is_visible && !entry.window.had_window {
+                entry.window.had_window = true;
+                entry.window.began_at = Some(Instant::now());
+            }
             if !is_visible {
                 entry.window.told_at = None;
             }
@@ -694,7 +738,7 @@ impl<S: Starter + 'static> Inner<S> {
                     action,
                 } => {
                     self.starter.act(handle, action).await;
-                    if action == Action::Show {
+                    if matches!(action, Action::Show | Action::PutBack) {
                         self.update(run, |entry| entry.window.hidden = false);
                     }
                 }
@@ -762,6 +806,7 @@ impl<S: Starter + 'static> Inner<S> {
                 return false;
             };
             entry.handle = Some(handle);
+            entry.window = Window::opened();
             entry.wait_until = Instant::now() + GAME_ID_WITHIN;
             entry.running.since_ms = now_ms();
             if entry.running.place_id.is_none() {
@@ -806,6 +851,7 @@ impl<S: Starter + 'static> Inner<S> {
                         LogEvent::Joined | LogEvent::Left => join_until = None,
                     }
                     self.update(run, |entry| {
+                        entry.window.has_log = true;
                         if event == LogEvent::Joined {
                             entry.window.joined_at = Some(Instant::now());
                         }
@@ -1116,7 +1162,7 @@ mod tests {
                 Action::Hide => {
                     state.visible.remove(&handle);
                 }
-                Action::Show => {
+                Action::Show | Action::PutBack => {
                     state.visible.insert(handle);
                 }
                 Action::Trim { .. } => {}
@@ -1804,6 +1850,14 @@ mod tests {
         fake.open_window(1);
         sleep(2 * SECOND).await;
         assert_eq!(fake.told(), [(1, Action::Hide)]);
+        // Once more would make it flash on the taskbar.
+        sleep(10 * SECOND).await;
+        assert_eq!(fake.told(), []);
+        // One that hangs is told again after the next look.
+        fake.state().hang = true;
+        fake.open_window(1);
+        sleep(10 * SECOND).await;
+        assert_eq!(fake.told(), [(1, Action::Hide); 5]);
         assert!(one(&sessions).hidden);
     }
 
@@ -1815,6 +1869,8 @@ mod tests {
         }
         sleep(SECOND).await;
         fake.told();
+        // Its log is there, but it never gets into the game.
+        fake.say(2, joining(&server_of(2), PLACE)).await;
 
         sessions.set_hidden(&[1], false);
         sleep(Duration::from_millis(1)).await;
@@ -1958,7 +2014,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn quitting_shows_hidden_windows() {
+    async fn quitting_puts_hidden_windows_on_the_taskbar() {
         let (sessions, fake) = hidden(&[1, 2, 3]).await;
         for user_id in [1, 2] {
             fake.open_window(user_id);
@@ -1969,10 +2025,10 @@ mod tests {
         fake.told();
         let began = Instant::now();
 
-        sessions.show_hidden().await;
+        sessions.put_back_hidden().await;
 
         // 3 has no window yet, so nothing was done to it.
-        assert_eq!(fake.told(), [(1, Action::Show)]);
+        assert_eq!(fake.told(), [(1, Action::PutBack)]);
         assert_eq!(began.elapsed(), Duration::ZERO);
         fake.open_window(3);
         sleep(10 * SECOND).await;
@@ -1980,7 +2036,79 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn quitting_shows_one_that_is_just_being_closed() {
+    async fn quitting_goes_on_if_a_client_reacts_slowly() {
+        let (sessions, fake) = hidden(&[1]).await;
+        fake.open_window(1);
+        sleep(SECOND).await;
+        fake.state().act_takes = 60 * SECOND;
+        let began = Instant::now();
+
+        sessions.put_back_hidden().await;
+
+        assert_eq!(began.elapsed(), PUT_BACK_WITHIN);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_that_is_being_closed_is_not_hidden_again() {
+        let (sessions, fake) = hidden(&[1]).await;
+        fake.open_window(1);
+        sleep(SECOND).await;
+        assert_eq!(fake.told(), [(1, Action::Hide)]);
+
+        // Closing takes a second.
+        let ask = async {
+            sleep(SECOND / 10).await;
+            fake.open_window(1);
+            sleep(SECOND / 2).await;
+            assert_eq!(sessions.running().len(), 1);
+        };
+        tokio::join!(sessions.close(1), ask);
+
+        assert_eq!(fake.told(), []);
+    }
+
+    /// Its log never says anything, so nobody knows when it is in the game.
+    #[tokio::test(start_paused = true)]
+    async fn without_a_log_the_first_window_counts() {
+        let (sessions, fake) = hidden(&[1]).await;
+        sleep(20 * SECOND).await;
+        fake.open_window(1);
+        sleep(59 * SECOND).await;
+        assert_eq!(fake.told(), [(1, Action::Hide)]);
+        assert_eq!(fake.looks_during(SECOND / 2).await, [250]);
+
+        sleep(SECOND).await;
+        assert_eq!(fake.told(), [(1, TRIM)]);
+        sleep(4 * SECOND).await;
+        assert_eq!(fake.looks_during(21 * SECOND).await, [2000; 9]);
+        sleep(40 * SECOND).await;
+        assert_eq!(fake.told(), [(1, TRIM_AGAIN)]);
+
+        // A new client begins again.
+        fake.update(1, true).await;
+        sleep(30 * SECOND).await;
+        fake.update(1, false).await;
+        sleep(59 * SECOND).await;
+        assert_eq!(fake.told(), []);
+        assert_eq!(fake.looks_during(SECOND / 2).await, [250]);
+        assert_eq!(one(&sessions).phase, Phase::Starting);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_log_and_a_window_the_process_counts() {
+        let (_sessions, fake) = hidden(&[1]).await;
+        sleep(59 * SECOND).await;
+        assert_eq!(fake.told(), []);
+        assert_eq!(fake.looks_during(SECOND / 2).await, [250]);
+
+        sleep(3 * SECOND).await;
+
+        assert_eq!(fake.told(), [(1, TRIM)]);
+        assert_eq!(fake.looks_during(21 * SECOND).await, [2000; 9]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quitting_puts_back_one_that_is_just_being_closed() {
         let (sessions, fake) = hidden(&[1]).await;
         fake.open_window(1);
         sleep(SECOND).await;
@@ -1989,12 +2117,12 @@ mod tests {
         // It takes a second, and the launcher may be gone before.
         let quit = async {
             sleep(SECOND / 2).await;
-            sessions.show_hidden().await;
+            sessions.put_back_hidden().await;
             fake.told()
         };
         let ((), told) = tokio::join!(sessions.close(1), quit);
 
-        assert_eq!(told, [(1, Action::Show)]);
+        assert_eq!(told, [(1, Action::PutBack)]);
     }
 
     #[tokio::test(start_paused = true)]

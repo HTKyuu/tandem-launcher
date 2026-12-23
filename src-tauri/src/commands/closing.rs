@@ -103,8 +103,8 @@ fn ask(title: PCWSTR, text: PCWSTR, style: MESSAGEBOX_STYLE) -> bool {
 }
 
 /// Hides everything at once and ends the app as soon as no renewed login can get
-/// lost and hidden Roblox windows are shown. Nobody else could show those. Roblox
-/// stays open.
+/// lost and hidden Roblox windows are back on the taskbar. Nobody else could
+/// bring those back. Roblox stays open.
 fn quit(app: &AppHandle) {
     let requests = app.state::<App>().requests.clone();
     if !requests.close() {
@@ -117,7 +117,7 @@ fn quit(app: &AppHandle) {
     let app = app.clone();
     spawn(async move {
         let launcher = app.state::<App>().launcher.clone();
-        tokio::join!(requests.finished(), launcher.show_hidden());
+        tokio::join!(requests.finished(), launcher.put_back_hidden());
         app.exit(0);
     });
 }

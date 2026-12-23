@@ -405,7 +405,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
     }
 
     /// Hides the windows of running accounts or shows them again. Not while the
-    /// app is quitting, which shows them all.
+    /// app is quitting, which puts them all back.
     pub fn set_hidden(&self, users: &[u64], hidden: bool) {
         if self.requests.is_closed() {
             return;
@@ -413,9 +413,9 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         self.sessions.set_hidden(users, hidden);
     }
 
-    /// Shows every hidden window and returns once that is done.
-    pub async fn show_hidden(&self) {
-        self.sessions.show_hidden().await;
+    /// Puts every hidden window back on the taskbar and returns once that is done.
+    pub async fn put_back_hidden(&self) {
+        self.sessions.put_back_hidden().await;
     }
 
     /// Hides and shows the windows. Never ends.
@@ -708,7 +708,7 @@ mod tests {
             clients.acts.push((handle, action));
             match action {
                 Action::Hide => clients.hidden.insert(handle),
-                Action::Show => clients.hidden.remove(&handle),
+                Action::Show | Action::PutBack => clients.hidden.remove(&handle),
                 Action::Trim { .. } => false,
             };
         }
@@ -1109,8 +1109,8 @@ mod tests {
         assert_eq!(acts(), [(2, Action::Hide)]);
 
         test.launcher.requests.close();
-        test.launcher.show_hidden().await;
-        assert_eq!(acts(), [(1, Action::Show), (2, Action::Show)]);
+        test.launcher.put_back_hidden().await;
+        assert_eq!(acts(), [(1, Action::PutBack), (2, Action::PutBack)]);
         // The page may still ask while the app quits.
         test.launcher.set_hidden(&[1], true);
         sleep(OPENING).await;
