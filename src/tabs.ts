@@ -1,0 +1,69 @@
+import { h } from "./dom";
+import { icon } from "./icons";
+
+const labels = { home: "Home", games: "Games", settings: "Settings" };
+
+export type Tab = keyof typeof labels;
+
+const all = Object.keys(labels) as Tab[];
+
+/** The tabs on the left and the empty page of each of them. */
+export function tabs() {
+  const page = (tab: Tab) => {
+    const props = { id: `page-${tab}`, role: "tabpanel", "aria-labelledby": `tab-${tab}` };
+    return h("section", { class: "page", ...props });
+  };
+  const panels: Record<Tab, HTMLElement> = {
+    home: page("home"),
+    games: page("games"),
+    settings: page("settings"),
+  };
+
+  const buttons = all.map((tab) =>
+    h(
+      "button",
+      {
+        type: "button",
+        role: "tab",
+        id: `tab-${tab}`,
+        "aria-controls": `page-${tab}`,
+        onclick: () => open(tab),
+      },
+      icon(tab),
+      labels[tab],
+    ),
+  );
+
+  function open(tab: Tab): void {
+    all.forEach((other, i) => {
+      const isOpen = other === tab;
+      buttons[i].setAttribute("aria-selected", String(isOpen));
+      buttons[i].tabIndex = isOpen ? 0 : -1;
+      panels[other].hidden = !isOpen;
+    });
+  }
+
+  function onkeydown(event: KeyboardEvent): void {
+    const now = buttons.findIndex((button) => button === event.target);
+    const next = {
+      ArrowDown: (now + 1) % all.length,
+      ArrowUp: (now + all.length - 1) % all.length,
+      Home: 0,
+      End: all.length - 1,
+    }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    open(all[next]);
+    buttons[next].focus();
+  }
+
+  open("home");
+  const props = {
+    class: "tabs",
+    role: "tablist",
+    "aria-orientation": "vertical",
+    "aria-label": "Pages",
+    onkeydown,
+  };
+  return { nav: h("div", props, ...buttons), panels, open };
+}

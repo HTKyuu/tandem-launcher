@@ -16,11 +16,22 @@
         "width": 900,
         "height": 580,
         "minWidth": 760,
-        "minHeight": 480
+        "minHeight": 480,
+        "backgroundColor": "#141414"
       }
     ],
     "security": {
-      "csp": null
+      "csp": {
+        "default-src": "'none'",
+        "script-src": "'self'",
+        "style-src": "'self'",
+        "font-src": "'self'",
+        "img-src": "'self' https://*.rbxcdn.com",
+        "connect-src": "ipc: http://ipc.localhost",
+        "base-uri": "'none'",
+        "form-action": "'none'",
+        "frame-ancestors": "'none'"
+      }
     }
   },
   "bundle": {
