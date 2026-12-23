@@ -171,8 +171,13 @@ async fn wait_for_login<F: Future<Output = Result<Option<Secret>, LoginError>>>(
     loop {
         match read_cookie().await {
             Ok(Some(cookie)) if refused.as_ref() != Some(&cookie) => {
-                // Not cut short if the window closes now: the login is done.
-                let reply = web.who_am_i(&cookie).await;
+                // Closing the window cancels the login until Roblox's answer is
+                // here. A cookie the lost answer renewed is thrown away with it.
+                let reply = tokio::select! {
+                    biased;
+                    _ = gone.wait_for(|&gone| gone) => return Ok(None),
+                    reply = web.who_am_i(&cookie) => reply,
+                };
                 match reply.value {
                     Ok(account) => {
                         return Ok(Some((account, reply.new_session.unwrap_or(cookie))));
@@ -534,6 +539,45 @@ mod tests {
 
         assert_eq!(found, Ok(None));
         assert_eq!(reads.into_inner(), 3);
+    }
+
+    #[tokio::test]
+    async fn closing_the_window_cancels_the_check() {
+        let slow = Duration::from_secs(1);
+        for reply in [
+            user(1).set_delay(slow),
+            ResponseTemplate::new(500).set_delay(slow),
+            // Here the window closes while the repeat is being waited for.
+            ResponseTemplate::new(429).insert_header("retry-after", "1"),
+        ] {
+            let server = MockServer::start().await;
+            answer(&server, "cookie", 1, reply).await;
+            let web = Web::with_base(&server.uri());
+            let (open, mut gone) = watch::channel(false);
+            let close = async {
+                while server.received_requests().await.unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                open.send_replace(true);
+                Instant::now()
+            };
+
+            let (found, closed) = tokio::join!(
+                async {
+                    let found =
+                        wait_for_login(&web, &mut gone, async || Ok(Some(secret("cookie")))).await;
+                    (found, Instant::now())
+                },
+                close
+            );
+
+            assert_eq!(found.0, Ok(None));
+            assert!(found.1.duration_since(closed) < slow / 2);
+            // Long enough for a repeat to arrive, if there was one. The server
+            // checks the number of requests when it is dropped.
+            tokio::time::sleep(slow + Duration::from_millis(200)).await;
+        }
     }
 
     #[tokio::test]
