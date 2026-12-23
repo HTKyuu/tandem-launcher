@@ -55,6 +55,8 @@ async function answer(command: string, args: unknown): Promise<unknown> {
     case "get_state":
       setTimeout(followAddress);
       return state;
+    case "window_ready":
+      return;
     case "add_account":
       await new Promise((done) => setTimeout(done, query.has("login") ? 1e9 : 2000));
       state.accounts.push(account(state.accounts.length));

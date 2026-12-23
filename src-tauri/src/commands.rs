@@ -7,14 +7,15 @@
 mod launcher;
 mod notices;
 mod snapshot;
+mod window;
 
 use std::env;
 use std::error::Error;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Serialize;
-use tauri::async_runtime::spawn;
+use tauri::async_runtime::{spawn, spawn_blocking};
 use tauri::{AppHandle, Emitter, Manager, Window, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
 use tokio::sync::{Notify, mpsc, watch};
@@ -35,6 +36,8 @@ struct App {
     launcher: Arc<Launcher<RobloxStarter, ThisComputer>>,
     /// The page asked for the state, so it listens to the notices by now.
     page_listens: Arc<Notify>,
+    /// The page has drawn itself, so the window can be shown.
+    page_ready: Arc<Notify>,
 }
 
 /// The payload of the event `notice`.
@@ -75,10 +78,11 @@ impl Computer for ThisComputer {
     }
 }
 
-/// Loads what is saved and starts what runs in the background.
+/// Loads what is saved, starts what runs in the background and opens the window.
 pub fn start(app: &AppHandle, lock: Lock) -> Result<(), Box<dyn Error>> {
     let store = Arc::new(Store::open(&app.path().app_data_dir()?));
     let web = Arc::new(Web::new());
+    let settings = store.saved().settings;
     let starter = RobloxStarter::new(store.clone(), web.clone());
     let computer = ThisComputer {
         app: app.clone(),
@@ -87,6 +91,7 @@ pub fn start(app: &AppHandle, lock: Lock) -> Result<(), Box<dyn Error>> {
     let (sender, mut notices) = mpsc::unbounded_channel();
     let launcher = Launcher::new(store, web, starter, computer, sender);
     let page_listens = Arc::new(Notify::new());
+    let page_ready = Arc::new(Notify::new());
 
     let page = app.clone();
     spawn(launcher.send_states(move |state| {
@@ -106,17 +111,41 @@ pub fn start(app: &AppHandle, lock: Lock) -> Result<(), Box<dyn Error>> {
     app.manage(App {
         launcher,
         page_listens,
+        page_ready: page_ready.clone(),
     });
+    // Only now, because its page needs the state above.
+    let window = window::create(app, &settings)?;
+    spawn(async move { window::show(window, &page_ready).await });
     Ok(())
 }
 
+/// Gives the window the colors of the saved settings.
+async fn follow_theme(app: AppHandle) {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let dress = move || {
+        // Otherwise older settings could come last.
+        let _in_order = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(window) = app.get_webview_window(MAIN) {
+            let settings = app.state::<App>().launcher.store.saved().settings;
+            // Fails only if the window is gone.
+            let _ = window::dress(&window, &settings);
+        }
+    };
+    let _ = spawn_blocking(dress).await;
+}
+
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
-    // The person may just have installed Fishstrap or changed the autostart.
-    if window.label() == MAIN
-        && let WindowEvent::Focused(true) = event
-        && let Some(app) = window.try_state::<App>()
-    {
-        app.launcher.check_again();
+    if window.label() != MAIN {
+        return;
+    }
+    match event {
+        // The person may just have installed Fishstrap or changed the autostart.
+        WindowEvent::Focused(true) => window.state::<App>().launcher.check_again(),
+        // Windows has another theme now, so another color belongs behind the page.
+        WindowEvent::ThemeChanged(_) => {
+            spawn(follow_theme(window.app_handle().clone()));
+        }
+        _ => {}
     }
 }
 
@@ -129,6 +158,11 @@ pub async fn get_state(app: AppHandle) -> Result<Snapshot, &'static str> {
     app.state::<App>().page_listens.notify_one();
     let state = launcher(&app).snapshot().await;
     state.ok_or("the state could not be read")
+}
+
+#[tauri::command]
+pub async fn window_ready(app: AppHandle) {
+    app.state::<App>().page_ready.notify_one();
 }
 
 #[tauri::command]
@@ -156,6 +190,7 @@ pub async fn remove_game(app: AppHandle, place_id: u64) {
 #[tauri::command]
 pub async fn save_settings(app: AppHandle, settings: Settings) {
     launcher(&app).save_settings(settings).await;
+    follow_theme(app).await;
 }
 
 #[tauri::command]

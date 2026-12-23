@@ -3,7 +3,7 @@ import { takeSettings, watchSettings } from "./current-settings";
 import { h } from "./dom";
 import { icon } from "./icons";
 import { notices, showNotice } from "./notices";
-import { watchNotices, watchState, type Snapshot } from "./state";
+import { watchNotices, watchState, windowReady, type Snapshot } from "./state";
 import { tabs } from "./tabs";
 import { showTheme, startTheme } from "./theme";
 
@@ -35,6 +35,13 @@ async function start(): Promise<void> {
   }
   await watchNotices(showNotice);
   await watchState(show);
+  // The hidden window draws too. Were it not so, Rust would show it anyway.
+  await document.fonts.ready;
+  await nextFrame();
+  await nextFrame();
+  await windowReady();
 }
+
+const nextFrame = () => new Promise((done) => requestAnimationFrame(done));
 
 void start();

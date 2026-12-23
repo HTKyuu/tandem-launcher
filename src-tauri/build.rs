@@ -4,6 +4,7 @@ use tauri_build::{AppManifest, Attributes};
 /// Only a window that has it in capabilities/ can call the command.
 const COMMANDS: &[&str] = &[
     "get_state",
+    "window_ready",
     "add_account",
     "remove_account",
     "add_game",

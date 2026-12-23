@@ -52,20 +52,6 @@ test("a notice with the focus on it stays", () => {
   expect(texts()).toEqual([]);
 });
 
-test("a notice waits while the window is minimized", () => {
-  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
-  showNotice("while you were away");
-  vi.advanceTimersByTime(60_000);
-  expect(texts()).toHaveLength(1);
-  hidden.mockReturnValue(false);
-  document.dispatchEvent(new Event("visibilitychange"));
-  vi.advanceTimersByTime(4900);
-  expect(texts()).toHaveLength(1);
-  vi.advanceTimersByTime(200);
-  expect(texts()).toEqual([]);
-  hidden.mockRestore();
-});
-
 test("the cross closes it", () => {
   showNotice("a");
   showNotice("b");

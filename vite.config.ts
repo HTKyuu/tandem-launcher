@@ -6,18 +6,6 @@ const host = process.env.TAURI_DEV_HOST;
 // https://vite.dev/config/
 export default defineConfig(() => ({
   test: { environment: "jsdom" },
-  plugins: [
-    {
-      // Vite writes its own script tag and drops the `blocking` in index.html.
-      name: "keep-blocking",
-      apply: "build" as const,
-      transformIndexHtml: {
-        order: "post" as const,
-        handler: (html: string) =>
-          html.replace('<script type="module"', '<script type="module" blocking="render"'),
-      },
-    },
-  ],
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

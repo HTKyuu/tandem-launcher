@@ -3,9 +3,6 @@ import type { Settings } from "./state";
 type Theme = Settings["theme"];
 type Style = Settings["style"];
 
-const themes: readonly string[] = ["system", "dark", "light"] satisfies Theme[];
-const styles: readonly string[] = ["plain", "tone"] satisfies Style[];
-
 let theme: Theme = "system";
 let style: Style = "tone";
 
@@ -17,12 +14,9 @@ export function applyTheme(theme: Theme, style: Style, systemIsLight: boolean): 
   document.documentElement.dataset.colors = isLight ? light : dark;
 }
 
-/** Shows the colors of the last time, because the state isn't there yet when the
- * window opens. From then on follows Windows, unless a theme is chosen. */
+/** Shows the default colors until the state is there. From then on follows
+ * Windows, unless a theme is chosen. */
 export function startTheme(): void {
-  const [lastTheme, lastStyle] = (localStorage.getItem("theme") ?? "").split(" ");
-  theme = themes.includes(lastTheme) ? (lastTheme as Theme) : "system";
-  style = styles.includes(lastStyle) ? (lastStyle as Style) : "tone";
   const system = systemTheme();
   system.addEventListener("change", () => applyTheme(theme, style, system.matches));
   applyTheme(theme, style, system.matches);
@@ -31,8 +25,9 @@ export function startTheme(): void {
 export function showTheme(newTheme: Theme, newStyle: Style): void {
   theme = newTheme;
   style = newStyle;
-  localStorage.setItem("theme", `${theme} ${style}`);
   applyTheme(theme, style, systemTheme().matches);
 }
 
+// Rust forces a chosen theme on the window, title bar included, and then this
+// gives that one. Back at "system", it changes to the one of Windows again.
 const systemTheme = () => matchMedia("(prefers-color-scheme: light)");

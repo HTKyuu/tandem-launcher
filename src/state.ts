@@ -71,6 +71,10 @@ export async function watchNotices(show: (text: string) => void): Promise<void> 
   await listen<{ text: string }>("notice", (event) => show(event.payload.text));
 }
 
+/** Shows the window, which is hidden until the page has drawn its first state.
+ * Rust shows it after 3 seconds anyway. */
+export const windowReady = () => invoke<void>("window_ready");
+
 // What doesn't work comes as a notice, and the command still returns normally.
 
 /** Opens the login window, also to log in again. Returns once it is closed. */

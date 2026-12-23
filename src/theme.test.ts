@@ -14,7 +14,6 @@ function system(isLight: boolean) {
 }
 
 beforeEach(() => {
-  localStorage.clear();
   delete document.documentElement.dataset.colors;
 });
 
@@ -45,17 +44,12 @@ test("a change in Windows shows at once, but only with the system theme", () => 
   expect(colors()).toBe("graphite");
 });
 
-test("the next start already begins with the last theme", () => {
-  system(false);
-  showTheme("light", "plain");
-  delete document.documentElement.dataset.colors;
+test("back at the system theme, the window's own change is followed", () => {
+  // The window was forced to light, so that is what the page is told first.
+  const change = system(true);
   startTheme();
-  expect(colors()).toBe("white");
-});
-
-test("a damaged memory of the theme is ignored", () => {
-  system(false);
-  localStorage.setItem("theme", "pink");
-  startTheme();
+  showTheme("light", "tone");
+  showTheme("system", "tone");
+  change(false);
   expect(colors()).toBe("graphite");
 });

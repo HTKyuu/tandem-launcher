@@ -22,6 +22,7 @@ pub fn run() {
         .on_window_event(commands::on_window_event)
         .invoke_handler(tauri::generate_handler![
             commands::get_state,
+            commands::window_ready,
             commands::add_account,
             commands::remove_account,
             commands::add_game,

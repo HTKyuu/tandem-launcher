@@ -34,8 +34,6 @@ function restart(notice: Notice, time = SHOWN_MS): void {
 }
 
 function timeIsUp(notice: Notice): void {
-  // Nobody sees it. The time starts again when the window is back.
-  if (document.hidden) return;
   const isRead = notices.matches(":hover") || notices.contains(document.activeElement);
   if (isRead) restart(notice, 1000);
   else close(notice);
@@ -47,7 +45,3 @@ function close(notice: Notice): void {
   notice.element.toggleAttribute("data-out", true);
   setTimeout(() => notice.element.remove(), LEAVING_MS);
 }
-
-document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) shown.forEach((notice) => restart(notice));
-});

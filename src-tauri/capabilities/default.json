@@ -6,6 +6,7 @@
   "permissions": [
     "core:default",
     "allow-get-state",
+    "allow-window-ready",
     "allow-add-account",
     "allow-remove-account",
     "allow-add-game",
