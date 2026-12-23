@@ -14,6 +14,7 @@ const COMMANDS: &[&str] = &[
     "set_autostart",
     "play",
     "close_running",
+    "rejoin",
     "set_hidden",
 ];
 

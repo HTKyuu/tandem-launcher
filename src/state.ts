@@ -42,11 +42,14 @@ export type Running = {
   userId: number;
   placeId: number | null;
   /** When it failed: the server it couldn't join. null if its log never said that
-   * it joins, so it may be in the game all the same. */
+   * it joins, so it may be in the game all the same. When it was kicked or
+   * disconnected: the server it was in. */
   gameId: string | null;
   gameName: string | null;
-  phase: "starting" | "joining" | "inGame" | "inApp" | "failed";
-  /** What to show when it failed. */
+  /** "kicked" is for idling only. Its Roblox may be gone if it couldn't rejoin. */
+  phase: "starting" | "joining" | "inGame" | "inApp" | "failed" | "kicked" | "disconnected";
+  /** What to show when it failed. When it was kicked or disconnected: the reason in
+   * Roblox's words, or null if there is none. */
   message: string | null;
   sinceMs: number;
   /** Whether its window is to be hidden, also while it isn't open yet. */
@@ -134,6 +137,13 @@ export const play = (userIds: number[], placeText: string) =>
 
 /** Closes the account's Roblox or cancels its start. Can take a few seconds. */
 export const closeRunning = (userId: number) => invoke<void>("close_running", { userId });
+
+/** Closes running accounts and starts them again one after another: in the same
+ * server, or in the same place on any server. Without a `gameId` it is always any.
+ * Returns at once, and each stays as it is until its turn. Nothing happens to those
+ * that start or join, are being closed or wait for their turn already. */
+export const rejoin = (userIds: number[], sameServer: boolean) =>
+  invoke<void>("rejoin", { userIds, sameServer });
 
 /** Hides the windows of running accounts or shows them again. Returns at once. */
 export const setHidden = (userIds: number[], hidden: boolean) =>

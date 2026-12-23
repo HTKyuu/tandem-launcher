@@ -1,5 +1,7 @@
 //! Starts accounts together and keeps the list of what is running.
 
+mod heard;
+mod rejoin;
 pub mod roblox;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,13 +14,12 @@ use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::link::Target;
 use crate::log_reader::LogEvent;
+use heard::Heard;
+use rejoin::{Again, Tries};
 
 /// How long the others wait for the first one's game id, once its Roblox is
 /// open.
 const GAME_ID_WITHIN: Duration = Duration::from_secs(60);
-/// How long an account has to begin to join once its Roblox is open, and then
-/// to arrive.
-const JOIN_WITHIN: Duration = Duration::from_secs(60);
 
 /// How often hidden clients are looked at, because Roblox opens windows by
 /// itself. It does that mostly until it has been in the game for a while.
@@ -31,8 +32,8 @@ const HIDE_WITHIN: Duration = Duration::from_secs(1);
 /// A game that loads needs its memory, and lets go of most of it afterwards.
 const TRIM_AFTER_JOINING: Duration = Duration::from_secs(15);
 /// How long after its first window a client counts as in the game if its log
-/// never said anything.
-const LOADED_WITHOUT_LOG: Duration = Duration::from_secs(60);
+/// never said so.
+const LOADED_AFTER: Duration = Duration::from_secs(60);
 const TRIM_EVERY: Duration = Duration::from_secs(60);
 /// From the second time on. So many bytes are fine.
 const TRIM_ABOVE: u64 = 500 * 1024 * 1024;
@@ -52,6 +53,12 @@ pub enum Phase {
     /// in there. Without one its log never said that it joins, or there is no
     /// log, so it may be in the game all the same.
     Failed,
+    /// Roblox disconnected it because nobody touched it for 20 minutes. Keeps
+    /// the place and game id. Its Roblox is usually still open, but not if it
+    /// couldn't be opened again.
+    Kicked,
+    /// It lost its server in another way. Keeps the place and game id.
+    Disconnected,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +73,8 @@ pub struct Running {
     pub since_ms: u64,
     /// Whether its window is to be hidden, also while it isn't open yet.
     pub hidden: bool,
+    /// Why it is `Kicked` or `Disconnected`, if Roblox said it.
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,12 +91,14 @@ pub enum PlayError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Notice {
     AlreadyRunning(u64),
-    /// It is open but didn't join, so it has to be closed before a new try.
+    /// It is open but in no game, so it has to be closed before a new try.
     CloseFirst(u64),
     Failed(u64, PlayError),
     MaybeDifferentServers,
     /// Roblox renewed the account's login, but it couldn't be saved.
     LoginNotSaved(u64),
+    /// It was kicked for idling, and joining again by itself didn't work.
+    RejoinFailed(u64),
 }
 
 /// Where the notices of one `play` go as soon as something happens, also after
@@ -169,7 +180,10 @@ struct Inner<S> {
     runs: AtomicU64,
     /// Hidden windows go back on the taskbar instead of being shown.
     quits: AtomicBool,
-    /// Held by the `play` whose accounts are starting.
+    /// Accounts rejoin by themselves after an idle kick.
+    rejoins: AtomicBool,
+    /// Held by the `play` whose accounts are starting, or while one account starts
+    /// again.
     one_group: tokio::sync::Mutex<()>,
 }
 
@@ -189,6 +203,11 @@ struct Entry {
     /// How long others wait for its game id.
     wait_until: Instant,
     window: Window,
+    /// When the person or the setting hid it the last time.
+    hidden_at: Instant,
+    /// Set until its new client is open.
+    again: Option<Again>,
+    tries: Tries,
 }
 
 /// What `watch_windows` knows about the windows of a client. A new client after
@@ -206,8 +225,6 @@ struct Window {
     began_at: Option<Instant>,
     /// Whether a window was seen since its process was found.
     had_window: bool,
-    /// Its log said something, so it will also say when it is in the game.
-    has_log: bool,
     /// When it got into a game the last time.
     joined_at: Option<Instant>,
     trimmed_at: Option<Instant>,
@@ -225,13 +242,13 @@ impl Window {
     fn is_early(&self) -> bool {
         match self.joined_at {
             Some(at) => at.elapsed() < EARLY,
-            None => !self.is_loaded_without_log(),
+            None => !self.had_time_to_load(),
         }
     }
 
-    fn is_loaded_without_log(&self) -> bool {
-        let began_at = self.began_at.filter(|_| !self.has_log);
-        began_at.is_some_and(|at| at.elapsed() >= LOADED_WITHOUT_LOG)
+    /// Only counts if it didn't join.
+    fn had_time_to_load(&self) -> bool {
+        self.began_at.is_some_and(|at| at.elapsed() >= LOADED_AFTER)
     }
 
     /// Whether the look at `looked_at` saw a window that it wasn't told about, or
@@ -248,7 +265,7 @@ impl Window {
         let (is_time, above) = match (self.trimmed_at, self.joined_at) {
             (Some(at), _) => (at.elapsed() >= TRIM_EVERY, TRIM_ABOVE),
             (None, Some(at)) => (at.elapsed() >= TRIM_AFTER_JOINING, 0),
-            (None, None) => (self.is_loaded_without_log(), 0),
+            (None, None) => (self.had_time_to_load(), 0),
         };
         is_time.then_some(Action::Trim { above })
     }
@@ -286,7 +303,11 @@ impl Entry {
                 .game_id
                 .as_ref()
                 .filter(|_| self.running.place_id == Some(place_id)),
-            Phase::Starting | Phase::InApp | Phase::Failed => None,
+            Phase::Starting
+            | Phase::InApp
+            | Phase::Failed
+            | Phase::Kicked
+            | Phase::Disconnected => None,
         }
     }
 
@@ -315,6 +336,8 @@ impl Entry {
 struct Group {
     place_id: Option<u64>,
     same_server: bool,
+    /// The server to go to, if that is known from the beginning.
+    game_id: Option<String>,
     notices: Notices,
     members: Mutex<Members>,
 }
@@ -338,7 +361,7 @@ struct Unstarted<'a, S> {
 impl<S> Drop for Unstarted<'_, S> {
     fn drop(&mut self) {
         self.inner.change(|entries| {
-            entries.retain(|entry| entry.handle.is_some() || !self.runs.contains(&entry.run));
+            entries.retain(|entry| !self.runs.contains(&entry.run));
         });
     }
 }
@@ -356,6 +379,7 @@ impl<S: Starter + 'static> Sessions<S> {
                 late_timeouts: AtomicU64::new(0),
                 runs: AtomicU64::new(0),
                 quits: AtomicBool::new(false),
+                rejoins: AtomicBool::new(false),
                 one_group: tokio::sync::Mutex::default(),
             }),
         }
@@ -380,7 +404,7 @@ impl<S: Starter + 'static> Sessions<S> {
             let _ = notices.send(notice);
         };
         refused.into_iter().for_each(tell);
-        let _unstarted = Unstarted {
+        let mut unstarted = Unstarted {
             inner,
             runs: accepted.iter().map(|&(run, _)| run).collect(),
         };
@@ -388,6 +412,7 @@ impl<S: Starter + 'static> Sessions<S> {
         let group = Arc::new(Group {
             place_id,
             same_server,
+            game_id: None,
             notices: notices.clone(),
             members: Mutex::default(),
         });
@@ -413,6 +438,7 @@ impl<S: Starter + 'static> Sessions<S> {
             match result {
                 Ok(started) => {
                     if inner.clone().opened(&group, run, started).await {
+                        unstarted.runs.retain(|&other| other != run);
                         let mut members = locked(&group.members);
                         members.runs.push(run);
                         if members.gave_up && !maybe_different {
@@ -445,6 +471,7 @@ impl<S: Starter + 'static> Sessions<S> {
                 .position(|entry| entry.running.user_id == user_id)?;
             let entry = &mut entries[index];
             entry.closing = true;
+            entry.again = None;
             if entry.handle.is_none() {
                 // `play` notices that it is gone.
                 entries.remove(index);
@@ -466,6 +493,9 @@ impl<S: Starter + 'static> Sessions<S> {
                 let running = &mut entry.running;
                 if running.hidden != hidden && users.contains(&running.user_id) {
                     running.hidden = hidden;
+                    if hidden {
+                        entry.hidden_at = Instant::now();
+                    }
                     (entry.window.visible, entry.window.told_at) = (None, None);
                 }
             }
@@ -528,7 +558,9 @@ impl<S> Inner<S> {
             for &user_id in users {
                 if let Some(entry) = entries.iter().find(|e| e.running.user_id == user_id) {
                     notices.push(match entry.running.phase {
-                        Phase::Failed => Notice::CloseFirst(user_id),
+                        Phase::Failed | Phase::Kicked | Phase::Disconnected => {
+                            Notice::CloseFirst(user_id)
+                        }
                         _ => Notice::AlreadyRunning(user_id),
                     });
                     continue;
@@ -544,6 +576,7 @@ impl<S> Inner<S> {
                         phase: Phase::Starting,
                         since_ms: now_ms(),
                         hidden: !shown.contains(&user_id),
+                        reason: None,
                     },
                     handle: None,
                     closing: false,
@@ -551,6 +584,9 @@ impl<S> Inner<S> {
                     sent_to: None,
                     wait_until: Instant::now(),
                     window: Window::default(),
+                    hidden_at: Instant::now(),
+                    again: None,
+                    tries: Tries::default(),
                 });
             }
         });
@@ -670,7 +706,7 @@ impl<S> Inner<S> {
                 }
                 game_id
             }
-            _ => None,
+            _ => group.game_id.clone(),
         };
         if let Some(me) = entries.iter_mut().find(|entry| entry.run == run) {
             me.sent_to = game_id.clone();
@@ -806,6 +842,7 @@ impl<S: Starter + 'static> Inner<S> {
                 return false;
             };
             entry.handle = Some(handle);
+            entry.again = None;
             entry.window = Window::opened();
             entry.wait_until = Instant::now() + GAME_ID_WITHIN;
             entry.running.since_ms = now_ms();
@@ -837,57 +874,45 @@ impl<S: Starter + 'static> Inner<S> {
             mut updating,
             ..
         } = started;
-        // The place and game id it went to last, unless it left there.
-        let mut server = None;
-        let opened = || place_id.map(|_| Instant::now() + JOIN_WITHIN);
-        let mut join_until = opened();
+        let mut heard = Heard::opened(place_id);
         let ended = loop {
+            let time = heard.time();
             tokio::select! {
                 biased;
                 ended = &mut ended => break ended,
                 Some(event) = events.recv() => {
-                    match &event {
-                        LogEvent::Joining { .. } => join_until = Some(Instant::now() + JOIN_WITHIN),
-                        LogEvent::Joined | LogEvent::Left => join_until = None,
-                    }
-                    self.update(run, |entry| {
-                        entry.window.has_log = true;
-                        if event == LogEvent::Joined {
-                            entry.window.joined_at = Some(Instant::now());
-                        }
-                        hear(&mut entry.running, &mut server, event);
-                    });
+                    self.update(run, |entry| heard.hear(entry, event));
                 }
                 // After the events, which are still about the ended client.
                 Ok(()) = updating.changed() => {
                     let updating = *updating.borrow_and_update();
-                    if updating {
-                        (server, join_until) = (None, None);
-                    } else {
-                        join_until = opened();
-                    }
+                    heard = if updating { Heard::default() } else { Heard::opened(place_id) };
                     self.update(run, |entry| {
                         entry.running.place_id = place_id;
                         entry.set_updating(updating);
                     });
                 }
-                () = sleep_until(join_until.unwrap_or_else(Instant::now)), if join_until.is_some() => {
-                    join_until = None;
-                    self.update(run, |entry| {
-                        entry.running.phase = Phase::Failed;
-                    });
+                () = sleep_until(time.unwrap_or_else(Instant::now)), if time.is_some() => {
+                    self.update(run, |entry| heard.time_is_up(entry));
+                    self.rejoin_by_itself(run, &notices);
                 }
             }
         };
-        let Ok(Err(error)) = ended else {
-            self.remove(run);
-            return;
-        };
-        if error == PlayError::TimedOut {
+        let error = ended.ok().and_then(Result::err);
+        if error == Some(PlayError::TimedOut) {
             // Before the entry goes, because then the next one may start.
             self.late_timeouts.fetch_add(1, Ordering::SeqCst);
         }
+        let stays = self.change(|entries| {
+            let entry = entries.iter_mut().find(|entry| entry.run == run);
+            entry.is_some_and(|entry| entry.stays_after_end(error.is_some()))
+        });
+        if stays {
+            self.rejoin_by_itself(run, &notices);
+            return;
+        }
         if let Some(entry) = self.remove(run)
+            && let Some(error) = error
             && !entry.closing
         {
             // Fails only if nobody listens.
@@ -905,35 +930,6 @@ impl<S: Starter + 'static> Inner<S> {
     }
 }
 
-/// Notes what the log says. Scripts in a game could fake that, so it only
-/// decides what is shown and which server others join.
-fn hear(running: &mut Running, server: &mut Option<(u64, String)>, event: LogEvent) {
-    match event {
-        LogEvent::Joining { game_id, place_id } => {
-            running.phase = Phase::Joining;
-            running.place_id = Some(place_id);
-            running.game_id = Some(game_id.clone());
-            *server = Some((place_id, game_id));
-        }
-        LogEvent::Joined => {
-            running.phase = Phase::InGame;
-            if let Some((place_id, game_id)) = server.clone() {
-                running.place_id = Some(place_id);
-                running.game_id = Some(game_id);
-            }
-        }
-        LogEvent::Left => {
-            // While joining this can be a late line about the server before.
-            // Then `Joined` still comes, and is about the new one.
-            if running.phase == Phase::InGame {
-                *server = None;
-            }
-            running.phase = Phase::InApp;
-            running.game_id = None;
-        }
-    }
-}
-
 fn now_ms() -> u64 {
     let time = SystemTime::now().duration_since(UNIX_EPOCH);
     time.unwrap_or_default().as_millis() as u64
@@ -941,11 +937,15 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    mod rejoin;
+
     use super::*;
     use std::collections::{HashMap, HashSet};
 
     use tokio::task::JoinHandle;
     use tokio::time::sleep;
+
+    use super::heard::JOIN_WITHIN;
 
     const PLACE: u64 = 1818;
     const OTHER_PLACE: u64 = 4820173365;
@@ -1104,6 +1104,8 @@ mod tests {
             let (error, joins_after) = {
                 let mut state = self.state();
                 assert!(!state.starting, "two starts at once");
+                let is_open = state.clients.contains_key(&handle(user_id));
+                assert!(!is_open, "its client is still open");
                 state.starting = true;
                 let after = state.began.elapsed().as_secs();
                 state.starts.push((user_id, target.clone(), after));
@@ -1732,6 +1734,7 @@ mod tests {
         let group = Group {
             place_id: None,
             same_server: false,
+            game_id: None,
             notices: mpsc::unbounded_channel().0,
             members: Mutex::default(),
         };
@@ -1869,8 +1872,6 @@ mod tests {
         }
         sleep(SECOND).await;
         fake.told();
-        // Its log is there, but it never gets into the game.
-        fake.say(2, joining(&server_of(2), PLACE)).await;
 
         sessions.set_hidden(&[1], false);
         sleep(Duration::from_millis(1)).await;
@@ -1882,6 +1883,7 @@ mod tests {
         fake.open_window(1);
         fake.say(1, LogEvent::Joined).await;
         sleep(5 * 60 * SECOND).await;
+        fake.state().acts.retain(|act| act.0 != handle(2));
         assert_eq!(fake.told(), []);
 
         // Until the person hides it, and then at once.
@@ -2097,6 +2099,21 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn without_a_log_and_a_window_the_process_counts() {
         let (_sessions, fake) = hidden(&[1]).await;
+        sleep(59 * SECOND).await;
+        assert_eq!(fake.told(), []);
+        assert_eq!(fake.looks_during(SECOND / 2).await, [250]);
+
+        sleep(3 * SECOND).await;
+
+        assert_eq!(fake.told(), [(1, TRIM)]);
+        assert_eq!(fake.looks_during(21 * SECOND).await, [2000; 9]);
+    }
+
+    /// It says something, but not that it is in the game.
+    #[tokio::test(start_paused = true)]
+    async fn a_log_without_a_join_counts_like_none() {
+        let (_sessions, fake) = hidden(&[1]).await;
+        fake.say(1, joining(&server_of(1), PLACE)).await;
         sleep(59 * SECOND).await;
         assert_eq!(fake.told(), []);
         assert_eq!(fake.looks_during(SECOND / 2).await, [250]);

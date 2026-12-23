@@ -110,6 +110,26 @@ export const examples: Snapshot[] = [
         "message": "This account hasn't joined yet. Check its Roblox window.",
         "sinceMs": 1766500000005,
         "hidden": true
+      },
+      {
+        "userId": 7,
+        "placeId": 1818,
+        "gameId": "0a1b2c3d-4e5f-6789-abcd-000000000001",
+        "gameName": "Crossroads",
+        "phase": "kicked",
+        "message": null,
+        "sinceMs": 1766500000006,
+        "hidden": true
+      },
+      {
+        "userId": 8,
+        "placeId": 1818,
+        "gameId": "0a1b2c3d-4e5f-6789-abcd-000000000001",
+        "gameName": "Crossroads",
+        "phase": "disconnected",
+        "message": "The server has shut down",
+        "sinceMs": 1766500000007,
+        "hidden": true
       }
     ]
   },

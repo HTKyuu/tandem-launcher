@@ -8,7 +8,7 @@
 //   expired        the second account has to log in again
 //   sel=1,2        the selected accounts, the third and fourth without it
 //   running=1,2    accounts that are running
-//   home=…         what Home shows: usual, states, unheard, many or long
+//   home=…         what Home shows: usual, states, unheard, out, many or long
 //   stuck          a Roblox that is closed stays open
 //   broken         the state can't be read
 //   windows=…      which Roblox windows are hidden: hideAll, onlyMain or showAll
@@ -103,6 +103,13 @@ const scenes: Record<string, () => Running[]> = {
     since(2, 90, HARBOR, "failed"),
     since(3, 95, SKY, "failed", server(2)),
   ],
+  out: () => [
+    since(1, 1450, HARBOR, "inGame", server(1)),
+    since(2, 1440, HARBOR, "kicked", server(1)),
+    { ...since(3, 1430, HARBOR, "disconnected", server(1)), message: "You were kicked by the game" },
+    since(4, 1300, SKY, "kicked", server(2)),
+    since(5, 1290, SKY, "disconnected", server(2)),
+  ],
   many: () =>
     Array.from({ length: 12 }, (_, i) =>
       since(i + 1, 4000 - i * 290, [HARBOR, SKY, DUNGEON, HARBOR][i % 4], "inGame", server(i % 4)),
@@ -196,6 +203,9 @@ async function answer(command: string, args: unknown): Promise<unknown> {
       if (query.has("stuck")) return;
       state.running = state.running.filter(({ userId }) => userId !== (args as { userId: number }).userId);
       return send();
+    case "rejoin":
+      // Like Rust, it doesn't wait for them.
+      return void rejoin(args as { userIds: number[]; sameServer: boolean });
     case "set_hidden": {
       const { userIds, hidden } = args as { userIds: number[]; hidden: boolean };
       for (const one of state.running) if (userIds.includes(one.userId)) one.hidden = hidden;
@@ -247,8 +257,7 @@ async function addGame(text: string): Promise<boolean> {
 }
 
 /** One after another, like Rust. */
-async function open(started: Running[]): Promise<void> {
-  const gameId = server(Date.now() % 1e12);
+async function open(started: Running[], gameId = server(Date.now() % 1e12)): Promise<void> {
   for (const one of started) {
     await pause(900);
     one.sinceMs = Date.now();
@@ -264,6 +273,18 @@ async function open(started: Running[]): Promise<void> {
       }
       await send();
     })();
+  }
+}
+
+async function rejoin({ userIds, sameServer }: { userIds: number[]; sameServer: boolean }): Promise<void> {
+  for (const userId of userIds) {
+    const one = state.running.find((running) => running.userId === userId);
+    if (!one || one.placeId === null || one.phase === "starting" || one.phase === "joining") continue;
+    const gameId = sameServer ? (one.gameId ?? undefined) : undefined;
+    now(one, "starting");
+    await send();
+    await pause(900);
+    await open([one], gameId);
   }
 }
 
@@ -283,7 +304,7 @@ async function play({ userIds, placeText }: { userIds: number[]; placeText: stri
     if (open) {
       const { displayName } = state.accounts.find((account) => account.userId === userId)!;
       const text =
-        open.phase === "failed"
+        ["failed", "kicked", "disconnected"].includes(open.phase)
           ? `Close ${displayName} first, then press Play again.`
           : `${displayName} is already running.`;
       await emit("notice", { text });

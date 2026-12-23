@@ -17,7 +17,7 @@ use crate::lock::LockState;
 use crate::login::LoginError;
 use crate::model::{Account, Game, Saved, Secret, Settings, Windows};
 use crate::requests::Requests;
-use crate::sessions::{Notice, PlayError, Sessions, Starter};
+use crate::sessions::{Notice, Notices, PlayError, Sessions, Starter};
 use crate::storage::{Store, with_retries};
 use crate::web::{Web, WebError};
 
@@ -72,11 +72,13 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         requests: Requests,
         notices: mpsc::UnboundedSender<String>,
     ) -> Arc<Launcher<S, C>> {
+        let sessions = Sessions::new(starter);
+        sessions.set_rejoin(store.saved().settings.rejoin);
         Arc::new(Launcher {
             store,
             web,
             requests,
-            sessions: Sessions::new(starter),
+            sessions,
             computer,
             changed: watch::Sender::new(()),
             notices,
@@ -378,6 +380,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         })
         .await;
         let (saved, revision) = self.on_store(Store::saved_and_revision).await;
+        self.sessions.set_rejoin(saved.settings.rejoin);
         SavedSettings {
             settings: saved.settings,
             revision,
@@ -462,8 +465,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         })
         .await;
 
-        let (sender, notices) = mpsc::unbounded_channel();
-        tokio::spawn(self.clone().tell_of_play(notices));
+        let sender = self.notices_of_play();
         let this = self.clone();
         let same_server = saved.settings.same_server;
         let shown = shown(&saved, &users);
@@ -484,6 +486,16 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         true
     }
 
+    /// Closes running accounts and starts them again, in the same server or in the
+    /// same place on any server. Returns at once. Not while the app is quitting.
+    pub fn rejoin(self: &Arc<Self>, users: &[u64], same_server: bool) {
+        if self.requests.is_closed() {
+            return;
+        }
+        let notices = self.notices_of_play();
+        self.sessions.rejoin(users, same_server, notices);
+    }
+
     pub async fn close_running(&self, user_id: u64) {
         self.sessions.close(user_id).await;
     }
@@ -501,6 +513,13 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
     fn tell(&self, text: impl Into<String>) {
         // Fails only if nobody listens.
         let _ = self.notices.send(text.into());
+    }
+
+    /// For one play or one rejoin.
+    fn notices_of_play(self: &Arc<Self>) -> Notices {
+        let (sender, notices) = mpsc::unbounded_channel();
+        tokio::spawn(self.clone().tell_of_play(notices));
+        sender
     }
 
     /// Passes on the notices of one play, until all its clients are gone.
@@ -571,7 +590,8 @@ fn user_of(notice: Notice) -> Option<u64> {
         Notice::AlreadyRunning(user_id)
         | Notice::CloseFirst(user_id)
         | Notice::Failed(user_id, _)
-        | Notice::LoginNotSaved(user_id) => Some(user_id),
+        | Notice::LoginNotSaved(user_id)
+        | Notice::RejoinFailed(user_id) => Some(user_id),
         Notice::MaybeDifferentServers => None,
     }
 }
@@ -590,7 +610,8 @@ fn once_per_play(notice: Notice) -> Option<Notice> {
             PlayError::LoginExpired | PlayError::TooManyRequests | PlayError::TimedOut,
         )
         | Notice::AlreadyRunning(_)
-        | Notice::CloseFirst(_) => None,
+        | Notice::CloseFirst(_)
+        | Notice::RejoinFailed(_) => None,
     }
 }
 
@@ -631,7 +652,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use crate::log_reader::LogEvent;
-    use crate::sessions::{Action, Notices, Phase, Route, Started};
+    use crate::sessions::{Action, Phase, Route, Started};
 
     const COOKIE: &str = "_|WARNING:-DO-NOT-SHARE-THIS.--fake-test-cookie-1234567890";
     const WHO: &str = "/v1/users/authenticated";
@@ -1115,6 +1136,103 @@ mod tests {
         test.launcher.set_hidden(&[1], true);
         sleep(OPENING).await;
         assert_eq!(acts(), []);
+    }
+
+    /// Roblox kicks the account for idling. Until a new client could be open.
+    async fn idle_kick(test: &Test, user_id: u64) {
+        let joining = LogEvent::Joining {
+            game_id: GAME_ID.into(),
+            place_id: 1818,
+        };
+        let kick = LogEvent::Disconnected {
+            code: Some(278),
+            reason: None,
+        };
+        for event in [joining, LogEvent::Joined, kick] {
+            test.roblox.say(user_id, event).await;
+        }
+        sleep(3 * OPENING).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_kick_rejoins_only_if_the_person_wants_that() {
+        let mut test = Test::any_server();
+        test.launcher.play(&[1, 2, 3], "1818").await;
+        sleep(4 * OPENING).await;
+        idle_kick(&test, 1).await;
+        assert_eq!(test.starts().len(), 3);
+
+        test.set(|settings| settings.rejoin = true).await;
+        idle_kick(&test, 2).await;
+        assert_eq!(test.starts()[3..], [(2, Some(1818))]);
+
+        test.set(|settings| settings.rejoin = false).await;
+        idle_kick(&test, 3).await;
+        assert_eq!(test.starts().len(), 4);
+        let snapshot = test.launcher.snapshot().await.unwrap();
+        let phases = snapshot.running.iter().map(|running| running.phase);
+        let expected = [Phase::Kicked, Phase::Starting, Phase::Kicked];
+        assert_eq!(phases.collect::<Vec<_>>(), expected);
+        assert!(test.told().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejoin_that_fails_is_told_with_the_name() {
+        let mut test = Test::any_server();
+        // As it was saved the last time.
+        let rejoin = |saved: &mut Saved| saved.settings.rejoin = true;
+        test.launcher.store.update(rejoin).unwrap();
+        let test_again = Launcher::new(
+            test.launcher.store.clone(),
+            test.launcher.web.clone(),
+            test.roblox.clone(),
+            FakeComputer {
+                panics: AtomicBool::new(false),
+                lock: watch::Sender::new(LockState::Held),
+                autostart: AtomicBool::new(false),
+                works: true,
+            },
+            Requests::default(),
+            test.launcher.notices.clone(),
+        );
+        test.launcher = test_again;
+        test.launcher.play(&[1], "1818").await;
+        sleep(2 * OPENING).await;
+        locked(&test.roblox.0)
+            .errors
+            .insert(1, PlayError::NoConnection);
+
+        idle_kick(&test, 1).await;
+        sleep(Duration::from_secs(60)).await;
+
+        let notice = "User 1 couldn't rejoin. Use Rejoin server in its menu.";
+        assert_eq!(test.told(), [notice]);
+        assert_eq!(test.starts().len(), 4);
+        assert_eq!(test.listed(), [1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_person_rejoins_but_not_while_quitting() {
+        let mut test = Test::any_server();
+        test.launcher.play(&[1, 2], "1818").await;
+        sleep(3 * OPENING).await;
+        for user_id in [1, 2] {
+            test.roblox.say(user_id, LogEvent::Joined).await;
+        }
+
+        locked(&test.roblox.0)
+            .errors
+            .insert(1, PlayError::LoginExpired);
+        test.launcher.rejoin(&[1], false);
+        sleep(2 * OPENING).await;
+        assert_eq!(test.starts().len(), 3);
+        assert_eq!(test.told(), ["User 1 has to log in again."]);
+
+        test.launcher.requests.close();
+        test.launcher.rejoin(&[2], true);
+        sleep(2 * OPENING).await;
+        assert_eq!(test.starts().len(), 3);
+        assert!(locked(&test.roblox.0).open.contains_key(&2));
     }
 
     #[tokio::test]

@@ -14,33 +14,96 @@ use crate::link::{is_game_id, place_id};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LogEvent {
-    Joining { game_id: String, place_id: u64 },
+    Joining {
+        game_id: String,
+        place_id: u64,
+    },
     Joined,
+    /// The person left the game or closes the window.
     Left,
+    /// The game sends the account to another server.
+    Teleported,
+    /// Comes when a connection ends, also when a teleport ends one. Then it can
+    /// even come after `Joined`, and is still about the server before.
+    ClientDisconnect,
+    /// Comes with it, but always before the next server.
+    ConnectionEnded,
+    /// Why Roblox ended the connection. One end can bring several of these.
+    Disconnected {
+        code: Option<u32>,
+        /// Plain text for the person, without links and secrets.
+        reason: Option<String>,
+    },
 }
 
 const READ_EVERY: Duration = Duration::from_millis(500);
 /// A longer line is dropped, the lines the launcher needs are short.
 const LONGEST_LINE: usize = 64 * 1024;
+/// Of the reason for the person, in characters.
+const LONGEST_REASON: usize = 120;
+const LONGEST_WORD: usize = 30;
 
 /// How much earlier than the start a log may have been created.
 const TOLERANCE: Duration = Duration::from_secs(2);
 
+/// What a connection that ends writes. All of these only count from Roblox's
+/// network code.
+const CLIENT_DISCONNECT: &str = "Client:Disconnect";
+const CONNECTION_ENDED: &str = "Time to disconnect replication data:";
+/// Public reports say that these tell why, with a number or a sentence. No log on
+/// the computer this was made on had one, not even at a teleport. If a real kick
+/// turns out to write something else, this is the place for it.
+const REASON_CODES: [&str; 2] = [
+    "Sending disconnect with reason: ",
+    "Disconnect reason received: ",
+];
+const REASON_SENTENCE: &str = "Client has been disconnected with reason:";
+
 /// What a line of the log says. The text of a line can come from chat and
-/// scripts, so a join counts only where Roblox itself writes it.
+/// scripts, so everything counts only where Roblox itself writes it.
 pub fn read_line(line: &str) -> Option<LogEvent> {
     let (tag, message) = split_line(line)?;
     match tag {
         "FLog::Output" => read_join(message),
         "FLog::Network" if message.starts_with("serverId:") => Some(LogEvent::Joined),
-        "FLog::Network" if message.starts_with("Time to disconnect replication data:") => {
-            Some(LogEvent::Left)
-        }
         "FLog::SingleSurfaceApp" if message.starts_with("leaveUGCGameInternal") => {
             Some(LogEvent::Left)
         }
+        "FLog::SessionTransitionFSM" if message.starts_with("Teleported") => {
+            Some(LogEvent::Teleported)
+        }
+        _ if is_network(tag) => read_end(message),
         _ => None,
     }
+}
+
+/// `FLog::Network`, `DFLog::NetworkClient` and the like.
+fn is_network(tag: &str) -> bool {
+    let name = tag.strip_prefix('D').unwrap_or(tag);
+    name.starts_with("FLog::Network")
+}
+
+/// What it says about the end of a connection.
+fn read_end(message: &str) -> Option<LogEvent> {
+    if message.starts_with(CLIENT_DISCONNECT) {
+        return Some(LogEvent::ClientDisconnect);
+    }
+    if message.starts_with(CONNECTION_ENDED) {
+        return Some(LogEvent::ConnectionEnded);
+    }
+    if let Some(sentence) = message.strip_prefix(REASON_SENTENCE) {
+        return Some(LogEvent::Disconnected {
+            code: None,
+            reason: plain_reason(sentence),
+        });
+    }
+    let mut codes = REASON_CODES.iter();
+    let code = codes.find_map(|start| message.strip_prefix(start))?;
+    let digits = code.split(|c: char| !c.is_ascii_digit()).next()?;
+    Some(LogEvent::Disconnected {
+        code: digits.parse().ok(),
+        reason: None,
+    })
 }
 
 /// The tag and the message of `time,seconds,thread,level[,word] [tag] message`.
@@ -50,6 +113,34 @@ fn split_line(line: &str) -> Option<(&str, &str)> {
         return None;
     }
     rest.split_once("] ")
+}
+
+/// Shortens the reason and leaves out what looks like a link, a ticket or a
+/// cookie. None if nothing is left.
+fn plain_reason(sentence: &str) -> Option<String> {
+    let words = sentence.split_whitespace().filter(|word| is_harmless(word));
+    let reason = words.collect::<Vec<_>>().join(" ");
+    let mut reason: String = reason.chars().filter(|c| !c.is_control()).collect();
+    if let Some((cut, _)) = reason.char_indices().nth(LONGEST_REASON) {
+        let last = reason[..cut].char_indices().next_back()?.0;
+        reason.truncate(last);
+        reason.push('…');
+    }
+    (!reason.is_empty()).then_some(reason)
+}
+
+/// Links have a dot between letters or a colon inside, and tickets and cookies
+/// are long.
+fn is_harmless(word: &str) -> bool {
+    let chars: Vec<char> = word.chars().collect();
+    let is_joined = |three: &[char]| {
+        let [before, middle, after] = three else {
+            return false;
+        };
+        let is_dot = *middle == '.' && before.is_alphabetic() && after.is_alphabetic();
+        is_dot || *middle == ':' && !(before.is_numeric() && after.is_numeric())
+    };
+    chars.len() <= LONGEST_WORD && !chars.windows(3).any(is_joined)
 }
 
 fn read_join(message: &str) -> Option<LogEvent> {
@@ -268,7 +359,7 @@ mod tests {
             [
                 joining(GAME_ID, 4820173365),
                 LogEvent::Joined,
-                LogEvent::Left,
+                LogEvent::ConnectionEnded,
                 joining(OTHER_GAME_ID, 1818),
                 LogEvent::Joined,
             ]
@@ -276,14 +367,117 @@ mod tests {
     }
 
     #[test]
-    fn left_and_disconnected_are_left() {
-        for message in [
-            "[FLog::Network] Time to disconnect replication data: 0.012",
-            "[FLog::SingleSurfaceApp] leaveUGCGameInternal",
+    fn tells_leaving_from_a_connection_that_ended() {
+        for (message, event) in [
+            (
+                "[FLog::SingleSurfaceApp] leaveUGCGameInternal",
+                LogEvent::Left,
+            ),
+            (
+                "[DFLog::NetworkClient] Client:Disconnect",
+                LogEvent::ClientDisconnect,
+            ),
+            (
+                "[FLog::Network] Time to disconnect replication data: 0.012",
+                LogEvent::ConnectionEnded,
+            ),
+            (
+                "[FLog::SessionTransitionFSM] Teleported.",
+                LogEvent::Teleported,
+            ),
         ] {
             let line = format!("{START} {message}");
-            assert_eq!(read_line(&line), Some(LogEvent::Left), "{line}");
+            assert_eq!(read_line(&line), Some(event), "{line}");
         }
+    }
+
+    fn disconnected(code: Option<u32>, reason: Option<&str>) -> Option<LogEvent> {
+        Some(LogEvent::Disconnected {
+            code,
+            reason: reason.map(String::from),
+        })
+    }
+
+    #[test]
+    fn reads_why_it_was_disconnected() {
+        let idle = "You were disconnected for being idle 20 minutes";
+        let sentence = format!("Client has been disconnected with reason: {idle}");
+        for (message, event) in [
+            (
+                "Sending disconnect with reason: 278",
+                disconnected(Some(278), None),
+            ),
+            (
+                "Disconnect reason received: 267",
+                disconnected(Some(267), None),
+            ),
+            (
+                "Disconnect reason received: 278, bye",
+                disconnected(Some(278), None),
+            ),
+            ("Disconnect reason received: Idle", disconnected(None, None)),
+            (&sentence, disconnected(None, Some(idle))),
+            (
+                "Client has been disconnected with reason: ",
+                disconnected(None, None),
+            ),
+        ] {
+            for tag in ["FLog::Network", "DFLog::NetworkClient"] {
+                let line = format!("{START} [{tag}] {message}\r\n");
+                assert_eq!(read_line(&line), event, "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn chat_cannot_fake_a_kick() {
+        for message in [
+            "Sending disconnect with reason: 278",
+            "Disconnect reason received: 278",
+            "Client has been disconnected with reason: idle",
+            "Client:Disconnect",
+            "Time to disconnect replication data: 0.012",
+            "Teleported.",
+        ] {
+            for text in [
+                format!("{START} [FLog::Output] {message}"),
+                format!("{START} [FLog::CreatorOutput] {message}"),
+                format!("{START} [FLog::Chat] {message}"),
+                format!("{START} [FLog::Chat] [FLog::Network] {message}"),
+                format!("{START} [FLog::Network] Player1: {message}"),
+                format!("{START} [Network] {message}"),
+                format!("[FLog::Network] {message}"),
+                format!("Player1 says [FLog::Network] {message}"),
+            ] {
+                assert_eq!(read_line(&text), None, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reason_is_short_and_without_links_and_secrets() {
+        let ticket = "A1b2C3d4".repeat(20);
+        let long = "word ".repeat(100);
+        for (sentence, expected) in [
+            ("  Too \t many   deaths. ", Some("Too many deaths.")),
+            ("Round 1.5 is over", Some("Round 1.5 is over")),
+            (
+                "Banned, see https://evil.example/x?a=1 or discord.gg/abc now",
+                Some("Banned, see or now"),
+            ),
+            ("roblox-player:1+gameinfo:abc", None),
+            (".ROBLOSECURITY=_|WARNING:-DO-NOT-SHARE-THIS.--abc", None),
+            (&format!("Bad ticket {ticket}"), Some("Bad ticket")),
+            ("a\u{7}b", Some("ab")),
+            (" ", None),
+        ] {
+            assert_eq!(plain_reason(sentence).as_deref(), expected, "{sentence}");
+        }
+
+        let short = plain_reason(&long).unwrap();
+        assert_eq!(short.chars().count(), LONGEST_REASON);
+        assert!(short.ends_with('…'));
+        assert!(plain_reason(&"ö ".repeat(300)).is_some());
     }
 
     #[test]

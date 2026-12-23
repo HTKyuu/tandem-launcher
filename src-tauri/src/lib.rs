@@ -38,6 +38,7 @@ pub fn run() {
         commands::set_autostart,
         commands::play,
         commands::close_running,
+        commands::rejoin,
         commands::set_hidden,
     ])
     .run(tauri::generate_context!())

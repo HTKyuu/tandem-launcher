@@ -16,6 +16,7 @@
     "allow-set-autostart",
     "allow-play",
     "allow-close-running",
+    "allow-rejoin",
     "allow-set-hidden"
   ]
 }

@@ -39,7 +39,7 @@ pub struct RunningAccount {
     pub game_id: Option<String>,
     pub game_name: Option<String>,
     pub phase: Phase,
-    /// Only for `Failed`.
+    /// Why it is in no game, if it is `Failed` or Roblox gave a reason.
     pub message: Option<String>,
     pub since_ms: u64,
     pub hidden: bool,
@@ -58,13 +58,12 @@ impl RunningAccount {
                 None => names.get(&place_id)?.clone(),
             }
         });
-        let message = (running.phase == Phase::Failed).then(|| {
-            let name = notices::name_of(saved, running.user_id);
-            match running.game_id {
-                Some(_) => notices::could_not_join(name),
-                None => notices::not_joined_yet(name),
-            }
-        });
+        let name = notices::name_of(saved, running.user_id);
+        let message = match (running.phase, &running.game_id) {
+            (Phase::Failed, Some(_)) => Some(notices::could_not_join(name)),
+            (Phase::Failed, None) => Some(notices::not_joined_yet(name)),
+            _ => running.reason,
+        };
         RunningAccount {
             user_id: running.user_id,
             place_id: running.place_id,
@@ -102,6 +101,7 @@ mod tests {
             phase,
             since_ms: 1_766_500_000_000 + user_id - 1,
             hidden: user_id != 1,
+            reason: None,
         }
     }
 
@@ -152,6 +152,11 @@ mod tests {
             running(4, Some(4343), None, Phase::Starting),
             running(5, None, None, Phase::InApp),
             running(6, Some(1818), None, Phase::Failed),
+            running(7, Some(1818), Some(1), Phase::Kicked),
+            Running {
+                reason: Some("The server has shut down".into()),
+                ..running(8, Some(1818), Some(1), Phase::Disconnected)
+            },
         ]
         .map(|running| RunningAccount::new(running, &saved, &names));
         Snapshot {

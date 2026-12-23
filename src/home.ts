@@ -73,14 +73,22 @@ function headOf({ gameId, running }: Group) {
 
   const name = gameName ?? (placeId === null ? "Roblox" : `Place ${placeId}`);
   if (has("inGame")) {
-    const count = running.filter((one) => one.phase !== "failed").length;
+    const count = running.filter((one) => !isOut(one)).length;
     const line = count > 1 ? `${count} accounts in the same server` : "1 account";
     return { name, line, placeId, gameId };
   }
   if (has("joining")) return { name, line: "Joining", placeId, gameId: null };
   if (has("starting")) return { name, line: "Starting", placeId, gameId: null };
-  return { name, line: running.map(({ message }) => message).join(" "), placeId, gameId };
+  // Those that were kicked together all say the same.
+  const lines = new Set(running.map((one) => one.message ?? statusOf(one)));
+  // The messages of failed ones are whole sentences.
+  const line = [...lines].join(", ").replace(/\., /g, ". ");
+  return { name, line, placeId, gameId };
 }
+
+/** It is in no game anymore, or never got there. */
+const isOut = ({ phase }: Running) =>
+  phase === "failed" || phase === "kicked" || phase === "disconnected";
 
 const hasTime = ({ phase }: Running) => phase === "inGame" || phase === "inApp";
 
@@ -88,6 +96,8 @@ function statusOf(running: Running): string {
   if (hasTime(running)) return clock(Date.now() - running.sinceMs);
   // Without a game ID nobody knows whether it joined.
   if (running.phase === "failed") return running.gameId === null ? "Not joined yet" : "Couldn't join";
+  if (running.phase === "kicked") return "Kicked for idling";
+  if (running.phase === "disconnected") return "Disconnected";
   return running.phase === "joining" ? "Joining" : "Starting";
 }
 

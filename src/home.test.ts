@@ -44,6 +44,10 @@ const unheard = (userId: number) =>
     gameId: null,
     message: `Tester${userId} hasn't joined yet. Check its Roblox window.`,
   });
+const kicked = (userId: number, over: Partial<Running> = {}) =>
+  one(userId, { phase: "kicked", gameId: X, ...over });
+const disconnected = (userId: number, over: Partial<Running> = {}) =>
+  one(userId, { phase: "disconnected", gameId: X, ...over });
 const inApp = (userId: number) => one(userId, { phase: "inApp" });
 
 const users = (list: ReturnType<typeof groups>) =>
@@ -170,6 +174,18 @@ test("the headings say what is going on in plain words", () => {
   const there = one(1, { gameId: X });
   expect(head(there, one(2, { gameId: X, phase: "joining" }))[1]).toBe("2 accounts in the same server");
   expect(head(there, failed(2, { gameId: X }))[1]).toBe("1 account");
+  expect(head(there, kicked(2), disconnected(3))[1]).toBe("1 account");
+});
+
+test("the heading says why nobody is in the game anymore", () => {
+  const line = (...running: Running[]) => mounted(running).heads()[0][1];
+  expect(line(kicked(1), kicked(2))).toBe("Kicked for idling");
+  expect(line(kicked(1), disconnected(2, { message: "The server has shut down" }))).toBe(
+    "Kicked for idling, The server has shut down",
+  );
+  expect(line(failed(1), failed(2), kicked(3))).toBe(
+    "Tester1 couldn't join the game. Tester2 couldn't join the game. Kicked for idling",
+  );
 });
 
 test("a row says the time, or what is going on", () => {
@@ -185,6 +201,8 @@ test("a row says the time, or what is going on", () => {
   expect(home.status(1)).toBe("Not joined yet");
   home.send([one(1, { phase: "joining", gameId: X })]);
   expect(home.status(1)).toBe("Joining");
+  home.send([kicked(1, { message: "A reason" }), disconnected(2)]);
+  expect([1, 2].map(home.status)).toEqual(["Kicked for idling", "Disconnected"]);
 });
 
 test("without Roblox windows it says so, but not before the first state", () => {

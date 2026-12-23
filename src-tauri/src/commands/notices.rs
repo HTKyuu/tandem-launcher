@@ -43,6 +43,9 @@ pub fn of_play(notice: Notice, name: &str) -> String {
         Notice::CloseFirst(_) => format!("Close {name} first, then press Play again."),
         Notice::MaybeDifferentServers => "The accounts may be in different servers.".into(),
         Notice::LoginNotSaved(_) => login_not_saved(name),
+        Notice::RejoinFailed(_) => {
+            format!("{name} couldn't rejoin. Use Rejoin server in its menu.")
+        }
         Notice::Failed(_, error) => match error {
             PlayError::LoginExpired => format!("{name} has to log in again."),
             PlayError::TooManyRequests => {
@@ -171,6 +174,10 @@ mod tests {
             (
                 play(Notice::LoginNotSaved(1)),
                 "Couldn't save the new login of NovaBuilds. You may have to log in again.",
+            ),
+            (
+                play(Notice::RejoinFailed(1)),
+                "NovaBuilds couldn't rejoin. Use Rejoin server in its menu.",
             ),
             (NOT_SAVED.into(), "Couldn't save your changes."),
             (

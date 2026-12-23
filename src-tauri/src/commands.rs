@@ -229,6 +229,11 @@ pub async fn close_running(app: AppHandle, user_id: u64) {
 }
 
 #[tauri::command]
+pub async fn rejoin(app: AppHandle, user_ids: Vec<u64>, same_server: bool) {
+    launcher(&app).rejoin(&user_ids, same_server);
+}
+
+#[tauri::command]
 pub async fn set_hidden(app: AppHandle, user_ids: Vec<u64>, hidden: bool) {
     launcher(&app).set_hidden(&user_ids, hidden);
 }
