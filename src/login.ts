@@ -31,7 +31,15 @@ export function addAccountButton(): HTMLButtonElement {
   const button = h(
     "button",
     // Not `disabled` while the login window is open: that would drop the focus.
-    { type: "button", class: "add", onclick: () => void openLogin() },
+    {
+      type: "button",
+      class: "add",
+      onclick: () => void openLogin(),
+      onkeydown: (event: KeyboardEvent) => {
+        // The focus can come here while Enter is still held.
+        if (event.key === "Enter" && event.repeat) event.preventDefault();
+      },
+    },
     icon("plus"),
     label,
   );

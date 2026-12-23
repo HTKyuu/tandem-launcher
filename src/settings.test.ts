@@ -442,3 +442,18 @@ test("if the last account goes, the focus goes to Add account", () => {
   expect(document.activeElement).toBe(element.querySelector(".add"));
   expect(element.textContent).toContain("0/50");
 });
+
+test("a held Enter that removed the last account doesn't open the login window", () => {
+  const { button, send, element } = mounted({ accounts: [account(1)] });
+  button(0, "Remove").click();
+  button(0, "Remove").click();
+  send({ accounts: [] });
+  const add = element.querySelector(".add")!;
+  expect(document.activeElement).toBe(add);
+  /** Whether the browser would click. */
+  const clicks = (init: KeyboardEventInit) =>
+    add.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
+  expect(clicks({ key: "Enter", repeat: true })).toBe(false);
+  expect(clicks({ key: "Enter" })).toBe(true);
+  expect(clicks({ key: "Tab", repeat: true })).toBe(true);
+});

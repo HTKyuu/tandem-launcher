@@ -24,6 +24,9 @@ const LABEL: &str = "login";
 const LOGIN_PAGE: &str = "https://www.roblox.com/login";
 const MOST_ACCOUNTS: usize = 50;
 const CHECK_EVERY: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 1000 });
+/// How often a login is checked again when the check itself failed.
+const RETRIES: usize = 3;
+const RETRY_AFTER: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 3000 });
 /// How long WebView2 may take to let go of a profile after its window closed.
 const DELETE_FOR: Duration = Duration::from_secs(10);
 
@@ -166,8 +169,9 @@ impl Drop for Profile {
 /// under way until that is saved.
 type Found = (Account, Secret, UnderWay);
 
-/// Checks the window's cookie until it belongs to an account. None once the
-/// window is gone or the app is quitting.
+/// Checks the window's cookie until it belongs to an account. A check that fails
+/// for want of a connection or for too many requests is repeated a few times.
+/// None once the window is gone or the app is quitting.
 async fn wait_for_login<F: Future<Output = Result<Option<Secret>, LoginError>>>(
     web: &Web,
     requests: &Requests,
@@ -175,26 +179,44 @@ async fn wait_for_login<F: Future<Output = Result<Option<Secret>, LoginError>>>(
     read_cookie: impl Fn() -> F,
 ) -> Result<Option<Found>, LoginError> {
     let mut refused = None;
+    let mut retries = 0;
+    // A cookie of the window, and what a failed check renewed it to.
+    let mut renewed: Option<(Secret, Secret)> = None;
     loop {
         match read_cookie().await {
             Ok(Some(cookie)) if refused.as_ref() != Some(&cookie) => {
                 let Some(under_way) = requests.begin() else {
                     return Ok(None);
                 };
+                let newest = match &renewed {
+                    Some((old, new)) if *old == cookie => new.clone(),
+                    _ => cookie.clone(),
+                };
                 // Closing the window cancels the login until Roblox's answer is
                 // here. A cookie the lost answer renewed is thrown away with it.
                 let reply = tokio::select! {
                     biased;
                     _ = gone.wait_for(|&gone| gone) => return Ok(None),
-                    reply = web.who_am_i(&cookie) => reply,
+                    reply = web.who_am_i(&newest) => reply,
                 };
+                let session = reply.new_session.unwrap_or(newest);
                 match reply.value {
-                    Ok(account) => {
-                        let session = reply.new_session.unwrap_or(cookie);
-                        return Ok(Some((account, session, under_way)));
-                    }
+                    Ok(account) => return Ok(Some((account, session, under_way))),
                     // Not a finished login, so it takes another cookie.
                     Err(WebError::LoginExpired) => refused = Some(cookie),
+                    Err(WebError::NoConnection | WebError::TooManyRequests)
+                        if retries < RETRIES =>
+                    {
+                        retries += 1;
+                        renewed = Some((cookie, session));
+                        // Quitting doesn't have to wait for the next check.
+                        drop(under_way);
+                        tokio::select! {
+                            biased;
+                            () = requests.closed() => return Ok(None),
+                            _ = is_gone_within(gone, RETRY_AFTER) => {}
+                        }
+                    }
                     Err(error) => return Err(LoginError::Web(error)),
                 }
             }
@@ -319,7 +341,10 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs::OpenOptions;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
     use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
     use tempfile::tempdir;
@@ -565,6 +590,111 @@ mod tests {
 
         assert_eq!(found, Ok(Some((account(1), secret("done")))));
         // The server checks the number of requests when it is dropped.
+    }
+
+    /// A server that hangs up on the first `failures` requests, and what counts
+    /// the requests.
+    fn unstable(failures: usize) -> (Web, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let web = Web::with_base(&format!("http://{}", listener.local_addr().unwrap()));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+                if count.fetch_add(1, Ordering::SeqCst) < failures {
+                    continue;
+                }
+                let body = json!({ "id": 1, "name": "user1", "displayName": "User 1" }).to_string();
+                let length = body.len();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {length}\r\n\r\n{body}"
+                );
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        (web, requests)
+    }
+
+    #[tokio::test]
+    async fn a_login_survives_three_checks_without_a_connection() {
+        let gone_offline = Err(LoginError::Web(WebError::NoConnection));
+        let found = Ok(Some((account(1), secret("cookie"))));
+        for (failures, asked, expected) in [(1, 2, &found), (3, 4, &found), (4, 4, &gone_offline)] {
+            let (web, requests) = unstable(failures);
+            let (_open, mut gone) = watch::channel(false);
+
+            let start = Instant::now();
+            let result = found_by(&web, &mut gone, async || Ok(Some(secret("cookie")))).await;
+
+            assert_eq!(&result, expected);
+            assert_eq!(requests.load(Ordering::SeqCst), asked);
+            assert!(start.elapsed() >= RETRY_AFTER * (asked as u32 - 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cookie_renewed_by_a_failed_check_is_kept() {
+        let server = MockServer::start().await;
+        let too_many = || ResponseTemplate::new(429).insert_header("retry-after", "0");
+        let renewed = too_many().insert_header(
+            "set-cookie",
+            ".ROBLOSECURITY=newer; domain=.roblox.com; path=/; secure; HttpOnly",
+        );
+        answer(&server, "first", 1, renewed).await;
+        // `Web` itself repeats the request three times.
+        Mock::given(path(WHO))
+            .and(header("cookie", ".ROBLOSECURITY=newer"))
+            .respond_with(too_many())
+            .up_to_n_times(3)
+            .expect(3)
+            .mount(&server)
+            .await;
+        answer(&server, "newer", 1, user(1)).await;
+        let web = Web::with_base(&server.uri());
+        let (_open, mut gone) = watch::channel(false);
+
+        // The window doesn't know the new one.
+        let found = found_by(&web, &mut gone, async || Ok(Some(secret("first")))).await;
+
+        assert_eq!(found, Ok(Some((account(1), secret("newer")))));
+    }
+
+    #[tokio::test]
+    async fn closing_or_quitting_between_two_checks_cancels_at_once() {
+        for quits in [false, true] {
+            let (web, asked) = unstable(9);
+            let requests = Requests::default();
+            let (open, mut gone) = watch::channel(false);
+            let cookie = async || Ok(Some(secret("cookie")));
+            let cancel = async {
+                while asked.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                // Until the check has failed.
+                tokio::time::sleep(RETRY_AFTER / 4).await;
+                if quits {
+                    requests.close();
+                    // Nothing is under way that quitting would have to wait for.
+                    let finished = timeout(RETRY_AFTER / 4, requests.finished());
+                    finished.await.unwrap();
+                } else {
+                    open.send_replace(true);
+                }
+                Instant::now()
+            };
+
+            let login = async {
+                let found = wait_for_login(&web, &requests, &mut gone, cookie).await;
+                (found, Instant::now())
+            };
+            let ((found, ended), cancelled) = tokio::join!(login, cancel);
+
+            assert!(matches!(found, Ok(None)));
+            assert!(ended.saturating_duration_since(cancelled) < RETRY_AFTER / 4);
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[tokio::test]
