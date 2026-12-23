@@ -53,20 +53,39 @@ impl Store {
     }
 
     pub fn set_session(&self, user_id: u64, secret: &Secret) -> io::Result<()> {
-        let encrypted = BASE64.encode(protect(secret.expose().as_bytes())?);
-        self.files().sessions.update(|sessions| {
-            sessions.insert(user_id, encrypted);
-        })
+        self.files().set_session(user_id, secret)
     }
 
     /// None if there is no session or it can't be decrypted.
     pub fn session(&self, user_id: u64) -> Option<Secret> {
-        let encrypted = BASE64
-            .decode(self.files().sessions.value.get(&user_id)?)
-            .ok()?;
-        // The errors are dropped on purpose: they could carry the plain text.
-        let plain = unprotect(&encrypted).ok()?;
-        String::from_utf8(plain).ok().map(Secret::new)
+        self.files().session(user_id)
+    }
+
+    /// Replaces the account's session if it still is `old`. False if it isn't:
+    /// then the person logged in again or removed the account.
+    pub fn renew_session(&self, user_id: u64, old: &Secret, new: &Secret) -> io::Result<bool> {
+        let mut files = self.files();
+        if files.session(user_id).as_ref() != Some(old) {
+            return Ok(false);
+        }
+        files.set_session(user_id, new)?;
+        Ok(true)
+    }
+
+    /// Like `update`, but only while `session` is still the account's one.
+    /// False if it isn't.
+    pub fn update_if_session(
+        &self,
+        user_id: u64,
+        session: Option<&Secret>,
+        f: impl FnOnce(&mut Saved),
+    ) -> io::Result<bool> {
+        let mut files = self.files();
+        if files.session(user_id).as_ref() != session {
+            return Ok(false);
+        }
+        files.state.update(f)?;
+        Ok(true)
     }
 
     /// Removes the account and its session.
@@ -86,6 +105,22 @@ impl Store {
     fn files(&self) -> MutexGuard<'_, Files> {
         // A panic can't leave a half-made change behind, see `DataFile::update`.
         self.files.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Files {
+    fn set_session(&mut self, user_id: u64, secret: &Secret) -> io::Result<()> {
+        let encrypted = BASE64.encode(protect(secret.expose().as_bytes())?);
+        self.sessions.update(|sessions| {
+            sessions.insert(user_id, encrypted);
+        })
+    }
+
+    fn session(&self, user_id: u64) -> Option<Secret> {
+        let encrypted = BASE64.decode(self.sessions.value.get(&user_id)?).ok()?;
+        // The errors are dropped on purpose: they could carry the plain text.
+        let plain = unprotect(&encrypted).ok()?;
+        String::from_utf8(plain).ok().map(Secret::new)
     }
 }
 
@@ -465,6 +500,49 @@ mod tests {
             assert!(store.session(1).is_none());
             assert_eq!(store.session(2), Some(Secret::new("other")));
         }
+    }
+
+    #[test]
+    fn only_the_known_session_is_renewed() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path());
+        let secret = Secret::new;
+        store.set_session(1, &secret("one")).unwrap();
+
+        assert!(
+            store
+                .renew_session(1, &secret("one"), &secret("two"))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .renew_session(1, &secret("one"), &secret("three"))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .renew_session(2, &secret("one"), &secret("three"))
+                .unwrap()
+        );
+
+        assert_eq!(store.session(1), Some(secret("two")));
+        assert_eq!(store.session(2), None);
+    }
+
+    #[test]
+    fn updates_only_with_the_known_session() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path());
+        let session = Secret::new("one");
+        store.set_session(1, &session).unwrap();
+        let add = |user_id| move |saved: &mut Saved| saved.accounts.push(account(user_id));
+
+        assert!(store.update_if_session(1, Some(&session), add(1)).unwrap());
+        assert!(store.update_if_session(2, None, add(2)).unwrap());
+        assert!(!store.update_if_session(1, None, add(3)).unwrap());
+        assert!(!store.update_if_session(2, Some(&session), add(4)).unwrap());
+
+        assert_eq!(store.saved().accounts, [account(1), account(2)]);
     }
 
     #[test]

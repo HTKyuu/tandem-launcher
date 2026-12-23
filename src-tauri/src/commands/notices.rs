@@ -1,0 +1,168 @@
+//! The short sentences the person reads.
+
+use crate::link::PlaceError;
+use crate::login::LoginError;
+use crate::model::Saved;
+use crate::sessions::{Notice, PlayError};
+use crate::web::WebError;
+
+pub const NOT_A_PLACE: &str = "That's not a place ID or game link.";
+const NO_CONNECTION: &str = "No internet connection.";
+const ROBLOX_FAILED: &str = "Something went wrong at Roblox. Try again later.";
+pub const NOT_SAVED: &str = "Couldn't save your changes.";
+pub const CLOSE_ROBLOX_FIRST: &str = "Close Roblox first, then start your accounts here.";
+
+/// How the notices call an account.
+pub fn name_of(saved: &Saved, user_id: u64) -> &str {
+    let account = saved.accounts.iter().find(|a| a.user_id == user_id);
+    account.map_or("This account", |account| &account.display_name)
+}
+
+pub fn close_first(name: &str) -> String {
+    format!("Close {name} first.")
+}
+
+pub fn could_not_join(name: &str) -> String {
+    format!("{name} couldn't join the game.")
+}
+
+pub fn login_not_saved(name: &str) -> String {
+    format!("Couldn't save the new login of {name}. You may have to log in again.")
+}
+
+/// `name` is that of the account the notice is about, if it is about one.
+pub fn of_play(notice: Notice, name: &str) -> String {
+    match notice {
+        Notice::AlreadyRunning(_) => format!("{name} is already running."),
+        Notice::MaybeDifferentServers => "The accounts may be in different servers.".into(),
+        Notice::Failed(_, error) => match error {
+            PlayError::LoginExpired => format!("{name} has to log in again."),
+            PlayError::TooManyRequests => {
+                format!("Roblox got too many requests. {name} didn't start.")
+            }
+            PlayError::NoConnection => NO_CONNECTION.into(),
+            PlayError::NotInstalled => "Roblox isn't installed.".into(),
+            PlayError::TimedOut => format!("Roblox didn't open for {name}."),
+            PlayError::Other => ROBLOX_FAILED.into(),
+        },
+    }
+}
+
+pub fn of_place(error: PlaceError) -> &'static str {
+    match error {
+        PlaceError::NotAPlace => NOT_A_PLACE,
+        PlaceError::PrivateServer => "Private server links don't work here yet.",
+    }
+}
+
+/// Why a game couldn't be looked up.
+pub fn of_game(error: WebError) -> &'static str {
+    match error {
+        WebError::NotFound => "This game doesn't exist.",
+        WebError::NoConnection => NO_CONNECTION,
+        WebError::LoginExpired | WebError::TooManyRequests | WebError::Unexpected(_) => {
+            ROBLOX_FAILED
+        }
+    }
+}
+
+pub fn of_login(error: &LoginError) -> &'static str {
+    match error {
+        LoginError::Full => "You can add up to 50 accounts.",
+        LoginError::Web(WebError::NoConnection) => NO_CONNECTION,
+        LoginError::Web(_) => ROBLOX_FAILED,
+        LoginError::Window(_) => "This account couldn't be added. Try again.",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notice_texts() {
+        let play = |notice| of_play(notice, "NovaBuilds");
+        let failed = |error| play(Notice::Failed(1, error));
+        let login = |error| of_login(&LoginError::Web(error));
+        for (text, expected) in [
+            (
+                play(Notice::AlreadyRunning(1)),
+                "NovaBuilds is already running.",
+            ),
+            (
+                failed(PlayError::LoginExpired),
+                "NovaBuilds has to log in again.",
+            ),
+            (
+                failed(PlayError::TooManyRequests),
+                "Roblox got too many requests. NovaBuilds didn't start.",
+            ),
+            (failed(PlayError::NoConnection), "No internet connection."),
+            (failed(PlayError::NotInstalled), "Roblox isn't installed."),
+            (
+                failed(PlayError::TimedOut),
+                "Roblox didn't open for NovaBuilds.",
+            ),
+            (
+                failed(PlayError::Other),
+                "Something went wrong at Roblox. Try again later.",
+            ),
+            (
+                play(Notice::MaybeDifferentServers),
+                "The accounts may be in different servers.",
+            ),
+            (
+                of_place(PlaceError::NotAPlace).into(),
+                "That's not a place ID or game link.",
+            ),
+            (
+                of_place(PlaceError::PrivateServer).into(),
+                "Private server links don't work here yet.",
+            ),
+            (
+                of_game(WebError::NotFound).into(),
+                "This game doesn't exist.",
+            ),
+            (
+                of_game(WebError::NoConnection).into(),
+                "No internet connection.",
+            ),
+            (
+                of_game(WebError::Unexpected(500)).into(),
+                "Something went wrong at Roblox. Try again later.",
+            ),
+            (
+                of_login(&LoginError::Full).into(),
+                "You can add up to 50 accounts.",
+            ),
+            (
+                of_login(&LoginError::Window("C:\\a\\path".into())).into(),
+                "This account couldn't be added. Try again.",
+            ),
+            (
+                login(WebError::NoConnection).into(),
+                "No internet connection.",
+            ),
+            (
+                login(WebError::TooManyRequests).into(),
+                "Something went wrong at Roblox. Try again later.",
+            ),
+            (close_first("NovaBuilds"), "Close NovaBuilds first."),
+            (
+                could_not_join("NovaBuilds"),
+                "NovaBuilds couldn't join the game.",
+            ),
+            (
+                login_not_saved("NovaBuilds"),
+                "Couldn't save the new login of NovaBuilds. You may have to log in again.",
+            ),
+            (NOT_SAVED.into(), "Couldn't save your changes."),
+            (
+                CLOSE_ROBLOX_FIRST.into(),
+                "Close Roblox first, then start your accounts here.",
+            ),
+        ] {
+            assert_eq!(text, expected);
+        }
+    }
+}

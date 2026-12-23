@@ -1,0 +1,1317 @@
+//! What the commands do. Tauri isn't needed here, so tests can run it.
+
+use std::collections::HashMap;
+use std::future::poll_fn;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
+use std::time::Duration;
+use std::{io, thread};
+
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{mpsc, watch};
+use tokio::task::spawn_blocking;
+use tokio::time::sleep;
+
+use super::notices;
+use super::snapshot::{Names, RunningAccount, Snapshot};
+use crate::link::parse_place;
+use crate::lock::LockState;
+use crate::login::LoginError;
+use crate::model::{Account, Game, Saved, Secret, Settings};
+use crate::sessions::{Notice, PlayError, Sessions, Starter};
+use crate::storage::Store;
+use crate::web::{Web, WebError};
+
+/// The page gets the state at most once in this time.
+const SEND_EVERY: Duration = Duration::from_millis(100);
+const SAVE_TRIES: usize = 5;
+const SAVE_EVERY: Duration = Duration::from_millis(300);
+
+/// What the launcher needs from Windows, so that tests can replace it. All but
+/// `lock` may block.
+pub trait Computer: Send + Sync + 'static {
+    fn lock(&self) -> watch::Receiver<LockState>;
+    fn fishstrap_installed(&self) -> bool;
+    fn autostart(&self) -> bool;
+    /// False if it didn't work.
+    fn set_autostart(&self, on: bool) -> bool;
+}
+
+pub struct Launcher<S, C> {
+    pub(super) store: Arc<Store>,
+    pub(super) web: Arc<Web>,
+    sessions: Sessions<S>,
+    computer: C,
+    /// Changes when the store or something in Windows may have changed.
+    changed: watch::Sender<()>,
+    notices: mpsc::UnboundedSender<String>,
+    told: Mutex<Told>,
+    names: Mutex<Names>,
+    /// Held while accounts are listed as running or one is removed, so that
+    /// none is removed that is just being started.
+    one_at_a_time: tokio::sync::Mutex<()>,
+}
+
+/// The notices one play gave that aren't repeated in it.
+type Once = Arc<Mutex<Vec<Notice>>>;
+
+/// Late notices don't say to which play they belong.
+#[derive(Default)]
+struct Told {
+    newest: Once,
+    /// By user id, the play in which the account was started last.
+    of: HashMap<u64, Once>,
+}
+
+impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
+    /// What the person should read goes to `notices`.
+    pub fn new(
+        store: Arc<Store>,
+        web: Arc<Web>,
+        starter: S,
+        computer: C,
+        notices: mpsc::UnboundedSender<String>,
+    ) -> Arc<Launcher<S, C>> {
+        Arc::new(Launcher {
+            store,
+            web,
+            sessions: Sessions::new(starter),
+            computer,
+            changed: watch::Sender::new(()),
+            notices,
+            told: Mutex::default(),
+            names: Mutex::default(),
+            one_at_a_time: tokio::sync::Mutex::default(),
+        })
+    }
+
+    pub async fn snapshot(self: &Arc<Self>) -> Snapshot {
+        let this = self.clone();
+        blocking(move || {
+            let saved = this.store.saved();
+            let running = this.sessions.running().into_iter();
+            let names = locked(&this.names);
+            let running = running
+                .map(|running| RunningAccount::new(running, &saved, &names))
+                .collect();
+            drop(names);
+            Snapshot {
+                accounts: saved.accounts,
+                games: saved.games,
+                settings: saved.settings,
+                autostart: this.computer.autostart(),
+                fishstrap_installed: this.computer.fishstrap_installed(),
+                lock: *this.computer.lock().borrow(),
+                running,
+            }
+        })
+        .await
+    }
+
+    /// Sends the state again, because something may have changed that nobody
+    /// tells the launcher, like whether Fishstrap is installed.
+    pub fn check_again(&self) {
+        self.changed.send_replace(());
+    }
+
+    /// Sends the state now and after every change from now on. Never ends.
+    pub fn send_states(
+        self: &Arc<Self>,
+        send: impl Fn(Snapshot) + Send + 'static,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let this = self.clone();
+        let mut changed = this.changed.subscribe();
+        let mut running = this.sessions.changes();
+        let mut lock = this.computer.lock();
+        async move {
+            loop {
+                let state = this.snapshot().await;
+                this.look_up_names(&state);
+                send(state);
+                sleep(SEND_EVERY).await;
+                // Also returns at once for changes since the snapshot began.
+                // `changed` never closes, because `this` has its sender.
+                tokio::select! {
+                    Ok(()) = changed.changed() => {}
+                    Ok(()) = running.changed() => {}
+                    Ok(()) = lock.changed() => {}
+                }
+            }
+        }
+    }
+
+    /// Finds out what running games are called that aren't saved, each once.
+    fn look_up_names(self: &Arc<Self>, state: &Snapshot) {
+        let unnamed = state.running.iter().filter(|r| r.game_name.is_none());
+        for place_id in unnamed.filter_map(|running| running.place_id) {
+            if locked(&self.names).contains_key(&place_id) {
+                continue;
+            }
+            locked(&self.names).insert(place_id, None);
+            let this = self.clone();
+            tokio::spawn(async move {
+                if let Ok(game) = this.web.game(place_id).await {
+                    locked(&this.names).insert(place_id, Some(game.name));
+                    this.check_again();
+                }
+            });
+        }
+    }
+
+    /// Passes on what goes wrong after a play is over. Listens from now on, so
+    /// call it before the first play. Never ends.
+    pub fn tell_late_notices(self: &Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
+        let this = self.clone();
+        let mut late = this.sessions.late_notices();
+        async move {
+            loop {
+                match late.recv().await {
+                    Ok(notice) => {
+                        let once = {
+                            let told = locked(&this.told);
+                            let of = user_of(notice).and_then(|user_id| told.of.get(&user_id));
+                            of.unwrap_or(&told.newest).clone()
+                        };
+                        this.tell_of_play(&once, notice).await;
+                    }
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return,
+                }
+            }
+        }
+    }
+
+    /// Asks Roblox for the names and pictures there are now, and whether the
+    /// logins still work.
+    pub async fn refresh(self: &Arc<Self>) {
+        let saved = self.on_store(Store::saved).await;
+        let users: Vec<u64> = saved.accounts.iter().map(|a| a.user_id).collect();
+        let logins = async {
+            for &user_id in &users {
+                self.refresh_login(user_id).await;
+            }
+        };
+        let games = async {
+            for game in &saved.games {
+                self.refresh_game(game.place_id).await;
+            }
+        };
+        tokio::join!(logins, games, self.refresh_avatars(&users));
+    }
+
+    /// Never drop this halfway: Roblox may just be replacing the session.
+    async fn refresh_login(&self, user_id: u64) {
+        let Some(mut session) = self.on_store(move |store| store.session(user_id)).await else {
+            let expire = |account: &mut Account| account.needs_login = true;
+            return self.update_login(user_id, None, expire).await;
+        };
+        let reply = self.web.who_am_i(&session).await;
+        if let Some(renewed) = reply.new_session {
+            let (old, new) = (session.clone(), renewed.clone());
+            match self
+                .on_store(move |store| renew_session(store, user_id, &old, &new))
+                .await
+            {
+                Ok(true) => session = renewed,
+                // The person logged in again or removed the account.
+                Ok(false) => return,
+                Err(_) => {
+                    let saved = self.on_store(Store::saved).await;
+                    let name = notices::name_of(&saved, user_id);
+                    self.tell(notices::login_not_saved(name));
+                }
+            }
+        }
+        match reply.value {
+            Ok(found) if found.user_id == user_id => {
+                let update = move |account: &mut Account| {
+                    account.name = found.name.clone();
+                    account.display_name = found.display_name.clone();
+                    account.needs_login = false;
+                };
+                self.update_login(user_id, Some(session), update).await;
+            }
+            Err(WebError::LoginExpired) => {
+                let expire = |account: &mut Account| account.needs_login = true;
+                self.update_login(user_id, Some(session), expire).await;
+            }
+            _ => {}
+        }
+    }
+
+    /// Changes the account, but only while that is still its session.
+    async fn update_login(
+        &self,
+        user_id: u64,
+        session: Option<Secret>,
+        f: impl Fn(&mut Account) + Send + 'static,
+    ) {
+        let update = move |saved: &mut Saved| {
+            let mut accounts = saved.accounts.iter_mut();
+            if let Some(account) = accounts.find(|a| a.user_id == user_id) {
+                f(account);
+            }
+        };
+        self.on_store(move |store| {
+            if would_change(store, &update) {
+                // The person did nothing that could get lost, and the next
+                // start tries it again.
+                let _ = store.update_if_session(user_id, session.as_ref(), update);
+            }
+        })
+        .await;
+        self.check_again();
+    }
+
+    async fn refresh_avatars(&self, users: &[u64]) {
+        let Ok(avatars) = self.web.avatars(users).await else {
+            return;
+        };
+        self.update_quietly(move |saved| {
+            for account in &mut saved.accounts {
+                if let Some(avatar) = avatars.get(&account.user_id) {
+                    account.avatar_url = Some(avatar.clone());
+                }
+            }
+        })
+        .await;
+    }
+
+    async fn refresh_game(&self, place_id: u64) {
+        let Ok(found) = self.web.game(place_id).await else {
+            return;
+        };
+        // Does nothing if the person removed the game meanwhile.
+        self.update_quietly(move |saved| {
+            update_game(saved, &found);
+        })
+        .await;
+    }
+
+    /// Saves what the person didn't ask for, so a failure isn't told.
+    async fn update_quietly(&self, f: impl Fn(&mut Saved) + Send + 'static) {
+        self.on_store(move |store| {
+            if would_change(store, &f) {
+                let _ = store.update(f);
+            }
+        })
+        .await;
+        self.check_again();
+    }
+
+    /// Goes on after the login window has closed.
+    pub async fn login_ended(self: &Arc<Self>, result: Result<Option<Account>, LoginError>) {
+        self.check_again();
+        match result {
+            Ok(Some(account)) => {
+                // A new account has no picture yet.
+                let this = self.clone();
+                tokio::spawn(async move { this.refresh_avatars(&[account.user_id]).await });
+            }
+            Ok(None) => {}
+            Err(error) => self.tell(notices::of_login(&error)),
+        }
+    }
+
+    pub async fn remove_account(&self, user_id: u64) {
+        let _one_at_a_time = self.one_at_a_time.lock().await;
+        if self.is_running(user_id) {
+            let saved = self.on_store(Store::saved).await;
+            self.tell(notices::close_first(notices::name_of(&saved, user_id)));
+            return;
+        }
+        self.save(move |store| store.forget(user_id)).await;
+    }
+
+    /// False if the game wasn't saved. The notice says why.
+    pub async fn add_game(&self, text: &str) -> bool {
+        let place_id = match parse_place(text) {
+            Ok(Some(place_id)) => place_id,
+            Ok(None) => {
+                self.tell(notices::NOT_A_PLACE);
+                return false;
+            }
+            Err(error) => {
+                self.tell(notices::of_place(error));
+                return false;
+            }
+        };
+        let game = match self.web.game(place_id).await {
+            Ok(game) => game,
+            Err(error) => {
+                self.tell(notices::of_game(error));
+                return false;
+            }
+        };
+        self.save(move |store| {
+            store.update(|saved| {
+                if !update_game(saved, &game) {
+                    saved.games.push(game);
+                }
+            })
+        })
+        .await
+    }
+
+    pub async fn remove_game(&self, place_id: u64) {
+        let remove = move |saved: &mut Saved| saved.games.retain(|g| g.place_id != place_id);
+        self.save(move |store| store.update(remove)).await;
+    }
+
+    pub async fn save_settings(&self, mut settings: Settings) {
+        self.save(move |store| {
+            store.update(|saved| {
+                settings.selected.retain(|&id| is_known(saved, id));
+                saved.settings = settings;
+            })
+        })
+        .await;
+    }
+
+    pub async fn set_autostart(self: &Arc<Self>, on: bool) {
+        let this = self.clone();
+        if !blocking(move || this.computer.set_autostart(on)).await {
+            self.tell(notices::NOT_SAVED);
+        }
+        self.check_again();
+    }
+
+    /// Starts the accounts. Returns once they are listed as running; the rest
+    /// goes on by itself.
+    pub async fn play(self: &Arc<Self>, users: &[u64], place_text: &str) {
+        if *self.computer.lock().borrow() == LockState::Busy {
+            return self.tell(notices::CLOSE_ROBLOX_FIRST);
+        }
+        let place_id = match parse_place(place_text) {
+            Ok(place_id) => place_id,
+            Err(error) => return self.tell(notices::of_place(error)),
+        };
+
+        let _one_at_a_time = self.one_at_a_time.lock().await;
+        let saved = self.on_store(Store::saved).await;
+        let mut selected: Vec<u64> = Vec::new();
+        for &user_id in users {
+            if is_known(&saved, user_id) && !selected.contains(&user_id) {
+                selected.push(user_id);
+            }
+        }
+        if selected.is_empty() {
+            return;
+        }
+        let (running, users): (Vec<u64>, Vec<u64>) =
+            selected.iter().partition(|&&id| self.is_running(id));
+        self.save(move |store| {
+            store.update(|saved| {
+                saved.settings.selected = selected;
+                saved.settings.last_place = place_id;
+            })
+        })
+        .await;
+        // `Sessions` would tell this only when all others are open.
+        for user_id in running {
+            let name = notices::name_of(&saved, user_id);
+            self.tell(notices::of_play(Notice::AlreadyRunning(user_id), name));
+        }
+        if users.is_empty() {
+            return;
+        }
+
+        let once = Once::default();
+        {
+            let mut told = locked(&self.told);
+            told.newest = once.clone();
+            told.of.extend(users.iter().map(|&id| (id, once.clone())));
+        }
+        let this = self.clone();
+        let same_server = saved.settings.same_server;
+        let mut play = Box::pin(async move {
+            for notice in this.sessions.play(&users, place_id, same_server).await {
+                this.tell_of_play(&once, notice).await;
+            }
+        });
+        // The first step lists the accounts. The rest is a task of its own, so
+        // that nothing breaks it off.
+        if poll_fn(|cx| Poll::Ready(play.as_mut().poll(cx)))
+            .await
+            .is_pending()
+        {
+            tokio::spawn(play);
+        }
+    }
+
+    pub async fn close_running(&self, user_id: u64) {
+        self.sessions.close(user_id).await;
+    }
+
+    fn is_running(&self, user_id: u64) -> bool {
+        let running = self.sessions.running();
+        running.iter().any(|running| running.user_id == user_id)
+    }
+
+    fn tell(&self, text: impl Into<String>) {
+        // Fails only if nobody listens.
+        let _ = self.notices.send(text.into());
+    }
+
+    async fn tell_of_play(&self, once: &Once, notice: Notice) {
+        if let Some(same) = same_for_all(notice) {
+            let mut once = locked(once);
+            if once.contains(&same) {
+                return;
+            }
+            once.push(same);
+        }
+        let saved = self.on_store(Store::saved).await;
+        let name = user_of(notice).map_or("", |user_id| notices::name_of(&saved, user_id));
+        self.tell(notices::of_play(notice, name));
+    }
+
+    /// Saves what the person changed. If that fails it says so and is false.
+    async fn save(&self, f: impl FnOnce(&Store) -> io::Result<()> + Send + 'static) -> bool {
+        let saved = self.on_store(f).await.is_ok();
+        if !saved {
+            self.tell(notices::NOT_SAVED);
+        }
+        self.check_again();
+        saved
+    }
+
+    /// The store waits for the disk, so it may not be used on the async threads.
+    async fn on_store<T: Send + 'static>(&self, f: impl FnOnce(&Store) -> T + Send + 'static) -> T {
+        let store = self.store.clone();
+        blocking(move || f(&store)).await
+    }
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    spawn_blocking(f).await.expect("it doesn't panic")
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn is_known(saved: &Saved, user_id: u64) -> bool {
+    saved.accounts.iter().any(|a| a.user_id == user_id)
+}
+
+/// The account the notice is about.
+fn user_of(notice: Notice) -> Option<u64> {
+    match notice {
+        Notice::AlreadyRunning(user_id) | Notice::Failed(user_id, _) => Some(user_id),
+        Notice::MaybeDifferentServers => None,
+    }
+}
+
+/// The notice without its account, if one of its kind is enough for a play.
+fn same_for_all(notice: Notice) -> Option<Notice> {
+    match notice {
+        Notice::Failed(
+            _,
+            error @ (PlayError::TooManyRequests
+            | PlayError::NoConnection
+            | PlayError::NotInstalled
+            | PlayError::Other),
+        ) => Some(Notice::Failed(0, error)),
+        Notice::MaybeDifferentServers => Some(notice),
+        Notice::Failed(_, PlayError::LoginExpired | PlayError::TimedOut)
+        | Notice::AlreadyRunning(_) => None,
+    }
+}
+
+/// Puts in what Roblox says about a saved game. False if it isn't saved.
+fn update_game(saved: &mut Saved, found: &Game) -> bool {
+    let mut games = saved.games.iter_mut();
+    let Some(game) = games.find(|game| game.place_id == found.place_id) else {
+        return false;
+    };
+    // Roblox doesn't always have the picture ready.
+    let icon_url = found.icon_url.clone().or(game.icon_url.take());
+    *game = Game {
+        icon_url,
+        ..found.clone()
+    };
+    true
+}
+
+/// Spares the disk a write that changes nothing.
+fn would_change(store: &Store, f: impl Fn(&mut Saved)) -> bool {
+    let saved = store.saved();
+    let mut next = saved.clone();
+    f(&mut next);
+    next != saved
+}
+
+/// Saves a session that Roblox has renewed, with a few tries if the file is
+/// blocked. False if the old one isn't the saved one anymore.
+fn renew_session(store: &Store, user_id: u64, old: &Secret, new: &Secret) -> io::Result<bool> {
+    let mut tries = 1;
+    loop {
+        match store.renew_session(user_id, old, new) {
+            Err(_) if tries < SAVE_TRIES => tries += 1,
+            result => return result,
+        }
+        thread::sleep(SAVE_EVERY);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::fs;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use serde_json::json;
+    use tempfile::{TempDir, tempdir};
+    use tokio::sync::oneshot;
+    use wiremock::matchers::{header, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::super::snapshot::PhaseName;
+    use crate::log_reader::LogEvent;
+    use crate::sessions::{Route, Started};
+
+    const COOKIE: &str = "_|WARNING:-DO-NOT-SHARE-THIS.--fake-test-cookie-1234567890";
+    const WHO: &str = "/v1/users/authenticated";
+    const GAME_ID: &str = "0a1b2c3d-4e5f-6789-abcd-000000000001";
+    /// How long the fake takes to open Roblox.
+    const OPENING: Duration = Duration::from_secs(3);
+
+    #[derive(Clone, Default)]
+    struct FakeRoblox(Arc<Mutex<Clients>>);
+
+    #[derive(Default)]
+    struct Clients {
+        errors: HashMap<u64, PlayError>,
+        /// The accounts that were started, and with which place.
+        starts: Vec<(u64, Option<u64>)>,
+        open: HashMap<u64, Client>,
+    }
+
+    struct Client {
+        events: mpsc::Sender<LogEvent>,
+        ended: oneshot::Sender<Result<(), PlayError>>,
+        _updating: watch::Sender<bool>,
+    }
+
+    impl Starter for FakeRoblox {
+        async fn start(&self, user_id: u64, route: Route) -> Result<Option<Started>, PlayError> {
+            let target = route().unwrap();
+            sleep(OPENING).await;
+            let mut clients = locked(&self.0);
+            clients.starts.push((user_id, target.place_id));
+            if let Some(&error) = clients.errors.get(&user_id) {
+                return Err(error);
+            }
+            let (sender, events) = mpsc::channel(8);
+            let (end, ended) = oneshot::channel();
+            let (update, updating) = watch::channel(false);
+            let client = Client {
+                events: sender,
+                ended: end,
+                _updating: update,
+            };
+            clients.open.insert(user_id, client);
+            Ok(Some(Started {
+                handle: user_id,
+                events,
+                ended,
+                updating,
+            }))
+        }
+
+        async fn close(&self, handle: u64) {
+            locked(&self.0).open.remove(&handle);
+        }
+    }
+
+    impl FakeRoblox {
+        async fn say(&self, user_id: u64, event: LogEvent) {
+            let events = locked(&self.0).open[&user_id].events.clone();
+            events.send(event).await.unwrap();
+            sleep(Duration::from_millis(1)).await;
+        }
+
+        async fn end(&self, user_id: u64, how: Result<(), PlayError>) {
+            let client = locked(&self.0).open.remove(&user_id).unwrap();
+            client.ended.send(how).unwrap();
+            sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    struct FakeComputer {
+        lock: watch::Sender<LockState>,
+        autostart: AtomicBool,
+        works: bool,
+    }
+
+    impl Computer for FakeComputer {
+        fn lock(&self) -> watch::Receiver<LockState> {
+            self.lock.subscribe()
+        }
+
+        fn fishstrap_installed(&self) -> bool {
+            true
+        }
+
+        fn autostart(&self) -> bool {
+            self.autostart.load(Ordering::SeqCst)
+        }
+
+        fn set_autostart(&self, on: bool) -> bool {
+            if self.works {
+                self.autostart.store(on, Ordering::SeqCst);
+            }
+            self.works
+        }
+    }
+
+    /// A launcher with the accounts 1 to 3, called User 1 and so on, which has
+    /// the lock.
+    struct Test {
+        launcher: Arc<Launcher<FakeRoblox, FakeComputer>>,
+        roblox: FakeRoblox,
+        notices: mpsc::UnboundedReceiver<String>,
+        folder: TempDir,
+    }
+
+    impl Test {
+        fn new() -> Test {
+            // Nothing listens there.
+            Test::with_web("http://127.0.0.1:9")
+        }
+
+        fn with_web(url: &str) -> Test {
+            let folder = tempdir().unwrap();
+            let store = Store::open(folder.path());
+            store
+                .update(|saved| saved.accounts = (1..=3).map(account).collect())
+                .unwrap();
+            let computer = FakeComputer {
+                lock: watch::Sender::new(LockState::Held),
+                autostart: AtomicBool::new(false),
+                works: true,
+            };
+            let roblox = FakeRoblox::default();
+            let (sender, notices) = mpsc::unbounded_channel();
+            Test {
+                launcher: Launcher::new(
+                    Arc::new(store),
+                    Arc::new(Web::with_base(url)),
+                    roblox.clone(),
+                    computer,
+                    sender,
+                ),
+                roblox,
+                notices,
+                folder,
+            }
+        }
+
+        fn saved(&self) -> Saved {
+            self.launcher.store.saved()
+        }
+
+        fn session(&self, user_id: u64) -> Option<Secret> {
+            self.launcher.store.session(user_id)
+        }
+
+        fn log_in(&self, user_id: u64, session: &str) {
+            let session = Secret::new(session);
+            self.launcher.store.set_session(user_id, &session).unwrap();
+        }
+
+        /// The notices since the last call.
+        fn told(&mut self) -> Vec<String> {
+            std::iter::from_fn(|| self.notices.try_recv().ok()).collect()
+        }
+
+        fn starts(&self) -> Vec<(u64, Option<u64>)> {
+            locked(&self.roblox.0).starts.clone()
+        }
+
+        /// The accounts that start or run.
+        fn listed(&self) -> Vec<u64> {
+            let running = self.launcher.sessions.running();
+            running.iter().map(|running| running.user_id).collect()
+        }
+
+        fn block_writes(&self) {
+            // A folder where the temporary file should go makes writes fail.
+            fs::create_dir(self.folder.path().join("state.json.tmp")).unwrap();
+        }
+    }
+
+    fn account(user_id: u64) -> Account {
+        Account {
+            user_id,
+            name: format!("user{user_id}"),
+            display_name: format!("User {user_id}"),
+            avatar_url: None,
+            needs_login: false,
+        }
+    }
+
+    fn game(place_id: u64, name: &str, icon: Option<&str>) -> Game {
+        Game {
+            place_id,
+            universe_id: 20,
+            name: name.into(),
+            icon_url: icon.map(|icon| format!("https://tr.rbxcdn.com/{icon}")),
+        }
+    }
+
+    async fn mount(server: &MockServer, at: &str, answer: ResponseTemplate) {
+        Mock::given(path(at))
+            .respond_with(answer)
+            .mount(server)
+            .await;
+    }
+
+    fn ok(body: serde_json::Value) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(body)
+    }
+
+    /// Roblox knows this place, and all its pictures are `icon`.
+    async fn mount_game(server: &MockServer, place_id: u64, name: &str, icon: Option<&str>) {
+        let at = format!("/universes/v1/places/{place_id}/universe");
+        mount(server, &at, ok(json!({"universeId": 20}))).await;
+        mount(server, "/v1/games", ok(json!({"data": [{"name": name}]}))).await;
+        let icon = icon.map(|icon| format!("https://tr.rbxcdn.com/{icon}"));
+        let icon = json!({"targetId": place_id, "state": "Completed", "imageUrl": icon});
+        mount(server, "/v1/places/gameicons", ok(json!({"data": [icon]}))).await;
+    }
+
+    async fn mount_who(server: &MockServer, session: &str, answer: ResponseTemplate) {
+        Mock::given(path(WHO))
+            .and(header("cookie", format!(".ROBLOSECURITY={session}")))
+            .respond_with(answer)
+            .mount(server)
+            .await;
+    }
+
+    fn who(user_id: u64, display_name: &str) -> ResponseTemplate {
+        ok(json!({"id": user_id, "name": "new", "displayName": display_name}))
+    }
+
+    fn renews(answer: ResponseTemplate, session: &str) -> ResponseTemplate {
+        let cookie = format!(".ROBLOSECURITY={session}; domain=.roblox.com; path=/; secure");
+        answer.insert_header("set-cookie", cookie)
+    }
+
+    async fn until(what: impl Fn() -> bool) {
+        let began = tokio::time::Instant::now();
+        while !what() {
+            assert!(began.elapsed() < Duration::from_secs(10), "it never came");
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn snapshot_has_no_secrets() {
+        let test = Test::new();
+        test.log_in(1, COOKIE);
+        test.launcher.play(&[1], "1818").await;
+
+        let snapshot = test.launcher.snapshot().await;
+
+        assert_eq!(snapshot.accounts.len(), 3);
+        assert_eq!(snapshot.running.len(), 1);
+        for text in [
+            serde_json::to_string(&snapshot).unwrap(),
+            format!("{snapshot:?}"),
+        ] {
+            for secret in [COOKIE, "fake-test-cookie", "roblox-player"] {
+                assert!(!text.contains(secret), "{text}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn removing_an_account_also_unselects_it() {
+        let mut test = Test::new();
+        test.log_in(1, COOKIE);
+        let select = |saved: &mut Saved| saved.settings.selected = vec![1, 2];
+        test.launcher.store.update(select).unwrap();
+
+        test.launcher.remove_account(1).await;
+
+        assert_eq!(test.saved().accounts, [account(2), account(3)]);
+        assert_eq!(test.saved().settings.selected, [2]);
+        assert_eq!(test.session(1), None);
+        assert!(test.told().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_account_is_not_removed() {
+        let mut test = Test::new();
+        test.log_in(1, COOKIE);
+        // It counts from the moment `play` returns, before Roblox is open.
+        test.launcher.play(&[1], "").await;
+
+        test.launcher.remove_account(1).await;
+
+        assert_eq!(test.told(), ["Close User 1 first."]);
+        assert_eq!(test.saved().accounts.len(), 3);
+        assert_eq!(test.session(1), Some(Secret::new(COOKIE)));
+        assert_eq!(test.listed(), [1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn play_goes_on_in_the_background() {
+        let mut test = Test::new();
+        let began = tokio::time::Instant::now();
+
+        test.launcher.play(&[2, 1, 99, 2], " 1818 ").await;
+
+        assert_eq!(began.elapsed(), Duration::ZERO);
+        assert_eq!(test.listed(), [2, 1]);
+        assert_eq!(test.saved().settings.selected, [2, 1]);
+        assert_eq!(test.saved().settings.last_place, Some(1818));
+
+        sleep(2 * OPENING).await;
+        assert_eq!(test.starts()[0], (2, Some(1818)));
+        sleep(Duration::from_secs(70)).await;
+        assert_eq!(test.starts(), [(2, Some(1818)), (1, Some(1818))]);
+        // The fake never says a game id.
+        assert_eq!(test.told(), ["The accounts may be in different servers."]);
+        assert!(test.saved().games.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_text_only_roblox_opens() {
+        let mut test = Test::new();
+        let place = |saved: &mut Saved| saved.settings.last_place = Some(1);
+        test.launcher.store.update(place).unwrap();
+
+        test.launcher.play(&[1], "  ").await;
+        sleep(2 * OPENING).await;
+
+        assert_eq!(test.starts(), [(1, None)]);
+        assert_eq!(test.saved().settings.last_place, None);
+        assert!(test.told().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_play_starts_and_saves_nothing() {
+        let mut test = Test::new();
+        for (text, notice) in [
+            ("hello", "That's not a place ID or game link."),
+            (
+                "https://www.roblox.com/games/1818?privateServerLinkCode=1",
+                "Private server links don't work here yet.",
+            ),
+        ] {
+            test.launcher.play(&[1], text).await;
+            assert_eq!(test.told(), [notice]);
+        }
+        test.launcher.play(&[99], "1818").await;
+        assert!(test.told().is_empty());
+
+        test.launcher.computer.lock.send_replace(LockState::Busy);
+        test.launcher.play(&[1], "1818").await;
+        assert_eq!(
+            test.told(),
+            ["Close Roblox first, then start your accounts here."]
+        );
+
+        sleep(2 * OPENING).await;
+        assert!(test.starts().is_empty());
+        assert!(test.listed().is_empty());
+        assert_eq!(test.saved().settings, Settings::default());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_account_is_told_at_once() {
+        let mut test = Test::new();
+        test.launcher.play(&[1], "").await;
+
+        test.launcher.play(&[1, 2], "").await;
+
+        assert_eq!(test.told(), ["User 1 is already running."]);
+        assert_eq!(test.listed(), [1, 2]);
+        sleep(3 * OPENING).await;
+        assert_eq!(test.starts(), [(1, None), (2, None)]);
+        assert!(test.told().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn play_works_even_if_nothing_can_be_saved() {
+        let mut test = Test::new();
+        test.block_writes();
+
+        test.launcher.play(&[1], "").await;
+
+        assert_eq!(test.told(), ["Couldn't save your changes."]);
+        assert_eq!(test.listed(), [1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn notices_that_fit_all_accounts_come_once_per_play() {
+        for (error, notices) in [
+            (PlayError::NotInstalled, vec!["Roblox isn't installed."]),
+            (PlayError::NoConnection, vec!["No internet connection."]),
+            (
+                PlayError::TooManyRequests,
+                vec!["Roblox got too many requests. User 1 didn't start."],
+            ),
+            (
+                PlayError::Other,
+                vec!["Something went wrong at Roblox. Try again later."],
+            ),
+            (
+                PlayError::LoginExpired,
+                vec!["User 1 has to log in again.", "User 2 has to log in again."],
+            ),
+        ] {
+            let mut test = Test::new();
+            locked(&test.roblox.0).errors = HashMap::from([(1, error), (2, error)]);
+            for _ in 0..2 {
+                test.launcher.play(&[1, 2], "").await;
+                sleep(3 * OPENING).await;
+                assert_eq!(test.told(), notices);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_notices_belong_to_their_play() {
+        let mut test = Test::new();
+        tokio::spawn(test.launcher.tell_late_notices());
+        locked(&test.roblox.0).errors = HashMap::from([(3, PlayError::NoConnection)]);
+        test.launcher.play(&[1, 2, 3], "").await;
+        sleep(4 * OPENING).await;
+        assert_eq!(test.told(), ["No internet connection."]);
+
+        test.roblox.end(1, Err(PlayError::NoConnection)).await;
+        assert!(test.told().is_empty());
+        test.roblox.end(2, Err(PlayError::TimedOut)).await;
+        assert_eq!(test.told(), ["Roblox didn't open for User 2."]);
+
+        test.launcher.play(&[1], "").await;
+        sleep(2 * OPENING).await;
+        test.roblox.end(1, Err(PlayError::NoConnection)).await;
+        assert_eq!(test.told(), ["No internet connection."]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_cancels_a_start() {
+        let mut test = Test::new();
+        test.launcher.play(&[1], "").await;
+
+        test.launcher.close_running(1).await;
+        sleep(2 * OPENING).await;
+
+        assert!(test.listed().is_empty());
+        assert!(test.told().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_game_is_saved_once_and_updated() {
+        let server = MockServer::start().await;
+        mount_game(&server, 1818, "Old", Some("icon")).await;
+        let mut test = Test::with_web(&server.uri());
+
+        assert!(test.launcher.add_game("1818").await);
+        assert_eq!(test.saved().games, [game(1818, "Old", Some("icon"))]);
+
+        // A picture that isn't ready keeps the one there is.
+        server.reset().await;
+        mount_game(&server, 1818, "New", None).await;
+        let link = "https://www.roblox.com/games/1818/New";
+        assert!(test.launcher.add_game(link).await);
+        assert_eq!(test.saved().games, [game(1818, "New", Some("icon"))]);
+        assert!(test.told().is_empty());
+
+        test.launcher.remove_game(1818).await;
+        assert!(test.saved().games.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_game_that_cannot_be_added_is_told() {
+        let server = MockServer::start().await;
+        let none = json!({"universeId": null});
+        mount(&server, "/universes/v1/places/5/universe", ok(none)).await;
+        let failed = ResponseTemplate::new(500);
+        mount(&server, "/universes/v1/places/6/universe", failed).await;
+        mount_game(&server, 7, "Game", None).await;
+        let mut test = Test::with_web(&server.uri());
+        test.block_writes();
+
+        for (text, notice) in [
+            ("", "That's not a place ID or game link."),
+            ("1 8", "That's not a place ID or game link."),
+            (
+                "roblox.com/share?code=1&type=Server",
+                "Private server links don't work here yet.",
+            ),
+            ("5", "This game doesn't exist."),
+            ("6", "Something went wrong at Roblox. Try again later."),
+            ("7", "Couldn't save your changes."),
+        ] {
+            assert!(!test.launcher.add_game(text).await, "{text}");
+            assert_eq!(test.told(), [notice], "{text}");
+        }
+        let mut offline = Test::new();
+        assert!(!offline.launcher.add_game("7").await);
+        assert_eq!(offline.told(), ["No internet connection."]);
+        assert!(test.saved().games.is_empty());
+    }
+
+    #[tokio::test]
+    async fn settings_are_saved_without_unknown_accounts() {
+        let mut test = Test::new();
+        let settings = Settings {
+            same_server: false,
+            selected: vec![3, 99, 1],
+            last_place: Some(1818),
+            ..Settings::default()
+        };
+
+        test.launcher.save_settings(settings.clone()).await;
+
+        let expected = Settings {
+            selected: vec![3, 1],
+            ..settings
+        };
+        assert_eq!(test.saved().settings, expected);
+        assert!(test.told().is_empty());
+
+        test.block_writes();
+        test.launcher.save_settings(Settings::default()).await;
+        assert_eq!(test.saved().settings, expected);
+        assert_eq!(test.told(), ["Couldn't save your changes."]);
+    }
+
+    #[tokio::test]
+    async fn autostart_is_what_windows_says() {
+        let mut test = Test::new();
+        test.launcher.set_autostart(true).await;
+        assert!(test.launcher.snapshot().await.autostart);
+        assert!(test.told().is_empty());
+
+        Arc::get_mut(&mut test.launcher).unwrap().computer.works = false;
+        test.launcher.set_autostart(false).await;
+        assert!(test.launcher.snapshot().await.autostart);
+        assert_eq!(test.told(), ["Couldn't save your changes."]);
+    }
+
+    #[tokio::test]
+    async fn a_login_that_failed_is_told() {
+        let mut test = Test::new();
+        test.launcher.login_ended(Ok(None)).await;
+        assert!(test.told().is_empty());
+
+        test.launcher.login_ended(Err(LoginError::Full)).await;
+        assert_eq!(test.told(), ["You can add up to 50 accounts."]);
+    }
+
+    /// Every change is told at once if the last one is long ago, and otherwise
+    /// a little later, always with the state as it is then.
+    #[tokio::test(start_paused = true)]
+    async fn states_are_throttled_and_end_with_the_newest() {
+        let test = Test::new();
+        let sent: Arc<Mutex<Vec<(u128, Snapshot)>>> = Arc::default();
+        let began = tokio::time::Instant::now();
+        let send = {
+            let sent = sent.clone();
+            move |state| locked(&sent).push((began.elapsed().as_millis(), state))
+        };
+        tokio::spawn(test.launcher.send_states(send));
+        sleep(Duration::from_secs(1)).await;
+
+        for place_id in 1..=25 {
+            let settings = Settings {
+                last_place: Some(place_id),
+                ..Settings::default()
+            };
+            test.launcher.save_settings(settings).await;
+            sleep(Duration::from_millis(10)).await;
+        }
+        sleep(Duration::from_secs(1)).await;
+        let places: Vec<_> = locked(&sent)
+            .iter()
+            .map(|(at, state)| (*at, state.settings.last_place))
+            .collect();
+        let times: Vec<u128> = places.iter().map(|&(at, _)| at).collect();
+        assert_eq!(times, [0, 1000, 1100, 1200, 1300], "{places:?}");
+        assert_eq!(places[1].1, Some(1));
+        assert_eq!(places[4].1, Some(25));
+
+        // Windows and the sessions are watched too.
+        test.launcher.computer.lock.send_replace(LockState::Busy);
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(locked(&sent).last().unwrap().1.lock, LockState::Busy);
+        test.launcher.computer.lock.send_replace(LockState::Held);
+        test.launcher.play(&[1], "").await;
+        sleep(OPENING + SEND_EVERY).await;
+        let newest = locked(&sent).last().unwrap().1.clone();
+        assert_eq!(newest.lock, LockState::Held);
+        assert_eq!(newest.running[0].phase, PhaseName::InApp);
+
+        test.launcher
+            .computer
+            .autostart
+            .store(true, Ordering::SeqCst);
+        test.launcher.check_again();
+        sleep(Duration::from_millis(500)).await;
+        assert!(locked(&sent).last().unwrap().1.autostart);
+    }
+
+    #[tokio::test]
+    async fn a_game_that_is_not_saved_is_looked_up_once() {
+        let server = MockServer::start().await;
+        mount_game(&server, 4242, "Other game", None).await;
+        let test = Test::with_web(&server.uri());
+        let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+        let send = {
+            let seen = seen.clone();
+            move |state: Snapshot| {
+                let names = state.running.into_iter().map(|running| running.game_name);
+                locked(&seen).extend(names);
+            }
+        };
+        tokio::spawn(test.launcher.send_states(send));
+        test.launcher.play(&[1], "1818").await;
+        until(|| !test.starts().is_empty()).await;
+        sleep(Duration::from_millis(50)).await;
+
+        // The log says that it went somewhere else.
+        let joining = LogEvent::Joining {
+            game_id: GAME_ID.into(),
+            place_id: 4242,
+        };
+        test.roblox.say(1, joining).await;
+        until(|| locked(&seen).last() == Some(&Some("Other game".into()))).await;
+        test.roblox.say(1, LogEvent::Joined).await;
+        sleep(Duration::from_millis(500)).await;
+
+        let requests = server.received_requests().await.unwrap();
+        let places: Vec<&str> = requests
+            .iter()
+            .filter(|request| request.url.path().ends_with("/universe"))
+            .map(|request| request.url.path())
+            .collect();
+        // The first one doesn't exist, which isn't asked again either.
+        let expected = [1818, 4242].map(|id| format!("/universes/v1/places/{id}/universe"));
+        assert_eq!(places, expected);
+        assert!(test.saved().games.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_refresh_updates_names_and_pictures() {
+        let server = MockServer::start().await;
+        mount_game(&server, 1818, "New name", Some("icon")).await;
+        mount_who(&server, "one", who(1, "New User 1")).await;
+        // Another account's answer is never taken.
+        mount_who(&server, "two", who(1, "Wrong")).await;
+        let picture = json!({
+            "targetId": 1, "state": "Completed", "imageUrl": "https://tr.rbxcdn.com/avatar"
+        });
+        let pictures = ok(json!({"data": [picture]}));
+        mount(&server, "/v1/users/avatar-headshot", pictures).await;
+        let mut test = Test::with_web(&server.uri());
+        test.log_in(1, "one");
+        test.log_in(2, "two");
+        let old = |saved: &mut Saved| {
+            saved.accounts[0].needs_login = true;
+            saved.games = vec![game(1818, "Old name", None)];
+        };
+        test.launcher.store.update(old).unwrap();
+
+        test.launcher.refresh().await;
+
+        let saved = test.saved();
+        assert_eq!(saved.games, [game(1818, "New name", Some("icon"))]);
+        let expected = Account {
+            name: "new".into(),
+            display_name: "New User 1".into(),
+            avatar_url: Some("https://tr.rbxcdn.com/avatar".into()),
+            ..account(1)
+        };
+        // The third has no session at all.
+        let without_login = Account {
+            needs_login: true,
+            ..account(3)
+        };
+        assert_eq!(saved.accounts, [expected, account(2), without_login]);
+        assert!(test.told().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_refresh_keeps_renewed_logins() {
+        let server = MockServer::start().await;
+        mount_who(&server, "one", renews(who(1, "User 1"), "one-new")).await;
+        // Renewed although the request failed.
+        let failed = ResponseTemplate::new(500);
+        mount_who(&server, "two", renews(failed, "two-new")).await;
+        let expired = ResponseTemplate::new(401);
+        mount_who(&server, "three", expired).await;
+        let test = Test::with_web(&server.uri());
+        for (user_id, session) in [(1, "one"), (2, "two"), (3, "three")] {
+            test.log_in(user_id, session);
+        }
+
+        test.launcher.refresh().await;
+
+        assert_eq!(test.session(1), Some(Secret::new("one-new")));
+        assert_eq!(test.session(2), Some(Secret::new("two-new")));
+        assert_eq!(test.session(3), Some(Secret::new("three")));
+        let expired = test.saved().accounts.into_iter().map(|a| a.needs_login);
+        assert_eq!(expired.collect::<Vec<_>>(), [false, false, true]);
+    }
+
+    #[tokio::test]
+    async fn a_renewed_login_that_cannot_be_saved_is_told() {
+        let server = MockServer::start().await;
+        mount_who(&server, "one", renews(who(1, "User 1"), "one-new")).await;
+        let mut test = Test::with_web(&server.uri());
+        test.log_in(1, "one");
+        for user_id in [2, 3] {
+            test.log_in(user_id, "other");
+        }
+        fs::create_dir(test.folder.path().join("sessions.json.tmp")).unwrap();
+
+        test.launcher.refresh().await;
+
+        assert_eq!(
+            test.told(),
+            ["Couldn't save the new login of User 1. You may have to log in again."]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_refresh_does_not_undo_what_the_person_did() {
+        let server = MockServer::start().await;
+        let slow = Duration::from_millis(500);
+        mount_game(&server, 1818, "Game", None).await;
+        let expired = renews(ResponseTemplate::new(401), "renewed").set_delay(slow);
+        mount_who(&server, "old", expired).await;
+        let test = Test::with_web(&server.uri());
+        test.log_in(1, "old");
+        test.log_in(2, "old");
+        let add = |saved: &mut Saved| saved.games = vec![game(1818, "Game", None)];
+        test.launcher.store.update(add).unwrap();
+
+        let refresh = {
+            let launcher = test.launcher.clone();
+            tokio::spawn(async move { launcher.refresh().await })
+        };
+        // While the first request is on its way.
+        sleep(slow / 5).await;
+        assert!(!server.received_requests().await.unwrap().is_empty());
+        test.log_in(1, "from the person");
+        test.launcher.remove_account(2).await;
+        test.launcher.remove_game(1818).await;
+        refresh.await.unwrap();
+
+        assert_eq!(test.session(1), Some(Secret::new("from the person")));
+        assert_eq!(test.session(2), None);
+        let saved = test.saved();
+        let users: HashSet<u64> = saved.accounts.iter().map(|a| a.user_id).collect();
+        assert_eq!(users, HashSet::from([1, 3]));
+        assert!(!saved.accounts[0].needs_login);
+        assert!(saved.games.is_empty());
+    }
+}

@@ -1,0 +1,197 @@
+//! The state as the page gets it. The types in `src/state.ts` are the same.
+
+use std::collections::HashMap;
+
+use serde::Serialize;
+
+use super::notices;
+use crate::lock::LockState;
+use crate::model::{Account, Game, Saved, Settings};
+use crate::sessions::{Phase, Running};
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub accounts: Vec<Account>,
+    pub games: Vec<Game>,
+    pub settings: Settings,
+    pub autostart: bool,
+    pub fishstrap_installed: bool,
+    pub lock: LockState,
+    pub running: Vec<RunningAccount>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningAccount {
+    pub user_id: u64,
+    pub place_id: Option<u64>,
+    pub game_id: Option<String>,
+    pub game_name: Option<String>,
+    pub phase: PhaseName,
+    /// Only for `Failed`.
+    pub message: Option<String>,
+    pub since_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PhaseName {
+    Starting,
+    Joining,
+    InGame,
+    InApp,
+    Failed,
+}
+
+/// The names of games that run but aren't saved, by place id. None while a name
+/// isn't known.
+pub type Names = HashMap<u64, Option<String>>;
+
+impl RunningAccount {
+    pub fn new(running: Running, saved: &Saved, names: &Names) -> RunningAccount {
+        let game_name = running.place_id.and_then(|place_id| {
+            let game = saved.games.iter().find(|game| game.place_id == place_id);
+            match game {
+                Some(game) => Some(game.name.clone()),
+                None => names.get(&place_id)?.clone(),
+            }
+        });
+        let phase = match running.phase {
+            Phase::Starting => PhaseName::Starting,
+            Phase::Joining => PhaseName::Joining,
+            Phase::InGame => PhaseName::InGame,
+            Phase::InApp => PhaseName::InApp,
+            Phase::Failed(_) => PhaseName::Failed,
+        };
+        let message = (phase == PhaseName::Failed)
+            .then(|| notices::could_not_join(notices::name_of(saved, running.user_id)));
+        RunningAccount {
+            user_id: running.user_id,
+            place_id: running.place_id,
+            game_id: running.game_id,
+            game_name,
+            phase,
+            message,
+            since_ms: running.since_ms,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Style, Theme};
+    use serde_json::Value;
+
+    fn account(user_id: u64, display_name: &str) -> Account {
+        Account {
+            user_id,
+            name: display_name.to_lowercase(),
+            display_name: display_name.into(),
+            avatar_url: None,
+            needs_login: false,
+        }
+    }
+
+    fn running(user_id: u64, place_id: Option<u64>, game: Option<u64>, phase: Phase) -> Running {
+        Running {
+            user_id,
+            place_id,
+            game_id: game.map(|number| format!("0a1b2c3d-4e5f-6789-abcd-{number:012}")),
+            phase,
+            since_ms: 1_766_500_000_000 + user_id - 1,
+        }
+    }
+
+    /// With a value in every field, and every phase.
+    fn full() -> Snapshot {
+        let saved = Saved {
+            accounts: vec![
+                Account {
+                    avatar_url: Some("https://tr.rbxcdn.com/avatar".into()),
+                    ..account(1, "NovaBuilds")
+                },
+                Account {
+                    needs_login: true,
+                    ..account(2, "Tester")
+                },
+            ],
+            games: vec![
+                Game {
+                    place_id: 1818,
+                    universe_id: 13058,
+                    name: "Crossroads".into(),
+                    icon_url: Some("https://tr.rbxcdn.com/icon".into()),
+                },
+                Game {
+                    place_id: 1819,
+                    universe_id: 13059,
+                    name: "No picture".into(),
+                    icon_url: None,
+                },
+            ],
+            settings: Settings {
+                theme: Theme::Dark,
+                players_open: false,
+                selected: vec![1, 2],
+                last_place: Some(1818),
+                ..Settings::default()
+            },
+        };
+        let names = Names::from([(4242, Some("Not saved".into())), (4343, None)]);
+        let running = [
+            running(1, Some(1818), Some(1), Phase::InGame),
+            running(
+                2,
+                Some(1818),
+                Some(1),
+                Phase::Failed("Couldn't join".into()),
+            ),
+            running(3, Some(4242), Some(3), Phase::Joining),
+            running(4, Some(4343), None, Phase::Starting),
+            running(5, None, None, Phase::InApp),
+        ]
+        .map(|running| RunningAccount::new(running, &saved, &names));
+        Snapshot {
+            accounts: saved.accounts,
+            games: saved.games,
+            settings: saved.settings,
+            autostart: true,
+            fishstrap_installed: true,
+            lock: LockState::Held,
+            running: running.into(),
+        }
+    }
+
+    fn empty(settings: Settings) -> Snapshot {
+        Snapshot {
+            accounts: vec![],
+            games: vec![],
+            settings,
+            autostart: false,
+            fishstrap_installed: false,
+            lock: LockState::Busy,
+            running: vec![],
+        }
+    }
+
+    /// TypeScript checks the same examples against the page's types.
+    #[test]
+    fn the_json_is_what_the_page_expects() {
+        let file = include_str!("../../../src/state.example.ts");
+        let (_, examples) = file.split_once("Snapshot[] = ").unwrap();
+        let examples = examples.trim_end().trim_end_matches(';');
+        let examples: Value = serde_json::from_str(examples).unwrap();
+
+        let light = Settings {
+            theme: Theme::Light,
+            style: Style::Plain,
+            same_server: false,
+            use_fishstrap: false,
+            ..Settings::default()
+        };
+        let ours = [full(), empty(Settings::default()), empty(light)];
+        assert_eq!(serde_json::to_value(ours).unwrap(), examples);
+    }
+}

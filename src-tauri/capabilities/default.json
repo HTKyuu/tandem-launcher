@@ -3,5 +3,16 @@
   "identifier": "default",
   "description": "Capability for the main window",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": [
+    "core:default",
+    "allow-get-state",
+    "allow-add-account",
+    "allow-remove-account",
+    "allow-add-game",
+    "allow-remove-game",
+    "allow-save-settings",
+    "allow-set-autostart",
+    "allow-play",
+    "allow-close-running"
+  ]
 }

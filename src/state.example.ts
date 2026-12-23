@@ -1,0 +1,132 @@
+// Shows that the types in state.ts are what the Rust side sends: TypeScript
+// checks these states against them, and a test in snapshot.rs compares them with
+// its own JSON. So the array has to stay plain JSON.
+import type { Snapshot } from "./state";
+
+export const examples: Snapshot[] = [
+  {
+    "accounts": [
+      {
+        "userId": 1,
+        "name": "novabuilds",
+        "displayName": "NovaBuilds",
+        "avatarUrl": "https://tr.rbxcdn.com/avatar",
+        "needsLogin": false
+      },
+      {
+        "userId": 2,
+        "name": "tester",
+        "displayName": "Tester",
+        "avatarUrl": null,
+        "needsLogin": true
+      }
+    ],
+    "games": [
+      {
+        "placeId": 1818,
+        "universeId": 13058,
+        "name": "Crossroads",
+        "iconUrl": "https://tr.rbxcdn.com/icon"
+      },
+      {
+        "placeId": 1819,
+        "universeId": 13059,
+        "name": "No picture",
+        "iconUrl": null
+      }
+    ],
+    "settings": {
+      "theme": "dark",
+      "style": "tone",
+      "sameServer": true,
+      "useFishstrap": true,
+      "playersOpen": false,
+      "selected": [1, 2],
+      "lastPlace": 1818
+    },
+    "autostart": true,
+    "fishstrapInstalled": true,
+    "lock": "held",
+    "running": [
+      {
+        "userId": 1,
+        "placeId": 1818,
+        "gameId": "0a1b2c3d-4e5f-6789-abcd-000000000001",
+        "gameName": "Crossroads",
+        "phase": "inGame",
+        "message": null,
+        "sinceMs": 1766500000000
+      },
+      {
+        "userId": 2,
+        "placeId": 1818,
+        "gameId": "0a1b2c3d-4e5f-6789-abcd-000000000001",
+        "gameName": "Crossroads",
+        "phase": "failed",
+        "message": "Tester couldn't join the game.",
+        "sinceMs": 1766500000001
+      },
+      {
+        "userId": 3,
+        "placeId": 4242,
+        "gameId": "0a1b2c3d-4e5f-6789-abcd-000000000003",
+        "gameName": "Not saved",
+        "phase": "joining",
+        "message": null,
+        "sinceMs": 1766500000002
+      },
+      {
+        "userId": 4,
+        "placeId": 4343,
+        "gameId": null,
+        "gameName": null,
+        "phase": "starting",
+        "message": null,
+        "sinceMs": 1766500000003
+      },
+      {
+        "userId": 5,
+        "placeId": null,
+        "gameId": null,
+        "gameName": null,
+        "phase": "inApp",
+        "message": null,
+        "sinceMs": 1766500000004
+      }
+    ]
+  },
+  {
+    "accounts": [],
+    "games": [],
+    "settings": {
+      "theme": "system",
+      "style": "tone",
+      "sameServer": true,
+      "useFishstrap": true,
+      "playersOpen": true,
+      "selected": [],
+      "lastPlace": null
+    },
+    "autostart": false,
+    "fishstrapInstalled": false,
+    "lock": "busy",
+    "running": []
+  },
+  {
+    "accounts": [],
+    "games": [],
+    "settings": {
+      "theme": "light",
+      "style": "plain",
+      "sameServer": false,
+      "useFishstrap": false,
+      "playersOpen": true,
+      "selected": [],
+      "lastPlace": null
+    },
+    "autostart": false,
+    "fishstrapInstalled": false,
+    "lock": "busy",
+    "running": []
+  }
+];
