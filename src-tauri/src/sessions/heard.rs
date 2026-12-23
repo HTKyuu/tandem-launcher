@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::{Entry, Phase};
+use super::{Entry, Phase, now_ms};
 use crate::log_reader::LogEvent;
 
 /// How long an account has to begin to join once its Roblox is open, and then
@@ -89,6 +89,7 @@ impl Heard {
                     entry.again = entry.again.filter(|again| !again.by_itself);
                 }
                 running.phase = Phase::InGame;
+                running.since_ms = now_ms();
                 running.reason = None;
                 running.game_id = None;
                 if let Some((place_id, game_id)) = self.server.clone() {
@@ -129,6 +130,9 @@ impl Heard {
                 // Then `Joined` still comes, and is about the new one.
                 if running.phase == Phase::InGame {
                     self.server = None;
+                }
+                if running.phase != Phase::InApp {
+                    running.since_ms = now_ms();
                 }
                 running.phase = Phase::InApp;
                 running.game_id = None;

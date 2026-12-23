@@ -28,8 +28,13 @@ pub fn could_not_join(name: &str) -> String {
 }
 
 /// Without a log it may really be in the game.
-pub fn not_joined_yet(name: &str) -> String {
-    format!("{name} hasn't joined yet. Check its Roblox window.")
+pub fn not_joined_yet(name: &str, hidden: bool) -> String {
+    let how = if hidden {
+        "Use Show window in its menu to check it."
+    } else {
+        "Check its Roblox window."
+    };
+    format!("{name} hasn't joined yet. {how}")
 }
 
 pub fn login_not_saved(name: &str) -> String {
@@ -165,8 +170,12 @@ mod tests {
                 "NovaBuilds couldn't join the game.",
             ),
             (
-                not_joined_yet("NovaBuilds"),
+                not_joined_yet("NovaBuilds", false),
                 "NovaBuilds hasn't joined yet. Check its Roblox window.",
+            ),
+            (
+                not_joined_yet("NovaBuilds", true),
+                "NovaBuilds hasn't joined yet. Use Show window in its menu to check it.",
             ),
             (
                 play(Notice::CloseFirst(1)),

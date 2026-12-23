@@ -743,3 +743,10 @@ test("those that come in together follow each other, but the last one doesn't wa
   expect(waits.slice(0, 3)).toEqual(["0ms", "40ms", "80ms"]);
   expect(waits.slice(7)).toEqual(Array(5).fill("280ms"));
 });
+
+test("the room for more leaves out what those that are starting will need", async () => {
+  vi.mocked(load).mockResolvedValue(loadOf(1));
+  const home = mounted([one(1), one(2, { phase: "starting" }), one(3, { phase: "starting" })]);
+  await settled();
+  expect(totals(home)).toBe("1 open, 3.9 GB, room for about 6 more");
+});

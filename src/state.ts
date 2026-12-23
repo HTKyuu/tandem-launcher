@@ -148,6 +148,12 @@ export async function watchMaximized(show: (maximized: boolean) => void): Promis
   await listen<boolean>("maximized", (event) => show(event.payload));
 }
 
+/** Calls `show` whenever the window can be seen or no longer: the page doesn't
+ * notice when it is in the tray or minimized. At first it can. */
+export async function watchSeen(show: (seen: boolean) => void): Promise<void> {
+  await listen<boolean>("seen", (event) => show(event.payload));
+}
+
 /** Shows the window, which is hidden until the page has drawn its first state.
  * Rust shows it after 3 seconds anyway. */
 export const windowReady = () => invoke<void>("window_ready");

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { detailsPanel, drawing } from "./details";
 import type { Entry } from "./menu";
+import { setWindowSeen } from "./seen";
 import { details, load, type Account, type Load, type Running, type Usage } from "./state";
 
 vi.mock("./state", () => ({ details: vi.fn(), load: vi.fn() }));
@@ -58,6 +59,8 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+const escape = (at: Element) =>
+  at.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
 const settled = () => vi.advanceTimersByTimeAsync(0);
 
 function mounted(running: Running[] = [one(1), one(2)]) {
@@ -178,8 +181,7 @@ test("an answer for one account never shows for another", async () => {
   expect(panel.head()[0]).toBe("Tester2");
   done(answer(usage(1), usage(2, { cpu: 40 })));
   await settled();
-  expect(panel.stats()[0]).toBe("");
-  await vi.advanceTimersByTimeAsync(1000);
+  expect(details).toHaveBeenLastCalledWith(2);
   expect(panel.stats()[0]).toBe("40 %");
   // Its line begins anew.
   expect(panel.lines()[0]).not.toContain("L");
@@ -212,7 +214,7 @@ test("the cross and Escape close it, and the focus goes back", async () => {
   expect(panel.element.hasAttribute("inert")).toBe(true);
   expect(panel.home.focusOn).toHaveBeenLastCalledWith(1);
   panel.open(2).focus();
-  panel.element.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  escape(panel.element);
   expect(panel.isOpen()).toBe(false);
   expect(panel.home.focusOn).toHaveBeenLastCalledWith(2);
 });
@@ -254,7 +256,7 @@ test("the line under the name says what is going on", () => {
   expect(line({ gameName: null })).toBe("In place 1818");
   expect(line({ phase: "joining" })).toBe("Joining Crossroads");
   expect(line({ phase: "inApp" })).toBe("Open, in no game");
-  expect(panel.row("Open for").textContent).toBe("12:06");
+  expect(panel.row("In no game for").textContent).toBe("12:06");
   expect(panel.row("Place ID").textContent).toBe("Not available");
   expect(line({ phase: "disconnected", message: "The server has shut down" })).toBe(
     "Disconnected: The server has shut down",
@@ -275,4 +277,46 @@ test("the IDs can be copied", async () => {
   expect(writeText).toHaveBeenLastCalledWith(GAME);
   expect(panel.element.querySelector("[role=status]")!.textContent).toBe("Game ID copied");
   vi.unstubAllGlobals();
+});
+
+test("for another account it asks at once", async () => {
+  const panel = mounted();
+  panel.open(1);
+  await vi.advanceTimersByTimeAsync(100);
+  panel.open(2);
+  expect(panel.stats()[0]).toBe("");
+  await settled();
+  expect(panel.stats()[0]).toBe("40 %");
+  // And then once per second as before, not twice.
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(load).toHaveBeenCalledTimes(5);
+});
+
+test("Escape closes it from anywhere, but first what is open above", () => {
+  const panel = mounted();
+  panel.open(1);
+  panel.outside.focus();
+  const menu = document.createElement("div");
+  menu.className = "menu";
+  menu.dataset.state = "open";
+  document.body.append(menu);
+  escape(panel.outside);
+  expect(panel.isOpen()).toBe(true);
+  menu.dataset.state = "closed";
+  escape(panel.outside);
+  expect(panel.isOpen()).toBe(false);
+  // The person is somewhere else already.
+  expect(panel.home.focusOn).not.toHaveBeenCalled();
+});
+
+test("it doesn't measure while the window is in the tray", async () => {
+  const panel = mounted();
+  panel.open(1);
+  await settled();
+  setWindowSeen(false);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(load).toHaveBeenCalledTimes(1);
+  setWindowSeen(true);
+  await settled();
+  expect(load).toHaveBeenCalledTimes(2);
 });

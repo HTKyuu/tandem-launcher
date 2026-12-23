@@ -11,6 +11,8 @@ const EVERY_MS = 1000;
 const MOST = 60;
 const MB = 1024 * 1024;
 const NONE = "Not available";
+/** What Escape closes before the details. */
+const ABOVE = ':is(.menu, .list)[data-state="open"], .pop[data-open], [data-sorting]';
 /** The size of the drawing. CSS stretches it. */
 const [WIDE, HIGH] = [100, 30];
 
@@ -49,7 +51,7 @@ export function detailsPanel(home: {
   const end = action("close");
   const element = h(
     "aside",
-    { class: "side", role: "dialog", "aria-labelledby": "details-name", tabindex: "-1", inert: true, onkeydown },
+    { class: "side", role: "dialog", "aria-labelledby": "details-name", tabindex: "-1", inert: true },
     h("div", { class: "h" }, face, h("div", {}, name, line), cross),
     h(
       "div",
@@ -84,8 +86,9 @@ export function detailsPanel(home: {
     const asked = userId!;
     draw();
     const [usages, now] = await Promise.all([load(), details(asked)]);
-    // Meanwhile it can be open for another one.
-    if (!isOpen || userId !== asked) return;
+    if (!isOpen) return;
+    // Meanwhile it is open for another one.
+    if (userId !== asked) return ask();
     const usage = usages.accounts.find((one) => one.userId === asked) ?? null;
     known = { usage, details: now };
     stats.cpu.add(usage?.cpu ?? null);
@@ -100,6 +103,8 @@ export function detailsPanel(home: {
     if (!isOpen || now !== userId) {
       known = undefined;
       for (const stat of all) stat.clear();
+      // Or it would only ask when the next second is over.
+      measure(false);
     }
     userId = now;
     isOpen = true;
@@ -144,7 +149,7 @@ export function detailsPanel(home: {
 
     const { phase, sinceMs, placeId, gameId, hidden } = running;
     const hasTime = phase === "inGame" || phase === "inApp";
-    setText(timeLabel, phase === "inApp" ? "Open for" : "In this server");
+    setText(timeLabel, phase === "inApp" ? "In no game for" : "In this server");
     setText(time, hasTime ? clock(Date.now() - sinceMs) : NONE);
     // In the app the place is only where it was before.
     showId(place, placeText, phase === "inApp" || placeId === null ? null : String(placeId));
@@ -172,9 +177,15 @@ export function detailsPanel(home: {
     return h("button", { type: "button", class: "btn", onclick });
   }
 
-  function onkeydown(event: KeyboardEvent): void {
-    if (event.key === "Escape") close();
-  }
+  /** Wherever the focus is. But first Escape closes what is open above, and that
+   * is still open here: nothing hears the key earlier. */
+  window.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.key === "Escape" && !document.querySelector(ABOVE)) close();
+    },
+    { capture: true },
+  );
 
   return { element, open, close, show };
 }

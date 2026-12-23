@@ -7,8 +7,9 @@ import { homePage } from "./home";
 import { watchKeys } from "./keys";
 import { notices, showNotice } from "./notices";
 import { playBar } from "./playbar";
+import { setWindowSeen } from "./seen";
 import { settingsPage } from "./settings";
-import { watchMaximized, watchNotices, watchState, windowReady, type Snapshot } from "./state";
+import { watchMaximized, watchNotices, watchSeen, watchState, windowReady, type Snapshot } from "./state";
 import { tabs } from "./tabs";
 import { showTheme, showTransparency, startTheme } from "./theme";
 import { titleBar } from "./titlebar";
@@ -61,6 +62,7 @@ async function start(): Promise<void> {
   }
   try {
     await watchMaximized(top.showMaximized);
+    await watchSeen(setWindowSeen);
     await watchNotices(showNotice);
     await watchState(show);
   } catch (error) {

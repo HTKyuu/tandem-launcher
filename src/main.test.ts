@@ -9,6 +9,7 @@ vi.mock("./state", () => ({
   toggleMaximize: vi.fn(),
   watchMaximized: vi.fn(),
   watchNotices: vi.fn(),
+  watchSeen: vi.fn(),
   watchState: vi.fn(),
   windowReady: vi.fn(),
 }));
@@ -26,6 +27,7 @@ beforeEach(async () => {
   vi.spyOn(console, "error").mockImplementation(() => {});
   state = await import("./state");
   vi.mocked(state.watchMaximized).mockReset().mockResolvedValue();
+  vi.mocked(state.watchSeen).mockReset().mockResolvedValue();
   vi.mocked(state.watchNotices).mockReset().mockResolvedValue();
   vi.mocked(state.watchState).mockReset().mockResolvedValue();
   vi.mocked(state.windowReady).mockReset().mockResolvedValue();
@@ -48,7 +50,7 @@ test("the page listens for maximizing before it says that it is ready", async ()
 });
 
 // Vitest fails by itself if a rejection isn't handled.
-test.each(["watchMaximized", "watchNotices", "watchState"] as const)(
+test.each(["watchMaximized", "watchSeen", "watchNotices", "watchState"] as const)(
   "if %s fails at the start, a notice says so and the window still comes",
   async (name) => {
     vi.mocked(state[name]).mockRejectedValue("no answer");

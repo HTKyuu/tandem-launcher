@@ -902,3 +902,13 @@ test("Play shows a ring while accounts start, and always says Play", () => {
   bar.send({ running: [{ ...running(3), phase: "joining" }] });
   expect(isBusy()).toBe(false);
 });
+
+test("accounts that are still starting need room too", async () => {
+  roomFor(3);
+  const starting = (userId: number): Running => ({ ...running(userId), phase: "starting" });
+  const bar = mounted({ running: [starting(8), starting(9)] });
+  bar.playButton.click();
+  await settled();
+  expect(api.play).not.toHaveBeenCalled();
+  expect(crowd(bar)).toBe("This PC has room for about 1 more. 2 may slow it down or close Roblox.");
+});

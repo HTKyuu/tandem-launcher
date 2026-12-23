@@ -1536,12 +1536,38 @@ mod tests {
         fake.say(1, joining(&server_of(9), OTHER_PLACE)).await;
         fake.say(1, LogEvent::Left).await;
         fake.say(1, LogEvent::Joined).await;
-        let after = Running {
+        let after = one(&sessions);
+        let expected = Running {
             place_id: Some(OTHER_PLACE),
             game_id: Some(server_of(9)),
+            since_ms: after.since_ms,
             ..before
         };
-        assert_eq!(one(&sessions), after);
+        assert_eq!(after, expected);
+    }
+
+    /// The person reads it as the time in this server.
+    #[tokio::test(start_paused = true)]
+    async fn the_time_begins_again_with_every_server_and_outside_of_games() {
+        let (sessions, fake) = sessions(None);
+        sessions.play_through(&[1], Some(PLACE), true).await;
+        let mut last = one(&sessions).since_ms;
+        let events = [
+            (joining(&server_of(1), PLACE), false),
+            (LogEvent::Joined, true),
+            (joining(&server_of(9), OTHER_PLACE), false),
+            (LogEvent::Joined, true),
+            (LogEvent::Left, true),
+            (LogEvent::Left, false),
+        ];
+        for (event, begins) in events {
+            // The clock of the computer doesn't stop for the test.
+            std::thread::sleep(Duration::from_millis(5));
+            fake.say(1, event).await;
+            let now = one(&sessions).since_ms;
+            assert_eq!(now > last, begins);
+            last = now;
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -1,7 +1,7 @@
 import { changeSettings, watchSettings } from "./current-settings";
 import { avatar, gamePicture, h } from "./dom";
 import { dropdown, type Choice } from "./dropdown";
-import { setText } from "./home";
+import { setText, stillStarting } from "./home";
 import { icon } from "./icons";
 import { addAccountButton, openLogin, watchLogin } from "./login";
 import { isPrivateServer, placeIn } from "./place";
@@ -203,8 +203,9 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
     if (count === 0) return null;
     try {
       const { roomFor } = await load();
-      if (count <= roomFor) return null;
-      const room = roomFor > 0 ? `This PC has room for about ${roomFor} more.` : "This PC has no room for more.";
+      const more = Math.max(0, roomFor - stillStarting(state?.running ?? []));
+      if (count <= more) return null;
+      const room = more > 0 ? `This PC has room for about ${more} more.` : "This PC has no room for more.";
       return `${room} ${count} may slow it down or close Roblox.`;
     } catch (error) {
       // Not knowing it is no reason not to play.

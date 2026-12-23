@@ -53,4 +53,5 @@ pub fn open(app: &AppHandle) {
     let _ = window.show();
     let _ = window.unminimize();
     let _ = window.set_focus();
+    super::tell_seen(&window.as_ref().window());
 }

@@ -39,6 +39,7 @@ pub fn close(app: &AppHandle) {
             if let Some(window) = app.get_webview_window(MAIN) {
                 // Fails only if the window is gone.
                 let _ = window.hide();
+                super::tell_seen(&window.as_ref().window());
             }
             let app = app.clone();
             spawn_blocking(move || tell_once(&app));

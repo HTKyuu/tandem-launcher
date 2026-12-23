@@ -3,6 +3,7 @@ import { avatar, h } from "./dom";
 import { bytes } from "./format";
 import { menu, type Entry } from "./menu";
 import { poll } from "./poll";
+import { isSeen, watchPage } from "./seen";
 import {
   closeRunning,
   load,
@@ -124,6 +125,11 @@ export function statusOf(running: Running): string {
   if (running.phase === "disconnected") return "Disconnected";
   return running.phase === "joining" ? "Joining" : "Starting";
 }
+
+/** How many accounts still need the room that is free now: their Roblox isn't
+ * open yet, or only just. */
+export const stillStarting = (running: Running[]) =>
+  running.filter(({ phase }) => phase === "starting").length;
 
 /** What can be done with one account besides opening its details. */
 export type Actions = { window: Entry; rejoin: Entry; close: Entry };
@@ -256,7 +262,7 @@ export function homePage(openDetails: (userId: number) => HTMLElement) {
 
   /** One timer for all, and only while there is a time to see. */
   function run(): void {
-    const isNeeded = isVisible && !document.hidden && [...rows.values()].some((row) => row.hasTime());
+    const isNeeded = isVisible && isSeen() && [...rows.values()].some((row) => row.hasTime());
     if (isNeeded && timer === 0) timer = window.setInterval(tick, 1000);
     if (!isNeeded) {
       clearInterval(timer);
@@ -268,7 +274,8 @@ export function homePage(openDetails: (userId: number) => HTMLElement) {
 
   const measure = poll(LOAD_EVERY_MS, async () => {
     const { accounts, totalRam, roomFor } = await load();
-    const room = roomFor > 0 ? `room for about ${roomFor} more` : "no room for more";
+    const more = Math.max(0, roomFor - stillStarting((shown ?? []).flatMap(({ running }) => running)));
+    const room = more > 0 ? `room for about ${more} more` : "no room for more";
     // The last one can be gone by now, or none be open yet.
     const isThere = accounts.length > 0 && rows.size > 0;
     setText(totals, isThere ? `${accounts.length} open, ${bytes(totalRam)}, ${room}` : "");
@@ -284,7 +291,7 @@ export function homePage(openDetails: (userId: number) => HTMLElement) {
     tick();
     run();
   }
-  document.addEventListener("visibilitychange", () => setVisible(isVisible));
+  watchPage(() => setVisible(isVisible));
 
   const actions = (userId: number): Actions | null => rows.get(userId)?.actions() ?? null;
 

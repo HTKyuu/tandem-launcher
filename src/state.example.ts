@@ -108,7 +108,7 @@ export const examples: Snapshot[] = [
         "gameId": null,
         "gameName": "Crossroads",
         "phase": "failed",
-        "message": "This account hasn't joined yet. Check its Roblox window.",
+        "message": "This account hasn't joined yet. Use Show window in its menu to check it.",
         "sinceMs": 1766500000005,
         "hidden": true
       },

@@ -53,6 +53,8 @@ struct App {
     page_ready: Arc<Notify>,
     /// What the page knows about the window.
     maximized: AtomicBool,
+    /// Whether the window can be seen, neither in the tray nor minimized.
+    seen: AtomicBool,
     /// Quitting waits for them.
     requests: Requests,
 }
@@ -155,6 +157,7 @@ pub fn start(app: &AppHandle, lock: Lock) -> Result<(), Box<dyn Error>> {
         page_listens,
         page_ready: page_ready.clone(),
         maximized: AtomicBool::new(false),
+        seen: AtomicBool::new(true),
         requests: requests.clone(),
     });
     tray::create(app)?;
@@ -193,9 +196,14 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
         WindowEvent::Focused(true) => {
             window.state::<App>().launcher.check_again();
             spawn(dress_again(window.app_handle().clone()));
+            tell_seen(window);
         }
         // Not only through `toggle_maximize`: also with Win+Up, for example.
-        WindowEvent::Resized(_) => tell_maximized(window),
+        // Minimizing is one too.
+        WindowEvent::Resized(_) => {
+            tell_maximized(window);
+            tell_seen(window);
+        }
         // Windows has another theme now, so another color belongs behind the page.
         WindowEvent::ThemeChanged(_) => {
             spawn(dress_again(window.app_handle().clone()));
@@ -212,6 +220,18 @@ fn tell_maximized(window: &Window) {
     let known = &window.state::<App>().maximized;
     if known.swap(maximized, Ordering::SeqCst) != maximized {
         let _ = window.emit_to(MAIN, "maximized", maximized);
+    }
+}
+
+/// Tells the page if its window can be seen or no longer. The page itself doesn't
+/// notice, and would go on measuring for nobody.
+fn tell_seen(window: &Window) {
+    let (Ok(visible), Ok(minimized)) = (window.is_visible(), window.is_minimized()) else {
+        return;
+    };
+    let seen = visible && !minimized;
+    if window.state::<App>().seen.swap(seen, Ordering::SeqCst) != seen {
+        let _ = window.emit_to(MAIN, "seen", seen);
     }
 }
 
@@ -247,6 +267,8 @@ pub async fn window_ready(window: WebviewWindow) {
     let _ = window.run_on_main_thread(move || {
         let maximized = page.state::<App>().maximized.load(Ordering::SeqCst);
         let _ = page.emit_to(MAIN, "maximized", maximized);
+        let seen = page.state::<App>().seen.load(Ordering::SeqCst);
+        let _ = page.emit_to(MAIN, "seen", seen);
     });
 }
 

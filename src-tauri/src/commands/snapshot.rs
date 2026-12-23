@@ -62,7 +62,7 @@ impl RunningAccount {
         let name = notices::name_of(saved, running.user_id);
         let message = match (running.phase, &running.game_id) {
             (Phase::Failed, Some(_)) => Some(notices::could_not_join(name)),
-            (Phase::Failed, None) => Some(notices::not_joined_yet(name)),
+            (Phase::Failed, None) => Some(notices::not_joined_yet(name, running.hidden)),
             _ => running.reason,
         };
         RunningAccount {

@@ -1,3 +1,5 @@
+import { isSeen, watchPage } from "./seen";
+
 /** Asks Rust for something again and again, but only while it is turned on and the
  * window can be seen. The next question waits for the last answer. */
 export function poll(everyMs: number, ask: () => Promise<void>) {
@@ -5,7 +7,7 @@ export function poll(everyMs: number, ask: () => Promise<void>) {
   let isAsking = false;
   let timer = 0;
 
-  const isNeeded = () => isOn && !document.hidden;
+  const isNeeded = () => isOn && isSeen();
 
   async function go(): Promise<void> {
     timer = 0;
@@ -28,7 +30,7 @@ export function poll(everyMs: number, ask: () => Promise<void>) {
     clearTimeout(timer);
     timer = 0;
   }
-  document.addEventListener("visibilitychange", check);
+  watchPage(check);
 
   /** Turned on, it asks at once. */
   return (on: boolean): void => {
