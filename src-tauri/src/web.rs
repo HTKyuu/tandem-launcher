@@ -624,6 +624,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn waits_as_long_as_retry_after_says() {
+        let told = answer(429).insert_header("retry-after", "7");
+        let server = server("GET", WHO, vec![told, user()]).await;
+
+        let web = hasty(&server);
+        let reply = web.who_am_i(&secret()).await;
+
+        assert!(reply.value.is_ok());
+        assert_eq!(waits(&web), [7]);
+    }
+
+    #[tokio::test]
+    async fn ticket_keeps_the_csrf_token_across_a_wait() {
+        let answers = vec![refused("token-1"), answer(429), ticket_answer()];
+        let server = server("POST", TICKET, answers).await;
+
+        let web = hasty(&server);
+        let reply = web.ticket(&secret()).await;
+
+        assert_eq!(reply.value, Ok(Secret::new("fake-ticket")));
+        let requests = requests(&server).await;
+        assert_eq!(requests.len(), 3);
+        assert_eq!(sent(&requests[2], "x-csrf-token"), Some("token-1"));
+        assert_eq!(waits(&web), [WAITS[0]]);
+    }
+
+    #[tokio::test]
     async fn gives_up_after_three_retries() {
         let server = server("GET", WHO, vec![answer(429)]).await;
 
@@ -770,14 +797,14 @@ mod tests {
 
     #[tokio::test]
     async fn new_cookie_survives_a_lost_connection() {
-        let slow = ticket_answer().set_delay(Duration::from_secs(1));
+        let slow = ticket_answer().set_delay(Duration::from_secs(3));
         let server = server(
             "POST",
             TICKET,
             vec![new_cookie(refused("token"), "new"), slow],
         )
         .await;
-        let web = Web::build(Some(&server.uri()), Duration::from_millis(200));
+        let web = Web::build(Some(&server.uri()), Duration::from_secs(1));
 
         let reply = web.ticket(&secret()).await;
 
