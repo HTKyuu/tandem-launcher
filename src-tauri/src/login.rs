@@ -16,6 +16,7 @@ use tokio::sync::{Mutex, watch};
 use tokio::time::timeout;
 
 use crate::model::{Account, Secret};
+use crate::requests::{Requests, UnderWay};
 use crate::storage::Store;
 use crate::web::{SESSION_COOKIE, Web, WebError};
 
@@ -45,6 +46,7 @@ pub async fn add_account(
     app: &AppHandle,
     store: &Store,
     web: &Web,
+    requests: &Requests,
 ) -> Result<Option<Account>, LoginError> {
     let Ok(_only_one) = ONE_LOGIN.try_lock() else {
         if let Some(window) = app.get_webview_window(LABEL) {
@@ -56,9 +58,9 @@ pub async fn add_account(
 
     let app = app.clone();
     let mut login = blocking(move || LoginWindow::open(&app)).await?;
-    let result = login.wait(web).await.and_then(|found| {
+    let result = login.wait(web, requests).await.and_then(|found| {
         found
-            .map(|(account, session)| {
+            .map(|(account, session, _under_way)| {
                 // Not `spawn_blocking`: that can't borrow the store.
                 tokio::task::block_in_place(|| remember(store, account, &session))
             })
@@ -126,9 +128,9 @@ impl LoginWindow {
         })
     }
 
-    async fn wait(&mut self, web: &Web) -> Result<Option<(Account, Secret)>, LoginError> {
+    async fn wait(&mut self, web: &Web, requests: &Requests) -> Result<Option<Found>, LoginError> {
         let window = &self.window;
-        wait_for_login(web, &mut self.gone, || {
+        wait_for_login(web, requests, &mut self.gone, || {
             let window = window.clone();
             // On an async thread it would block, on the main thread deadlock.
             blocking(move || session_cookie(&window))
@@ -160,17 +162,25 @@ impl Drop for Profile {
     }
 }
 
-/// Checks the window's cookie until it belongs to an account. Returns that
-/// account with its newest session, or None once the window is gone.
+/// The account that logged in, with its newest session. The request counts as
+/// under way until that is saved.
+type Found = (Account, Secret, UnderWay);
+
+/// Checks the window's cookie until it belongs to an account. None once the
+/// window is gone or the app is quitting.
 async fn wait_for_login<F: Future<Output = Result<Option<Secret>, LoginError>>>(
     web: &Web,
+    requests: &Requests,
     gone: &mut watch::Receiver<bool>,
     read_cookie: impl Fn() -> F,
-) -> Result<Option<(Account, Secret)>, LoginError> {
+) -> Result<Option<Found>, LoginError> {
     let mut refused = None;
     loop {
         match read_cookie().await {
             Ok(Some(cookie)) if refused.as_ref() != Some(&cookie) => {
+                let Some(under_way) = requests.begin() else {
+                    return Ok(None);
+                };
                 // Closing the window cancels the login until Roblox's answer is
                 // here. A cookie the lost answer renewed is thrown away with it.
                 let reply = tokio::select! {
@@ -180,7 +190,8 @@ async fn wait_for_login<F: Future<Output = Result<Option<Secret>, LoginError>>>(
                 };
                 match reply.value {
                     Ok(account) => {
-                        return Ok(Some((account, reply.new_session.unwrap_or(cookie))));
+                        let session = reply.new_session.unwrap_or(cookie);
+                        return Ok(Some((account, session, under_way)));
                     }
                     // Not a finished login, so it takes another cookie.
                     Err(WebError::LoginExpired) => refused = Some(cookie),
@@ -358,6 +369,51 @@ mod tests {
         }))
     }
 
+    /// `wait_for_login` while nobody quits.
+    async fn found_by<F: Future<Output = Result<Option<Secret>, LoginError>>>(
+        web: &Web,
+        gone: &mut watch::Receiver<bool>,
+        read_cookie: impl Fn() -> F,
+    ) -> Result<Option<(Account, Secret)>, LoginError> {
+        let found = wait_for_login(web, &Requests::default(), gone, read_cookie).await?;
+        Ok(found.map(|(account, session, _)| (account, session)))
+    }
+
+    #[tokio::test]
+    async fn quitting_waits_until_a_finished_login_is_saved() {
+        let server = MockServer::start().await;
+        let slow = user(1).set_delay(Duration::from_millis(300));
+        answer(&server, "cookie", 1, slow).await;
+        let web = Web::with_base(&server.uri());
+        let requests = Requests::default();
+        let (_open, mut gone) = watch::channel(false);
+        let cookie = async || Ok(Some(secret("cookie")));
+
+        let quit = async {
+            while server.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            requests.close();
+        };
+        let login = wait_for_login(&web, &requests, &mut gone, cookie);
+        let (found, ()) = tokio::join!(login, quit);
+
+        let (found, _, under_way) = found.unwrap().unwrap();
+        assert_eq!(found, account(1));
+        // Until here it isn't saved yet.
+        let finished = requests.finished();
+        tokio::pin!(finished);
+        let early = timeout(Duration::from_millis(50), &mut finished).await;
+        assert!(early.is_err());
+        drop(under_way);
+        timeout(Duration::from_secs(1), finished).await.unwrap();
+
+        // Another one isn't even looked at.
+        let (_open, mut gone) = watch::channel(false);
+        let none = wait_for_login(&web, &requests, &mut gone, cookie).await;
+        assert!(matches!(none, Ok(None)));
+    }
+
     #[test]
     fn only_roblox_pages_are_allowed() {
         for (url, expected) in [
@@ -484,7 +540,7 @@ mod tests {
 
         for (cookie, user_id, kept) in [("first", 1, "newer"), ("plain", 2, "plain")] {
             let (_open, mut gone) = watch::channel(false);
-            let found = wait_for_login(&web, &mut gone, async || Ok(Some(secret(cookie)))).await;
+            let found = found_by(&web, &mut gone, async || Ok(Some(secret(cookie)))).await;
             assert_eq!(found, Ok(Some((account(user_id), secret(kept)))));
         }
     }
@@ -498,7 +554,7 @@ mod tests {
         let (_open, mut gone) = watch::channel(false);
         let reads = AtomicUsize::new(0);
 
-        let found = wait_for_login(&web, &mut gone, async || {
+        let found = found_by(&web, &mut gone, async || {
             Ok(match reads.fetch_add(1, Ordering::Relaxed) {
                 0 => None,
                 1..5 => Some(secret("guest")),
@@ -518,7 +574,7 @@ mod tests {
         let web = Web::with_base(&server.uri());
         let (_open, mut gone) = watch::channel(false);
 
-        let found = wait_for_login(&web, &mut gone, async || Ok(Some(secret("cookie")))).await;
+        let found = found_by(&web, &mut gone, async || Ok(Some(secret("cookie")))).await;
 
         assert_eq!(found, Err(LoginError::Web(WebError::Unexpected(500))));
     }
@@ -529,7 +585,7 @@ mod tests {
         let reads = AtomicUsize::new(0);
         let (open, mut gone) = watch::channel(false);
 
-        let found = wait_for_login(&web, &mut gone, async || {
+        let found = found_by(&web, &mut gone, async || {
             if reads.fetch_add(1, Ordering::Relaxed) == 2 {
                 open.send_replace(true);
             }
@@ -566,7 +622,7 @@ mod tests {
             let (found, closed) = tokio::join!(
                 async {
                     let found =
-                        wait_for_login(&web, &mut gone, async || Ok(Some(secret("cookie")))).await;
+                        found_by(&web, &mut gone, async || Ok(Some(secret("cookie")))).await;
                     (found, Instant::now())
                 },
                 close
@@ -586,7 +642,7 @@ mod tests {
         let failed = LoginError::Window("no window".into());
 
         let (open, mut gone) = watch::channel(false);
-        let found = wait_for_login(&web, &mut gone, async || {
+        let found = found_by(&web, &mut gone, async || {
             open.send_replace(true);
             Err(failed.clone())
         })
@@ -594,7 +650,7 @@ mod tests {
         assert_eq!(found, Ok(None));
 
         let (_open, mut gone) = watch::channel(false);
-        let found = wait_for_login(&web, &mut gone, async || Err(failed.clone())).await;
+        let found = found_by(&web, &mut gone, async || Err(failed.clone())).await;
         assert_eq!(found, Err(failed));
     }
 

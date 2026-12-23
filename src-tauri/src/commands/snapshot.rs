@@ -131,6 +131,7 @@ mod tests {
                 last_place: Some(1818),
                 ..Settings::default()
             },
+            told_of_tray: true,
         };
         let names = Names::from([(4242, Some("Not saved".into())), (4343, None)]);
         let running = [

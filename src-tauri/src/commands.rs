@@ -4,9 +4,11 @@
 //! A new command also goes into build.rs and capabilities/default.json. All are
 //! async: in others the store and Windows would block the window.
 
+mod closing;
 mod launcher;
 mod notices;
 mod snapshot;
+mod tray;
 mod window;
 
 use std::env;
@@ -23,11 +25,13 @@ use tokio::sync::{Notify, mpsc, watch};
 use crate::lock::{Lock, LockState};
 use crate::login;
 use crate::model::Settings;
+use crate::requests::Requests;
 use crate::sessions::roblox::RobloxStarter;
 use crate::storage::Store;
 use crate::web::Web;
 use launcher::{Computer, Launcher};
 use snapshot::{SavedSettings, Snapshot};
+pub use tray::open;
 
 /// The window with the page.
 const MAIN: &str = "main";
@@ -38,6 +42,8 @@ struct App {
     page_listens: Arc<Notify>,
     /// The page has drawn itself, so the window can be shown.
     page_ready: Arc<Notify>,
+    /// Quitting waits for them.
+    requests: Requests,
 }
 
 /// The payload of the event `notice`.
@@ -83,13 +89,14 @@ pub fn start(app: &AppHandle, lock: Lock) -> Result<(), Box<dyn Error>> {
     let store = Arc::new(Store::open(&app.path().app_data_dir()?));
     let web = Arc::new(Web::new());
     let settings = store.saved().settings;
-    let starter = RobloxStarter::new(store.clone(), web.clone());
+    let requests = Requests::default();
+    let starter = RobloxStarter::new(store.clone(), web.clone(), requests.clone());
     let computer = ThisComputer {
         app: app.clone(),
         lock,
     };
     let (sender, mut notices) = mpsc::unbounded_channel();
-    let launcher = Launcher::new(store, web, starter, computer, sender);
+    let launcher = Launcher::new(store, web, starter, computer, requests.clone(), sender);
     let page_listens = Arc::new(Notify::new());
     let page_ready = Arc::new(Notify::new());
 
@@ -112,10 +119,12 @@ pub fn start(app: &AppHandle, lock: Lock) -> Result<(), Box<dyn Error>> {
         launcher,
         page_listens,
         page_ready: page_ready.clone(),
+        requests: requests.clone(),
     });
+    tray::create(app)?;
     // Only now, because its page needs the state above.
     let window = window::create(app, &settings)?;
-    spawn(async move { window::show(window, &page_ready).await });
+    spawn(async move { window::show(window, &page_ready, &requests).await });
     Ok(())
 }
 
@@ -139,6 +148,10 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
         return;
     }
     match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            closing::close(window.app_handle());
+        }
         // The person may just have installed Fishstrap or changed the autostart.
         WindowEvent::Focused(true) => window.state::<App>().launcher.check_again(),
         // Windows has another theme now, so another color belongs behind the page.
@@ -168,7 +181,7 @@ pub async fn window_ready(app: AppHandle) {
 #[tauri::command]
 pub async fn add_account(app: AppHandle) {
     let launcher = launcher(&app);
-    let result = login::add_account(&app, &launcher.store, &launcher.web).await;
+    let result = login::add_account(&app, &launcher.store, &launcher.web, &launcher.requests).await;
     launcher.login_ended(result).await;
 }
 

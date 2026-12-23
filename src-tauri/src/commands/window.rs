@@ -9,6 +9,7 @@ use tokio::sync::Notify;
 use tokio::time::timeout;
 
 use crate::model::{Settings, Style, Theme};
+use crate::requests::Requests;
 
 /// How long the page may take to draw itself. Then the window is shown anyway.
 const SHOW_AFTER: Duration = Duration::from_secs(3);
@@ -30,9 +31,12 @@ pub fn dress(window: &WebviewWindow, settings: &Settings) -> tauri::Result<()> {
     window.set_background_color(Some(background(window.theme()?, settings.style)))
 }
 
-/// Shows the window once the page is `ready`.
-pub async fn show(window: WebviewWindow, ready: &Notify) {
+/// Shows the window once the page is `ready`, unless the person quit meanwhile.
+pub async fn show(window: WebviewWindow, ready: &Notify, requests: &Requests) {
     ready_or_late(ready).await;
+    if requests.is_closed() {
+        return;
+    }
     // Fails only if the window is gone.
     let _ = window.show();
 }

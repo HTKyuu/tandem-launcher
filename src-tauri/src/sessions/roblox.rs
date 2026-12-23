@@ -19,6 +19,7 @@ use crate::link::launch_link;
 use crate::log_reader::{LogEvent, find_log, follow};
 use crate::model::Secret;
 use crate::processes::{self, Opened, StartError};
+use crate::requests::Requests;
 use crate::storage::{Store, with_retries};
 use crate::web::{Web, WebError};
 
@@ -95,11 +96,14 @@ impl System for Windows {
 struct Logins {
     store: Arc<Store>,
     web: Arc<Web>,
+    requests: Requests,
 }
 
 impl Logins {
-    /// Never drop this halfway: Roblox may just be replacing the session.
+    /// Fails if the app is quitting. Never drop this halfway: Roblox may just be
+    /// replacing the session.
     async fn ticket(&self, user_id: u64, notices: &Notices) -> Result<Secret, PlayError> {
+        let _under_way = self.requests.begin().ok_or(PlayError::Other)?;
         let store = self.store.clone();
         let session = spawn_blocking(move || store.session(user_id)).await;
         let Some(mut session) = session.ok().flatten() else {
@@ -124,6 +128,10 @@ impl Logins {
         }
         if reply.value == Err(WebError::LoginExpired) {
             self.expired(user_id, Some(session)).await;
+        }
+        if self.requests.is_closed() {
+            // Without the launcher a new Roblox window closes the others.
+            return Err(PlayError::Other);
         }
         reply.value.map_err(|error| match error {
             WebError::LoginExpired => PlayError::LoginExpired,
@@ -202,12 +210,13 @@ enum Next {
 }
 
 impl RobloxStarter {
-    pub fn new(store: Arc<Store>, web: Arc<Web>) -> RobloxStarter {
+    pub fn new(store: Arc<Store>, web: Arc<Web>, requests: Requests) -> RobloxStarter {
         // Without this folder Roblox isn't installed, which starting it reports.
         let local = env::var_os("LOCALAPPDATA").unwrap_or_default();
         let logins = Logins {
             store: store.clone(),
             web,
+            requests,
         };
         RobloxStarter::with(Windows { store, logins }, Path::new(&local).join("Roblox"))
     }
@@ -1410,6 +1419,7 @@ mod tests {
         Logins {
             store: Arc::new(store),
             web: Arc::new(Web::with_base(&server.uri())),
+            requests: Requests::default(),
         }
     }
 
@@ -1481,6 +1491,38 @@ mod tests {
         assert!(ticket.is_err());
         assert_eq!(logins.store.session(USER), Some(Secret::new("renewed")));
         assert!(notices.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn quitting_saves_a_renewed_session_and_opens_nothing() {
+        let dir = tempdir().unwrap();
+        // A ticket that would do.
+        let server = MockServer::start().await;
+        let answer = ResponseTemplate::new(200)
+            .insert_header("rbx-authentication-ticket", "ticket")
+            .insert_header("set-cookie", ".ROBLOSECURITY=renewed; domain=.roblox.com")
+            .set_delay(Duration::from_millis(300));
+        Mock::given(any()).respond_with(answer).mount(&server).await;
+        let logins = logins(dir.path(), &server);
+        let (store, requests) = (logins.store.clone(), logins.requests.clone());
+        let sessions = Sessions::new(RobloxStarter::with(logins, dir.path().into()));
+
+        let quit = async {
+            while server.received_requests().await.unwrap().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+            requests.close();
+            requests.finished().await;
+            store.session(USER)
+        };
+        // The second one must not even ask for a ticket.
+        let play = sessions.play_through(&[USER, 2], None, false);
+        let (notices, saved) = tokio::join!(play, quit);
+
+        assert_eq!(saved, Some(Secret::new("renewed")));
+        let failed = |user_id| Notice::Failed(user_id, PlayError::Other);
+        assert_eq!(notices, [failed(USER), failed(2)]);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

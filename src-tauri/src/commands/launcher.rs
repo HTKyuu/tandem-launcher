@@ -16,6 +16,7 @@ use crate::link::parse_place;
 use crate::lock::LockState;
 use crate::login::LoginError;
 use crate::model::{Account, Game, Saved, Secret, Settings};
+use crate::requests::Requests;
 use crate::sessions::{Notice, PlayError, Sessions, Starter};
 use crate::storage::{Store, with_retries};
 use crate::web::{Web, WebError};
@@ -47,6 +48,7 @@ pub trait Computer: Send + Sync + 'static {
 pub struct Launcher<S, C> {
     pub(super) store: Arc<Store>,
     pub(super) web: Arc<Web>,
+    pub(super) requests: Requests,
     sessions: Sessions<S>,
     computer: C,
     /// Changes when the store or something in Windows may have changed.
@@ -67,11 +69,13 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         web: Arc<Web>,
         starter: S,
         computer: C,
+        requests: Requests,
         notices: mpsc::UnboundedSender<String>,
     ) -> Arc<Launcher<S, C>> {
         Arc::new(Launcher {
             store,
             web,
+            requests,
             sessions: Sessions::new(starter),
             computer,
             changed: watch::Sender::new(()),
@@ -198,6 +202,9 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
 
     /// Never drop this halfway: Roblox may just be replacing the session.
     async fn refresh_login(&self, user_id: u64) {
+        let Some(_under_way) = self.requests.begin() else {
+            return;
+        };
         let Some(mut session) = self.on_store(move |store| store.session(user_id)).await else {
             let expire = |account: &mut Account| account.needs_login = true;
             return self.update_login(user_id, None, expire).await;
@@ -387,8 +394,12 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
 
     /// Starts the accounts. Returns once they are listed as running; the rest
     /// goes on by itself. False if the text wasn't accepted or Roblox was open
-    /// before. The notice says why.
+    /// before. The notice says why. Also false, without one, if the app is
+    /// quitting.
     pub async fn play(self: &Arc<Self>, users: &[u64], place_text: &str) -> bool {
+        if self.requests.is_closed() {
+            return false;
+        }
         if *self.computer.lock().borrow() == LockState::Busy {
             self.tell(notices::CLOSE_ROBLOX_FIRST);
             return false;
@@ -437,6 +448,11 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
 
     pub async fn close_running(&self, user_id: u64) {
         self.sessions.close(user_id).await;
+    }
+
+    /// How many accounts start or run.
+    pub fn running(&self) -> usize {
+        self.sessions.running().len()
     }
 
     fn is_running(&self, user_id: u64) -> bool {
@@ -714,6 +730,7 @@ mod tests {
                     Arc::new(Web::with_base(url)),
                     roblox.clone(),
                     computer,
+                    Requests::default(),
                     sender,
                 ),
                 roblox,
@@ -1430,6 +1447,44 @@ mod tests {
         assert_eq!(test.session(3), Some(Secret::new("three")));
         let expired = test.saved().accounts.into_iter().map(|a| a.needs_login);
         assert_eq!(expired.collect::<Vec<_>>(), [false, false, true]);
+    }
+
+    #[tokio::test]
+    async fn quitting_waits_for_the_refresh_of_one_login() {
+        let server = MockServer::start().await;
+        let slow = Duration::from_millis(500);
+        let renewed = renews(who(1, "User 1"), "one-new").set_delay(slow);
+        mount_who(&server, "one", renewed).await;
+        mount_who(&server, "two", renews(who(2, "User 2"), "two-new")).await;
+        let test = Test::with_web(&server.uri());
+        test.log_in(1, "one");
+        test.log_in(2, "two");
+        let launcher = test.launcher.clone();
+        let refresh = tokio::spawn(async move { launcher.refresh().await });
+        while server.received_requests().await.unwrap().is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        test.launcher.requests.close();
+        test.launcher.requests.finished().await;
+
+        assert_eq!(test.session(1), Some(Secret::new("one-new")));
+        refresh.await.unwrap();
+        // It never began.
+        assert_eq!(test.session(2), Some(Secret::new("two")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_started_while_quitting() {
+        let test = Test::new();
+        test.launcher.play(&[1], "1818").await;
+        assert_eq!(test.launcher.running(), 1);
+
+        test.launcher.requests.close();
+
+        assert!(!test.launcher.play(&[2], "").await);
+        assert_eq!(test.listed(), [1]);
+        assert_eq!(test.saved().settings.selected, [1]);
     }
 
     #[tokio::test]

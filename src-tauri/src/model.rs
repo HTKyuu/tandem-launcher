@@ -96,4 +96,6 @@ pub struct Saved {
     pub accounts: Vec<Account>,
     pub games: Vec<Game>,
     pub settings: Settings,
+    /// The person knows that the app goes on in the tray.
+    pub told_of_tray: bool,
 }
