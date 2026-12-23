@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { placeIn } from "./place";
+import { isPrivateServer, placeIn } from "./place";
 
 // The same cases as for parse_place in link.rs.
 test.each([
@@ -22,9 +22,6 @@ test.each([
 test.each([
   "",
   "   ",
-  "https://www.roblox.com/games/1818/x?privateServerLinkCode=9",
-  "roblox.com/games/1818?a=b&privateServerLinkCode=9",
-  "https://www.roblox.com/share?code=abc&type=Server",
   "hello",
   "0",
   "-5",
@@ -50,6 +47,21 @@ test.each([
   "https://www.roblox.com/games/abc",
   "https://www.roblox.com/users/1818",
   "https://www.roblox.com/users/games/1818",
+  "https://www.roblox.com/share?code=abc&type=ExperienceInvite",
+  "https://evil.example/share?code=abc&type=Server",
+  "https://evil.example/games/1?privateServerLinkCode=9",
 ])("%s is none", (text) => {
   expect(placeIn(text)).toBeNull();
+  expect(isPrivateServer(text)).toBe(false);
+});
+
+test.each([
+  "https://www.roblox.com/games/1818/x?privateServerLinkCode=9",
+  "roblox.com/games/1818?a=b&privateServerLinkCode=9",
+  "https://www.roblox.com/share?code=abc&type=Server",
+  "https://www.roblox.com/share?type=server&code=abc",
+  "www.roblox.com/share/?code=abc&type=SERVER",
+])("%s is a private server", (text) => {
+  expect(placeIn(text)).toBeNull();
+  expect(isPrivateServer(text)).toBe(true);
 });

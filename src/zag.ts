@@ -23,7 +23,8 @@ export function run<Schema extends MachineSchema, Api>(
   draw(api());
   return {
     api,
-    /** The other props stay as they are. */
+    /** The other props stay as they are. It can't unset one: Zag skips those that
+     * are `undefined`. */
     change: (props: Partial<Schema["props"]>) => running.updateProps(props),
     /** For elements that go: it also listens on the document. */
     stop: () => running.stop(),

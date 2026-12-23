@@ -66,6 +66,17 @@ export function dropdown(label: string, change: (value: string) => void) {
       readOnly: now.length === 0,
     });
     if (now.length === 0) zag.api().setOpen(false);
+    else keepLit(value);
+  }
+
+  /** Zag doesn't notice that the lit choice is gone, and the arrow keys would do
+   * nothing. */
+  function keepLit(value: string | null): void {
+    const { highlightedValue, setHighlightValue, clearHighlightValue } = zag.api();
+    const has = (one: string | null) => choices.some((choice) => choice.value === one);
+    if (highlightedValue === null || has(highlightedValue)) return;
+    if (value !== null && has(value)) setHighlightValue(value);
+    else clearHighlightValue();
   }
 
   return { element, show };

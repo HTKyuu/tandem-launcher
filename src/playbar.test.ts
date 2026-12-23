@@ -70,6 +70,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -506,6 +507,61 @@ test("while the lock is busy the bar says so and Play is off", () => {
   bar.send({ lock: "held" });
   expect(bar.busy.textContent).toBe("");
   expect(isOff(bar.playButton)).toBe(false);
+});
+
+const NOT_A_PLACE = "That's not a place ID or game link.";
+const PRIVATE = "https://www.roblox.com/games/1818?privateServerLinkCode=1";
+
+test("a text that is no place is explained once the person pauses", () => {
+  vi.useFakeTimers();
+  const bar = mounted();
+  bar.type("hel");
+  vi.advanceTimersByTime(599);
+  bar.type("hell");
+  vi.advanceTimersByTime(599);
+  expect(bar.busy.textContent).toBe("");
+  vi.advanceTimersByTime(1);
+  expect(bar.busy.textContent).toBe(NOT_A_PLACE);
+
+  // It stays while the text is still wrong, or the bar would jump.
+  bar.type("hello");
+  expect(bar.busy.textContent).toBe(NOT_A_PLACE);
+  bar.type(PRIVATE);
+  expect(bar.busy.textContent).toBe("Private server links don't work here yet.");
+  bar.type("1818");
+  expect(bar.busy.textContent).toBe("");
+  // From now on it needs a pause again.
+  bar.type("x");
+  expect(bar.busy.textContent).toBe("");
+  vi.advanceTimersByTime(600);
+  expect(bar.busy.textContent).toBe(NOT_A_PLACE);
+  bar.type(" ");
+  expect(bar.busy.textContent).toBe("");
+  vi.advanceTimersByTime(600);
+  expect(bar.busy.textContent).toBe("");
+});
+
+test("a text that is no place is explained when the person leaves the field", () => {
+  const bar = mounted();
+  bar.type("hello");
+  expect(bar.busy.textContent).toBe("");
+  bar.picker.focus();
+  expect(bar.busy.textContent).toBe(NOT_A_PLACE);
+  // The same sentence isn't read out again.
+  const sentence = bar.busy.firstChild;
+  bar.send({ running: [running(1)] });
+  expect(bar.busy.firstChild).toBe(sentence);
+  bar.choosePlace(1819);
+  expect(bar.busy.textContent).toBe("");
+});
+
+test("an open Roblox goes before a text that is no place", () => {
+  const bar = mounted({ lock: "busy" });
+  bar.type("hello");
+  bar.picker.focus();
+  expect(bar.busy.textContent).toBe("Close Roblox once so several windows can work.");
+  bar.send({ lock: "held" });
+  expect(bar.busy.textContent).toBe(NOT_A_PLACE);
 });
 
 test("without accounts there is Add account in place of the players", async () => {

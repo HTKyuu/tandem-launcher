@@ -163,6 +163,29 @@ test("an open list follows new choices, and closes without any", async () => {
   expect(drop.isOpen()).toBe(false);
 });
 
+test("when the lit choice goes, the chosen one is lit, or none", async () => {
+  const drop = await mounted(three, "1");
+  await drop.click(drop.trigger);
+  await drop.key("End");
+  expect(drop.lit()).toEqual(["Sword Fight"]);
+  drop.show(three.slice(0, 2), "1");
+  await settled();
+  expect(drop.lit()).toEqual(["Crossroads"]);
+  await drop.key("ArrowDown");
+  expect(drop.lit()).toEqual(["Sky Obby"]);
+
+  // One that is still there stays lit.
+  drop.show(three.slice(1), null);
+  await settled();
+  expect(drop.lit()).toEqual(["Sky Obby"]);
+  drop.show(three.slice(2), null);
+  await settled();
+  expect(drop.lit()).toEqual([]);
+  expect(drop.list.hasAttribute("aria-activedescendant")).toBe(false);
+  await drop.key("ArrowDown");
+  expect(drop.lit()).toEqual(["Sword Fight"]);
+});
+
 test("pictures are only made again with new choices", async () => {
   const picture = vi.fn(() => h("img"));
   const choices = [{ value: "1", label: "Crossroads", picture }];

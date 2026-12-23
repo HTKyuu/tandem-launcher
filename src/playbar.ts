@@ -1,13 +1,19 @@
 import { changeSettings, watchSettings } from "./current-settings";
 import { avatar, gamePicture, h } from "./dom";
 import { dropdown, type Choice } from "./dropdown";
+import { setText } from "./home";
 import { icon } from "./icons";
 import { addAccountButton, openLogin, watchLogin } from "./login";
-import { placeIn } from "./place";
+import { isPrivateServer, placeIn } from "./place";
 import { play, type Account, type Game, type Settings, type Snapshot } from "./state";
 
 const MOST_FACES = 5;
 const CLOSE_ROBLOX_ONCE = "Close Roblox once so several windows can work.";
+// The same sentences as in notices.rs.
+const NOT_A_PLACE = "That's not a place ID or game link.";
+const PRIVATE_SERVER = "Private server links don't work here yet.";
+/** Without a key for this long, the person has finished typing. */
+const PAUSE_MS = 600;
 
 export function playersLabel(selected: Account[]): string {
   if (selected.length === 0) return "Choose players";
@@ -22,6 +28,9 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
   let settings: Settings | null = null;
   let loginIsOpen = false;
   let isStarting = false;
+  /** Whether the bar says what is wrong with the text in the field. */
+  let explains = false;
+  let pause = 0;
 
   // Buttons that can't be used now get `aria-disabled`. With `disabled` they
   // would lose the focus.
@@ -47,7 +56,12 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
     placeholder: "Paste a place ID or link",
     autocomplete: "off",
     spellcheck: "false",
-    oninput: draw,
+    oninput: () => {
+      clearTimeout(pause);
+      pause = window.setTimeout(explain, PAUSE_MS);
+      draw();
+    },
+    onblur: explain,
     onkeydown: (event: KeyboardEvent) => {
       if (event.key === "Enter" && !event.repeat) void start();
     },
@@ -121,6 +135,12 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
   /** Puts a game into the bar. */
   const choosePlace = (placeId: number) => pick(String(placeId));
 
+  function explain(): void {
+    clearTimeout(pause);
+    explains = true;
+    draw();
+  }
+
   const canPlay = () =>
     !isStarting &&
     state?.lock === "held" &&
@@ -150,7 +170,10 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
     const { accounts, games, lock } = state;
     const chosen = selected();
 
-    busy.textContent = lock === "busy" ? CLOSE_ROBLOX_ONCE : "";
+    const problem = problemWith(field.value);
+    // The next wrong text has to wait for a pause again.
+    if (problem === "") explains = false;
+    setText(busy, lock === "busy" ? CLOSE_ROBLOX_ONCE : explains ? problem : "");
     drawHead(accounts, chosen);
     drawPlayers(accounts, chosen, settings.playersOpen);
     drawGame(games);
@@ -236,6 +259,12 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
   }
 
   return { element, show, choosePlace };
+}
+
+/** Why a text can't be played, empty if it can or if there is none. */
+function problemWith(placeText: string): string {
+  if (placeText.trim() === "" || placeIn(placeText) !== null) return "";
+  return isPrivateServer(placeText) ? PRIVATE_SERVER : NOT_A_PLACE;
 }
 
 /** What the picker says while no saved game is chosen. */
