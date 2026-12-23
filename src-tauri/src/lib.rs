@@ -6,6 +6,7 @@ pub mod model;
 pub mod processes;
 #[cfg(feature = "proof")]
 mod proof;
+pub mod sessions;
 pub mod storage;
 pub mod web;
 

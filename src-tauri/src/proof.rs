@@ -533,7 +533,7 @@ impl Proof {
         let started = SystemTime::now();
         let link = launch_link(&ticket, &target, now, now);
         let pid = match processes::start(&link, use_fishstrap).await {
-            Ok(pid) => pid,
+            Ok(opened) => opened.pid,
             Err(error) => {
                 self.say(Event::NotStarted(who, error));
                 return match error {

@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 use std::{env, fs};
 
+use tokio::task::spawn_blocking;
 use tokio::time::{Instant, sleep, timeout};
 use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, HANDLE, HWND, LPARAM, WAIT_TIMEOUT, WPARAM};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -30,6 +31,8 @@ use windows::core::{BOOL, PWSTR};
 use crate::model::Secret;
 
 const ROBLOX: &str = "RobloxPlayerBeta.exe";
+/// Runs while Roblox updates itself.
+const INSTALLER: &str = "RobloxPlayerInstaller.exe";
 /// How long a client has to close its windows before it is ended.
 const CLOSE_WITHIN: Duration = Duration::from_secs(5);
 const CHECK_EVERY: Duration = Duration::from_millis(100);
@@ -46,6 +49,14 @@ pub enum StartError {
     TimedOut,
 }
 
+/// The new client a link led to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Opened {
+    pub pid: u32,
+    /// Roblox itself was started, not Fishstrap.
+    pub directly: bool,
+}
+
 struct Waits {
     every: Duration,
     /// How long a new process has to live to count. Some end right away.
@@ -56,6 +67,18 @@ struct Waits {
 /// The process ids of all Roblox clients. Empty if Windows can't tell.
 pub fn roblox_pids() -> HashSet<u32> {
     list(ROBLOX).unwrap_or_default().into_iter().collect()
+}
+
+/// The process ids of all Roblox clients, oldest first. None if Windows can't
+/// tell.
+pub async fn clients() -> Option<Vec<u32>> {
+    spawn_blocking(|| list(ROBLOX)).await.ok().flatten()
+}
+
+/// Whether Roblox is updating itself. None if Windows can't tell.
+pub async fn installer_runs() -> Option<bool> {
+    let running = spawn_blocking(|| list(INSTALLER)).await.ok().flatten()?;
+    Some(!running.is_empty())
 }
 
 /// The process ids of all programs with this file name, in the order Windows
@@ -85,21 +108,24 @@ fn list(name: &str) -> Option<Vec<u32>> {
     }
 }
 
-/// Opens the link and returns the process id of the new Roblox client.
+/// Opens the link and returns the new Roblox client.
 ///
 /// Start one at a time: two at once could both get the same process id.
-pub async fn start(link: &Secret, use_fishstrap: bool) -> Result<u32, StartError> {
+pub async fn start(link: &Secret, use_fishstrap: bool) -> Result<Opened, StartError> {
     let local = env::var_os("LOCALAPPDATA").ok_or(StartError::NotInstalled)?;
     // Without this list an open client would be taken for the new one.
     let old = list(ROBLOX).ok_or(StartError::TimedOut)?;
 
-    let opened = commands(Path::new(&local), link, use_fishstrap)
+    let directly = commands(Path::new(&local), link, use_fishstrap)
         .iter_mut()
-        .any(|command| command.spawn().is_ok());
-    if !opened {
-        return Err(StartError::NotInstalled);
-    }
-    wait_for_new(old, || list(ROBLOX), START_WAITS).await
+        .find_map(|command| command.spawn().ok().map(|_| is_roblox(command)))
+        .ok_or(StartError::NotInstalled)?;
+    let pid = wait_for_new(old, || list(ROBLOX), START_WAITS).await?;
+    Ok(Opened { pid, directly })
+}
+
+fn is_roblox(command: &Command) -> bool {
+    Path::new(command.get_program()).ends_with(ROBLOX)
 }
 
 /// The installed ways to open the link, the chosen one first. They contain the
@@ -198,13 +224,22 @@ async fn close_program(pid: u32, name: &str, within: Duration) {
 
 /// Returns when this Roblox client is gone, at once if there is none.
 pub async fn ended(pid: u32) {
-    program_ended(pid, ROBLOX).await;
+    while !program_ended(pid, ROBLOX).await {
+        // Either there is none, or Windows doesn't let us watch it.
+        if clients().await.is_some_and(|open| !open.contains(&pid)) {
+            return;
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
 }
 
-async fn program_ended(pid: u32, name: &str) {
-    if let Some(process) = Process::open(pid, name, PROCESS_ACCESS_RIGHTS(0)) {
-        process.ended().await;
-    }
+/// Waits for the end of the program. False if it can't be watched.
+async fn program_ended(pid: u32, name: &str) -> bool {
+    let Some(process) = Process::open(pid, name, PROCESS_ACCESS_RIGHTS(0)) else {
+        return false;
+    };
+    process.ended().await;
+    true
 }
 
 /// An open process. Windows doesn't reuse its id while this exists.
@@ -467,7 +502,7 @@ mod tests {
         assert!(!waiting.is_finished());
 
         helper.0.kill().unwrap();
-        timeout(SOON, waiting).await.unwrap().unwrap();
+        assert!(timeout(SOON, waiting).await.unwrap().unwrap());
 
         // The helper still holds its handle, so this process id isn't reused.
         timeout(SOON, program_ended(pid, &own_name()))
@@ -583,6 +618,8 @@ mod tests {
         commands(local, &Secret::new("roblox-player:1+a&b"), use_fishstrap)
             .iter()
             .map(|command| {
+                let program = Path::new(command.get_program());
+                assert_eq!(is_roblox(command), !program.ends_with("Fishstrap.exe"));
                 let args = command.get_args().map(|arg| arg.to_str().unwrap().into());
                 (command.get_program().into(), args.collect())
             })

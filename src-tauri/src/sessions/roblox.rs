@@ -1,0 +1,1214 @@
+//! The real `Starter`: gets a ticket, opens Roblox, follows its log, and brings
+//! a client back that ended because Roblox updated itself.
+
+use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
+use std::{env, fs, io, thread};
+
+use tokio::sync::{Notify, OwnedMutexGuard, mpsc, oneshot};
+use tokio::task::spawn_blocking;
+use tokio::time::{Instant, sleep, timeout_at};
+
+use super::{PlayError, Started, Starter, now_ms};
+use crate::link::{Target, launch_link};
+use crate::log_reader::{LogEvent, find_log, follow};
+use crate::model::Secret;
+use crate::processes::{self, Opened, StartError};
+use crate::storage::Store;
+use crate::web::{Web, WebError};
+
+const LOOK_EVERY: Duration = Duration::from_millis(500);
+/// How long a client has to begin its log.
+const LOG_WITHIN: Duration = Duration::from_secs(15);
+/// How long nothing else is started after a client that was started directly and
+/// didn't join yet. An outdated one ends 2 to 3 seconds after it was found. If two did that at
+/// once, nobody could tell whose client the update opens again.
+const SETTLES_WITHIN: Duration = Duration::from_secs(5);
+/// Without a place, a client that lived longer didn't end for an update.
+const EARLY: Duration = Duration::from_secs(15);
+/// The installer may appear just after the client has ended.
+const SIGNS_WITHIN: Duration = Duration::from_secs(2);
+const UPDATE_WITHIN: Duration = Duration::from_secs(120);
+/// How long after an update a client may appear by itself.
+const APPEARS_WITHIN: Duration = Duration::from_secs(5);
+/// How long a client that appeared has to live to count.
+const STAYS_FOR: Duration = Duration::from_secs(2);
+const SAVE_TRIES: usize = 5;
+const SAVE_EVERY: Duration = Duration::from_millis(300);
+
+/// What the starter needs from Roblox and Windows, so that tests can replace it.
+pub trait System: Send + Sync {
+    /// A fresh ticket for the account.
+    fn ticket(&self, user_id: u64) -> impl Future<Output = Result<Secret, PlayError>> + Send;
+    fn open(&self, link: &Secret) -> impl Future<Output = Result<Opened, StartError>> + Send;
+    /// Returns when this client is gone.
+    fn ended(&self, pid: u32) -> impl Future<Output = ()> + Send;
+    fn close(&self, pid: u32) -> impl Future<Output = ()> + Send;
+    /// All clients, oldest first. None if Windows can't tell.
+    fn clients(&self) -> impl Future<Output = Option<Vec<u32>>> + Send;
+    fn installer_runs(&self) -> impl Future<Output = Option<bool>> + Send;
+}
+
+pub struct Windows {
+    store: Arc<Store>,
+    logins: Logins,
+}
+
+impl System for Windows {
+    async fn ticket(&self, user_id: u64) -> Result<Secret, PlayError> {
+        self.logins.ticket(user_id).await
+    }
+
+    async fn open(&self, link: &Secret) -> Result<Opened, StartError> {
+        let store = self.store.clone();
+        let settings = spawn_blocking(move || store.saved().settings).await;
+        let use_fishstrap = settings.unwrap_or_default().use_fishstrap;
+        processes::start(link, use_fishstrap).await
+    }
+
+    async fn ended(&self, pid: u32) {
+        processes::ended(pid).await;
+    }
+
+    async fn close(&self, pid: u32) {
+        processes::close(pid).await;
+    }
+
+    async fn clients(&self) -> Option<Vec<u32>> {
+        processes::clients().await
+    }
+
+    async fn installer_runs(&self) -> Option<bool> {
+        processes::installer_runs().await
+    }
+}
+
+/// Gets tickets with the saved sessions and keeps those up to date.
+struct Logins {
+    store: Arc<Store>,
+    web: Arc<Web>,
+}
+
+impl Logins {
+    /// Never drop this halfway: Roblox may just be replacing the session.
+    async fn ticket(&self, user_id: u64) -> Result<Secret, PlayError> {
+        let store = self.store.clone();
+        let session = spawn_blocking(move || store.session(user_id)).await;
+        let Some(mut session) = session.ok().flatten() else {
+            self.expired(user_id, None).await;
+            return Err(PlayError::LoginExpired);
+        };
+        let reply = self.web.ticket(&session).await;
+        // Before anything else, and also if the call failed: the old session
+        // may no longer work.
+        if let Some(renewed) = reply.new_session {
+            let new = renewed.clone();
+            let save = move |store: &Store| store.set_session(user_id, &new);
+            if self.save(user_id, Some(session.clone()), save).await {
+                session = renewed;
+            }
+        }
+        if reply.value == Err(WebError::LoginExpired) {
+            self.expired(user_id, Some(session)).await;
+        }
+        reply.value.map_err(|error| match error {
+            WebError::LoginExpired => PlayError::LoginExpired,
+            WebError::TooManyRequests => PlayError::TooManyRequests,
+            WebError::NoConnection => PlayError::NoConnection,
+            WebError::NotFound | WebError::Unexpected(_) => PlayError::Other,
+        })
+    }
+
+    async fn expired(&self, user_id: u64, session: Option<Secret>) {
+        let save = move |store: &Store| {
+            store.update(|saved| {
+                for account in &mut saved.accounts {
+                    account.needs_login |= account.user_id == user_id;
+                }
+            })
+        };
+        self.save(user_id, session, save).await;
+    }
+
+    /// Saves something about the account's session, with a few tries if the
+    /// file is blocked. Does nothing if that session isn't the saved one
+    /// anymore: the person logged in again or removed the account.
+    async fn save(
+        &self,
+        user_id: u64,
+        session: Option<Secret>,
+        save: impl Fn(&Store) -> io::Result<()> + Send + 'static,
+    ) -> bool {
+        let store = self.store.clone();
+        let saving = spawn_blocking(move || {
+            for _ in 0..SAVE_TRIES {
+                if store.session(user_id) != session {
+                    return false;
+                }
+                if save(&store).is_ok() {
+                    return true;
+                }
+                thread::sleep(SAVE_EVERY);
+            }
+            false
+        });
+        saving.await.unwrap_or(false)
+    }
+}
+
+pub struct RobloxStarter<W = Windows> {
+    inner: Arc<Inner<W>>,
+}
+
+struct Inner<W> {
+    system: W,
+    /// Roblox's own folder, with its logs and versions.
+    folder: PathBuf,
+    /// See `Turn`.
+    turn: Arc<tokio::sync::Mutex<HashSet<PathBuf>>>,
+    /// By the process id in their `Started`. It keeps naming the client when an
+    /// update replaced it by another one.
+    clients: Mutex<HashMap<u32, Client>>,
+}
+
+/// Only who has this may open a client or look for its log, or two could get
+/// the same one. It holds the logs that belong to a client already.
+type Turn = OwnedMutexGuard<HashSet<PathBuf>>;
+
+struct Client {
+    /// None while an update replaces it.
+    pid: Option<u32>,
+    /// No other client may come, and one that does is closed.
+    closing: bool,
+}
+
+/// A client that was just found.
+struct Found {
+    pid: u32,
+    directly: bool,
+    /// Its log isn't older than this.
+    since: SystemTime,
+    at: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    Nothing,
+    Joining,
+    Joined,
+}
+
+/// How it goes on after an update.
+enum Next {
+    /// This client appeared by itself.
+    Use(u32),
+    StartAgain,
+}
+
+impl RobloxStarter {
+    pub fn new(store: Arc<Store>, web: Arc<Web>) -> RobloxStarter {
+        // Without this folder Roblox isn't installed, which starting it reports.
+        let local = env::var_os("LOCALAPPDATA").unwrap_or_default();
+        let logins = Logins {
+            store: store.clone(),
+            web,
+        };
+        RobloxStarter::with(Windows { store, logins }, Path::new(&local).join("Roblox"))
+    }
+}
+
+impl<W> RobloxStarter<W> {
+    fn with(system: W, folder: PathBuf) -> RobloxStarter<W> {
+        RobloxStarter {
+            inner: Arc::new(Inner {
+                system,
+                folder,
+                turn: Arc::default(),
+                clients: Mutex::default(),
+            }),
+        }
+    }
+}
+
+impl<W: System + 'static> Starter for RobloxStarter<W> {
+    async fn start(&self, user_id: u64, target: &Target) -> Result<Started, PlayError> {
+        let turn = self.inner.turn.clone().lock_owned().await;
+        let (answer, result) = oneshot::channel();
+        let (accept, accepted) = oneshot::channel();
+        // On its own, so that cancelling this breaks nothing off halfway.
+        let run = self.inner.clone();
+        tokio::spawn(run.run(user_id, target.clone(), turn, answer, accepted));
+        let result = result.await.unwrap_or(Err(PlayError::Other));
+        let _ = accept.send(());
+        result
+    }
+
+    async fn close(&self, pid: u32) {
+        self.inner.close(pid).await;
+    }
+}
+
+impl<W> Inner<W> {
+    fn clients(&self) -> MutexGuard<'_, HashMap<u32, Client>> {
+        self.clients.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_closing(&self, name: u32) -> bool {
+        self.clients()
+            .get(&name)
+            .is_some_and(|client| client.closing)
+    }
+
+    /// Notes which client there is now. True if it has to be closed.
+    fn set_client(&self, name: u32, pid: Option<u32>) -> bool {
+        let mut clients = self.clients();
+        clients.get_mut(&name).is_some_and(|client| {
+            client.pid = pid;
+            client.closing
+        })
+    }
+}
+
+impl<W: System + 'static> Inner<W> {
+    /// Opens a client and stays with it until it is gone for good. The start is
+    /// cancelled if nobody waits for the `answer` or says it is `accepted`.
+    async fn run(
+        self: Arc<Self>,
+        user_id: u64,
+        target: Target,
+        turn: Turn,
+        answer: oneshot::Sender<Result<Started, PlayError>>,
+        accepted: oneshot::Receiver<()>,
+    ) {
+        let opened = self.open(user_id, &target, || answer.is_closed()).await;
+        let mut client = match opened {
+            Ok(Some(client)) => client,
+            Ok(None) => return,
+            Err(error) => {
+                let _ = answer.send(Err(error));
+                return;
+            }
+        };
+        let name = client.pid;
+        let new = Client {
+            pid: Some(name),
+            closing: false,
+        };
+        self.clients().insert(name, new);
+        let (events, receiver) = mpsc::channel(16);
+        let (ended, end) = oneshot::channel();
+        let _ = answer.send(Ok(Started {
+            pid: name,
+            events: receiver,
+            ended: end,
+        }));
+        if accepted.await.is_err() {
+            self.close(name).await;
+        }
+
+        let mut turn = Some(turn);
+        let mut again = false;
+        loop {
+            let known = self.system.clients().await;
+            let progress = self.watch(&client, &mut turn, &events).await;
+            self.set_client(name, None);
+            let end = End {
+                directly: client.directly,
+                again,
+                with_place: target.place_id.is_some(),
+                joined: progress == Progress::Joined,
+                lived: client.at.elapsed(),
+                installer_runs: false,
+                new_version: false,
+            };
+            let ended_at = SystemTime::now();
+            let Some(known) = known else { break };
+            if !self.was_update(name, end, client.since).await {
+                break;
+            }
+            if progress == Progress::Joining {
+                // Nothing comes of that join anymore.
+                let _ = events.send(LogEvent::Left).await;
+            }
+            // Also if it is being closed: the update may still open a client.
+            client = match self.wait_for_update(known, &mut turn).await {
+                None => break,
+                Some(Next::Use(pid)) => Found {
+                    pid,
+                    directly: false,
+                    since: ended_at,
+                    at: Instant::now(),
+                },
+                Some(Next::StartAgain) => {
+                    let closing = || self.is_closing(name);
+                    match self.open(user_id, &target, closing).await {
+                        Ok(Some(client)) => client,
+                        _ => break,
+                    }
+                }
+            };
+            again = true;
+            if self.set_client(name, Some(client.pid)) {
+                self.system.close(client.pid).await;
+            }
+        }
+        self.clients().remove(&name);
+        let _ = ended.send(());
+    }
+
+    async fn close(&self, name: u32) {
+        let current = {
+            let mut clients = self.clients();
+            let Some(client) = clients.get_mut(&name) else {
+                return;
+            };
+            client.closing = true;
+            client.pid
+        };
+        if let Some(pid) = current {
+            self.system.close(pid).await;
+        }
+    }
+
+    /// Opens a client with a fresh ticket. None if it was cancelled before.
+    async fn open(
+        &self,
+        user_id: u64,
+        target: &Target,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<Found>, PlayError> {
+        let ticket = self.system.ticket(user_id).await?;
+        if cancelled() {
+            return Ok(None);
+        }
+        let link = launch_link(&ticket, target, tracker(), now_ms());
+        let since = SystemTime::now();
+        let opened = self.system.open(&link).await.map_err(|error| match error {
+            StartError::NotInstalled => PlayError::NotInstalled,
+            StartError::TimedOut => PlayError::TimedOut,
+        })?;
+        Ok(Some(Found {
+            pid: opened.pid,
+            directly: opened.directly,
+            since,
+            at: Instant::now(),
+        }))
+    }
+
+    /// Passes on what the client's log says until the client is gone. Gives the
+    /// turn away once the next one can start.
+    async fn watch(
+        &self,
+        client: &Found,
+        turn: &mut Option<Turn>,
+        events: &mpsc::Sender<LogEvent>,
+    ) -> Progress {
+        let (sender, mut log) = mpsc::channel(16);
+        let joined = Notify::new();
+        let settle = async {
+            if let Some(taken) = turn
+                && let Some(path) = self.log_since(client.since, taken).await
+            {
+                tokio::spawn(follow(path, sender));
+            }
+            if client.directly {
+                // One that joined isn't outdated.
+                let _ = timeout_at(client.at + SETTLES_WITHIN, joined.notified()).await;
+            }
+            *turn = None;
+        };
+        let ended = self.system.ended(client.pid);
+        tokio::pin!(settle, ended);
+        let mut settled = false;
+        let mut progress = Progress::Nothing;
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut ended => return progress,
+                Some(event) = log.recv() => {
+                    match event {
+                        LogEvent::Joined => {
+                            progress = Progress::Joined;
+                            joined.notify_one();
+                        }
+                        LogEvent::Joining { .. } if progress == Progress::Nothing => {
+                            progress = Progress::Joining;
+                        }
+                        _ => {}
+                    }
+                    let _ = events.send(event).await;
+                }
+                () = &mut settle, if !settled => settled = true,
+            }
+        }
+    }
+
+    /// The log of a client that was just opened, as soon as there is one.
+    async fn log_since(&self, since: SystemTime, taken: &mut Turn) -> Option<PathBuf> {
+        let until = Instant::now() + LOG_WITHIN;
+        loop {
+            let (folder, others) = (self.folder.join("logs"), HashSet::clone(taken));
+            let search = spawn_blocking(move || find_log(&folder, since, &others));
+            if let Some(log) = search.await.ok().flatten() {
+                taken.insert(log.clone());
+                return Some(log);
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            sleep(LOOK_EVERY).await;
+        }
+    }
+
+    async fn was_update(&self, name: u32, mut end: End, since: SystemTime) -> bool {
+        let until = Instant::now() + SIGNS_WITHIN;
+        while end.could_be_update() {
+            let versions = self.folder.join("Versions");
+            let search = spawn_blocking(move || newer_version(&versions, since));
+            end.new_version = search.await.unwrap_or(false);
+            end.installer_runs = self.system.installer_runs().await == Some(true);
+            if end.is_update() {
+                return true;
+            }
+            if self.is_closing(name) || Instant::now() >= until {
+                return false;
+            }
+            sleep(LOOK_EVERY).await;
+        }
+        false
+    }
+
+    /// Waits until Roblox has updated itself. `known` are the clients there were
+    /// while the ended one still ran. None if it can't tell how to go on.
+    async fn wait_for_update(&self, mut known: Vec<u32>, turn: &mut Option<Turn>) -> Option<Next> {
+        if turn.is_none() {
+            *turn = Some(self.turn.clone().lock_owned().await);
+        }
+        let updated_by = Instant::now() + UPDATE_WITHIN;
+        let mut updated: Option<Instant> = None;
+        let mut new: Option<(u32, Instant)> = None;
+        // The end is only for a list that keeps failing or changing.
+        while Instant::now() < updated_by + 3 * APPEARS_WITHIN {
+            if Instant::now() < updated_by && self.system.installer_runs().await != Some(false) {
+                updated = None;
+            } else {
+                updated = updated.or(Some(Instant::now()));
+            }
+            if let Some(open) = self.system.clients().await {
+                // Windows may give the id of an ended client to a new one.
+                known.retain(|pid| open.contains(pid));
+                let newest = open
+                    .into_iter()
+                    .rfind(|pid| !known.contains(pid) && !self.is_ours(*pid));
+                new = newest.map(|pid| match new {
+                    Some((same, seen)) if same == pid => (pid, seen),
+                    _ => (pid, Instant::now()),
+                });
+                // While there is one, starting the account again could
+                // disconnect it.
+                match new {
+                    Some((pid, seen)) if seen.elapsed() >= STAYS_FOR => {
+                        return Some(Next::Use(pid));
+                    }
+                    None if updated.is_some_and(|at| at.elapsed() >= APPEARS_WITHIN) => {
+                        return Some(Next::StartAgain);
+                    }
+                    _ => {}
+                }
+            }
+            sleep(LOOK_EVERY).await;
+        }
+        None
+    }
+
+    fn is_ours(&self, pid: u32) -> bool {
+        self.clients()
+            .values()
+            .any(|client| client.pid == Some(pid))
+    }
+}
+
+/// A client that ended, and what speaks for an update.
+#[derive(Clone, Copy, Debug)]
+struct End {
+    directly: bool,
+    /// An update replaced the client before.
+    again: bool,
+    with_place: bool,
+    joined: bool,
+    lived: Duration,
+    installer_runs: bool,
+    new_version: bool,
+}
+
+impl End {
+    /// Whether Roblox ended because it updates itself. Otherwise the person
+    /// closed it or it crashed.
+    fn is_update(&self) -> bool {
+        self.could_be_update() && (self.installer_runs || self.new_version)
+    }
+
+    fn could_be_update(&self) -> bool {
+        let early = if self.with_place {
+            !self.joined
+        } else {
+            self.lived < EARLY
+        };
+        self.directly && !self.again && early
+    }
+}
+
+/// Whether a version of Roblox was installed since then.
+fn newer_version(versions: &Path, since: SystemTime) -> bool {
+    let Ok(entries) = fs::read_dir(versions) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.metadata().ok())
+        .any(|version| version.is_dir() && version.created().is_ok_and(|at| at >= since))
+}
+
+/// A random number with twelve digits.
+fn tracker() -> u64 {
+    // Every `RandomState` has its own random keys.
+    let random = RandomState::new().hash_one(0);
+    100_000_000_000 + random % 900_000_000_000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use tempfile::{TempDir, tempdir};
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use crate::model::Account;
+
+    const SECOND: Duration = Duration::from_secs(1);
+    const USER: u64 = 1000001;
+    const JOINED: &str =
+        "2026-12-23T12:11:25.451Z,1.351578,2020,7 [FLog::Network] serverId: 10.0.0.1|51536";
+    const JOINING: &str = "2026-12-23T12:11:25.367Z,1.267578,6c34,6 [FLog::Output] ! Joining game 'c3f1a7e2-91d4-4c1b-9a55-0123456789ab' place 1818 at 10.0.0.1";
+
+    /// Roblox and Windows without either. Every client gets a log file.
+    #[derive(Clone)]
+    struct Fake(Arc<(Mutex<World>, TempDir)>);
+
+    struct World {
+        began: Instant,
+        directly: bool,
+        /// Oldest first.
+        clients: Vec<u32>,
+        next_pid: u32,
+        installer_runs: bool,
+        tickets: usize,
+        ticket_takes: Duration,
+        /// When a client was opened, in seconds.
+        opened: Vec<u64>,
+        opening: bool,
+        closed: Vec<u32>,
+    }
+
+    impl Fake {
+        fn world(&self) -> MutexGuard<'_, World> {
+            self.0.0.lock().unwrap()
+        }
+
+        fn log(&self, pid: u32) -> PathBuf {
+            let name = format!("logs/0.751_{pid}_Player_X_last.log");
+            self.0.1.path().join(name)
+        }
+
+        /// A new client, the way Roblox or its installer starts it.
+        fn appear(&self) -> u32 {
+            let mut world = self.world();
+            let pid = world.next_pid;
+            world.next_pid += 1;
+            world.clients.push(pid);
+            fs::write(self.log(pid), "").unwrap();
+            pid
+        }
+
+        fn end(&self, pid: u32) {
+            self.world().clients.retain(|&other| other != pid);
+        }
+
+        fn write(&self, pid: u32, line: &str) {
+            let mut log = OpenOptions::new().append(true).open(self.log(pid)).unwrap();
+            writeln!(log, "{line}").unwrap();
+        }
+    }
+
+    impl System for Fake {
+        async fn ticket(&self, _: u64) -> Result<Secret, PlayError> {
+            let takes = self.world().ticket_takes;
+            sleep(takes).await;
+            let mut world = self.world();
+            world.tickets += 1;
+            Ok(Secret::new(format!("ticket-{}", world.tickets)))
+        }
+
+        async fn open(&self, link: &Secret) -> Result<Opened, StartError> {
+            {
+                let mut world = self.world();
+                assert!(!world.opening, "two are opened at once");
+                world.opening = true;
+                // Each start needs a ticket of its own.
+                assert_eq!(world.tickets, world.opened.len() + 1);
+                let ticket = format!("+gameinfo:ticket-{}+", world.tickets);
+                assert!(link.expose().contains(&ticket));
+                let after = world.began.elapsed().as_secs();
+                world.opened.push(after);
+            }
+            let pid = self.appear();
+            sleep(2 * SECOND).await;
+            let mut world = self.world();
+            world.opening = false;
+            Ok(Opened {
+                pid,
+                directly: world.directly,
+            })
+        }
+
+        async fn ended(&self, pid: u32) {
+            while self.world().clients.contains(&pid) {
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+
+        async fn close(&self, pid: u32) {
+            sleep(SECOND).await;
+            self.world().closed.push(pid);
+            self.end(pid);
+        }
+
+        async fn clients(&self) -> Option<Vec<u32>> {
+            Some(self.world().clients.clone())
+        }
+
+        async fn installer_runs(&self) -> Option<bool> {
+            Some(self.world().installer_runs)
+        }
+    }
+
+    /// A starter, with a client of the person's own open already.
+    fn starter(directly: bool) -> (RobloxStarter<Fake>, Fake) {
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join("logs")).unwrap();
+        let folder = dir.path().to_path_buf();
+        let world = World {
+            began: Instant::now(),
+            directly,
+            clients: vec![1],
+            next_pid: 2,
+            installer_runs: false,
+            tickets: 0,
+            ticket_takes: Duration::ZERO,
+            opened: Vec::new(),
+            opening: false,
+            closed: Vec::new(),
+        };
+        let fake = Fake(Arc::new((Mutex::new(world), dir)));
+        (RobloxStarter::with(fake.clone(), folder), fake)
+    }
+
+    fn place() -> Target {
+        Target {
+            place_id: Some(1818),
+            game_id: None,
+        }
+    }
+
+    fn is_over(started: &mut Started) -> bool {
+        started.ended.try_recv().is_ok()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_client_gets_its_own_log() {
+        let (starter, fake) = starter(false);
+        let target = Target::default();
+        let (mut a, mut b) =
+            tokio::try_join!(starter.start(1, &target), starter.start(2, &target)).unwrap();
+        assert_ne!(a.pid, b.pid);
+
+        fake.write(a.pid, JOINING);
+        fake.write(b.pid, JOINED);
+
+        assert!(matches!(
+            a.events.recv().await,
+            Some(LogEvent::Joining { .. })
+        ));
+        assert_eq!(b.events.recv().await, Some(LogEvent::Joined));
+        // Its end is told, and one that was opened by Fishstrap stays closed.
+        fake.world().installer_runs = true;
+        fake.end(a.pid);
+        a.ended.await.unwrap();
+        assert!(!is_over(&mut b));
+        assert_eq!(fake.world().opened.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_without_a_log_never_gets_another_ones() {
+        let (starter, fake) = starter(false);
+        let first = starter.start(1, &place()).await.unwrap();
+        fake.write(first.pid, JOINED);
+
+        let opening = async {
+            sleep(SECOND).await;
+            fs::remove_file(fake.log(3)).unwrap();
+        };
+        let target = place();
+        let (second, ()) = tokio::join!(starter.start(2, &target), opening);
+        sleep(60 * SECOND).await;
+
+        assert!(second.unwrap().events.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_cancelled_before_opening_opens_nothing() {
+        let (starter, fake) = starter(false);
+        fake.world().ticket_takes = 5 * SECOND;
+
+        let target = place();
+        let start = tokio::time::timeout(SECOND, starter.start(1, &target));
+        assert!(start.await.is_err());
+        sleep(60 * SECOND).await;
+
+        assert_eq!(fake.world().tickets, 1);
+        assert!(fake.world().opened.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_cancelled_while_opening_closes_the_client() {
+        let (starter, fake) = starter(false);
+
+        let target = place();
+        let start = tokio::time::timeout(SECOND, starter.start(1, &target));
+        assert!(start.await.is_err());
+        // The same account again has to wait until that client is gone.
+        let again = starter.start(1, &target).await.unwrap();
+
+        assert_eq!(fake.world().closed, [2]);
+        assert_eq!(again.pid, 3);
+        assert_eq!(fake.world().opened, [0, 3]);
+        assert_eq!(fake.world().clients, [1, 3]);
+    }
+
+    /// Starts an outdated Roblox that ends after 3 seconds.
+    async fn start_outdated(starter: &RobloxStarter<Fake>, fake: &Fake) -> Started {
+        let started = starter.start(1, &place()).await.unwrap();
+        sleep(3 * SECOND).await;
+        fake.world().installer_runs = true;
+        fake.end(started.pid);
+        started
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_an_update_it_starts_once_more_but_only_once() {
+        let (starter, fake) = starter(true);
+        let mut started = start_outdated(&starter, &fake).await;
+        sleep(30 * SECOND).await;
+        assert_eq!(fake.world().opened, [0]);
+        fake.world().installer_runs = false;
+        sleep(10 * SECOND).await;
+
+        assert_eq!(fake.world().opened.len(), 2);
+        assert_eq!(fake.world().opened[1], 40);
+        assert!(!is_over(&mut started));
+        fake.write(3, JOINING);
+        assert!(matches!(
+            started.events.recv().await,
+            Some(LogEvent::Joining { .. })
+        ));
+
+        // It ends the same way again.
+        fake.world().installer_runs = true;
+        fake.end(3);
+        sleep(SECOND).await;
+        assert!(is_over(&mut started));
+        fake.world().installer_runs = false;
+        sleep(60 * SECOND).await;
+        assert_eq!(fake.world().opened.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_the_update_opens_is_used() {
+        for installer_runs in [true, false] {
+            let (starter, fake) = starter(true);
+            let mut started = start_outdated(&starter, &fake).await;
+            sleep(10 * SECOND).await;
+            fake.world().installer_runs = installer_runs;
+            sleep(3 * SECOND).await;
+            let appeared = fake.appear();
+            sleep(10 * SECOND).await;
+
+            assert_eq!(fake.world().opened, [0]);
+            assert!(!is_over(&mut started));
+            fake.write(appeared, JOINED);
+            assert_eq!(started.events.recv().await, Some(LogEvent::Joined));
+
+            // It is closed by the process id of the first client.
+            starter.close(started.pid).await;
+            assert_eq!(fake.world().closed, [appeared]);
+            started.ended.await.unwrap();
+            assert_eq!(fake.world().clients, [1]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_else_starts_during_an_update() {
+        let (starter, fake) = starter(true);
+        let (first, second) = tokio::join!(start_outdated(&starter, &fake), async {
+            sleep(SECOND).await;
+            let world = || fake.world();
+            let finish = async {
+                sleep(20 * SECOND).await;
+                world().installer_runs = false;
+            };
+            let target = Target::default();
+            tokio::join!(starter.start(2, &target), finish).0
+        });
+
+        // The first account is back before the second one is opened.
+        assert_eq!(fake.world().opened.len(), 3);
+        assert_eq!((first.pid, second.unwrap().pid), (2, 4));
+        assert_eq!(fake.world().clients, [1, 3, 4]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn another_accounts_client_is_not_taken_after_an_update() {
+        let (starter, fake) = starter(true);
+        let first = starter.start(1, &place()).await.unwrap();
+        let second = starter.start(2, &place()).await.unwrap();
+        sleep(10 * SECOND).await;
+
+        fake.world().installer_runs = true;
+        fake.end(first.pid);
+        sleep(5 * SECOND).await;
+        fake.world().installer_runs = false;
+        sleep(10 * SECOND).await;
+
+        assert_eq!(fake.world().opened.len(), 3);
+        starter.close(first.pid).await;
+        assert_eq!(fake.world().clients, [1, second.pid]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_during_an_update_it_does_not_come_back() {
+        for (appears, cancelled) in [(false, false), (true, false), (true, true)] {
+            let (starter, fake) = starter(true);
+            let target = place();
+            let mut started = None;
+            if cancelled {
+                // Its first client is closed at once, and the update goes on.
+                fake.world().installer_runs = true;
+                let start = tokio::time::timeout(SECOND, starter.start(1, &target));
+                assert!(start.await.is_err());
+            } else {
+                started = Some(start_outdated(&starter, &fake).await);
+                sleep(5 * SECOND).await;
+                starter.close(2).await;
+            }
+            sleep(10 * SECOND).await;
+            if appears {
+                fake.appear();
+            }
+            fake.world().installer_runs = false;
+            sleep(10 * SECOND).await;
+
+            assert_eq!(fake.world().opened, [0]);
+            assert_eq!(fake.world().clients, [1]);
+            if let Some(mut started) = started {
+                assert!(is_over(&mut started));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_next_one_waits_until_an_update_is_ruled_out() {
+        for joins in [false, true] {
+            let (starter, fake) = starter(true);
+            let first = starter.start(1, &place()).await.unwrap();
+            if joins {
+                fake.write(first.pid, JOINED);
+            }
+
+            starter.start(2, &place()).await.unwrap();
+
+            // The first one is found after 2 seconds.
+            let after = fake.world().opened[1];
+            assert_eq!(after, if joins { 2 } else { 7 });
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_end_without_signs_of_an_update_is_final() {
+        let (starter, fake) = starter(true);
+        let mut started = starter.start(1, &place()).await.unwrap();
+
+        fake.end(started.pid);
+        sleep(SIGNS_WITHIN + SECOND).await;
+
+        assert!(is_over(&mut started));
+        sleep(60 * SECOND).await;
+        assert_eq!(fake.world().opened, [0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unfinished_join_is_over_during_an_update() {
+        let (starter, fake) = starter(true);
+        let mut started = starter.start(1, &place()).await.unwrap();
+        fake.write(started.pid, JOINING);
+        let event = started.events.recv().await;
+        assert!(matches!(event, Some(LogEvent::Joining { .. })));
+
+        fake.world().installer_runs = true;
+        fake.end(started.pid);
+
+        assert_eq!(started.events.recv().await, Some(LogEvent::Left));
+    }
+
+    #[test]
+    fn when_an_end_is_an_update() {
+        let update = End {
+            directly: true,
+            again: false,
+            with_place: true,
+            joined: false,
+            lived: 3 * SECOND,
+            installer_runs: true,
+            new_version: false,
+        };
+        let without_place = End {
+            with_place: false,
+            ..update
+        };
+        let cases = [
+            (update, true),
+            (
+                End {
+                    installer_runs: false,
+                    new_version: true,
+                    ..update
+                },
+                true,
+            ),
+            (
+                End {
+                    installer_runs: false,
+                    ..update
+                },
+                false,
+            ),
+            (
+                End {
+                    directly: false,
+                    ..update
+                },
+                false,
+            ),
+            (
+                End {
+                    again: true,
+                    ..update
+                },
+                false,
+            ),
+            (
+                End {
+                    joined: true,
+                    ..update
+                },
+                false,
+            ),
+            (
+                End {
+                    lived: 60 * SECOND,
+                    ..update
+                },
+                true,
+            ),
+            (without_place, true),
+            (
+                End {
+                    lived: 16 * SECOND,
+                    ..without_place
+                },
+                false,
+            ),
+        ];
+        for (end, expected) in cases {
+            assert_eq!(end.is_update(), expected, "{end:?}");
+        }
+    }
+
+    #[test]
+    fn sees_a_version_that_was_just_installed() {
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join("version-a")).unwrap();
+        fs::write(dir.path().join("file"), "").unwrap();
+        let now = SystemTime::now();
+
+        assert!(newer_version(dir.path(), now - 60 * SECOND));
+        assert!(!newer_version(dir.path(), now + 60 * SECOND));
+        assert!(!newer_version(&dir.path().join("missing"), now));
+    }
+
+    fn logins(dir: &Path, server: &MockServer) -> Logins {
+        let store = Store::open(dir);
+        store.set_session(USER, &Secret::new("old")).unwrap();
+        store
+            .update(|saved| {
+                saved.accounts = [USER, 2]
+                    .map(|user_id| Account {
+                        user_id,
+                        ..Account::default()
+                    })
+                    .into();
+            })
+            .unwrap();
+        Logins {
+            store: Arc::new(store),
+            web: Arc::new(Web::with_base(&server.uri())),
+        }
+    }
+
+    /// Answers every request like this, with a renewed session cookie.
+    async fn server(status: u16) -> MockServer {
+        let server = MockServer::start().await;
+        let answer = ResponseTemplate::new(status)
+            .insert_header("set-cookie", ".ROBLOSECURITY=renewed; domain=.roblox.com")
+            .set_delay(Duration::from_millis(200));
+        Mock::given(any()).respond_with(answer).mount(&server).await;
+        server
+    }
+
+    fn needs_login(store: &Store) -> Vec<bool> {
+        let accounts = store.saved().accounts;
+        accounts.iter().map(|account| account.needs_login).collect()
+    }
+
+    #[tokio::test]
+    async fn a_renewed_session_is_saved_when_the_call_fails() {
+        for (status, error, expired) in [
+            (500, PlayError::Other, false),
+            (404, PlayError::Other, false),
+            (401, PlayError::LoginExpired, true),
+        ] {
+            let dir = tempdir().unwrap();
+            let server = server(status).await;
+            let logins = logins(dir.path(), &server);
+
+            assert_eq!(logins.ticket(USER).await, Err(error), "{status}");
+
+            let reopened = Store::open(dir.path());
+            assert_eq!(reopened.session(USER), Some(Secret::new("renewed")));
+            assert_eq!(needs_login(&reopened), [expired, false]);
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_session_the_login_is_expired() {
+        let dir = tempdir().unwrap();
+        let server = server(200).await;
+        let logins = logins(dir.path(), &server);
+
+        assert_eq!(logins.ticket(2).await, Err(PlayError::LoginExpired));
+
+        assert_eq!(needs_login(&logins.store), [false, true]);
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_renewed_session_is_saved_once_the_file_is_free() {
+        let dir = tempdir().unwrap();
+        let server = server(500).await;
+        let logins = logins(dir.path(), &server);
+        let blocked = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(dir.path().join("sessions.json"))
+            .unwrap();
+
+        let free = async {
+            sleep(Duration::from_millis(500)).await;
+            drop(blocked);
+        };
+        let (ticket, ()) = tokio::join!(logins.ticket(USER), free);
+
+        assert!(ticket.is_err());
+        assert_eq!(logins.store.session(USER), Some(Secret::new("renewed")));
+    }
+
+    #[tokio::test]
+    async fn a_login_changed_during_the_call_is_kept() {
+        let dir = tempdir().unwrap();
+        let server = server(401).await;
+        let logins = logins(dir.path(), &server);
+        let log_in = async {
+            sleep(Duration::from_millis(50)).await;
+            let newer = Secret::new("newer");
+            logins.store.set_session(USER, &newer).unwrap();
+        };
+
+        let (ticket, ()) = tokio::join!(logins.ticket(USER), log_in);
+
+        assert_eq!(ticket, Err(PlayError::LoginExpired));
+        assert_eq!(logins.store.session(USER), Some(Secret::new("newer")));
+        assert_eq!(needs_login(&logins.store), [false, false]);
+    }
+
+    /// Real tickets, but nothing can be opened.
+    impl System for Logins {
+        async fn ticket(&self, user_id: u64) -> Result<Secret, PlayError> {
+            Logins::ticket(self, user_id).await
+        }
+
+        async fn open(&self, _: &Secret) -> Result<Opened, StartError> {
+            panic!("it must not open anything");
+        }
+
+        async fn ended(&self, _: u32) {}
+
+        async fn close(&self, _: u32) {}
+
+        async fn clients(&self) -> Option<Vec<u32>> {
+            None
+        }
+
+        async fn installer_runs(&self) -> Option<bool> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_start_does_not_break_off_the_call() {
+        let dir = tempdir().unwrap();
+        let server = server(500).await;
+        let logins = logins(dir.path(), &server);
+        let store = logins.store.clone();
+        let starter = RobloxStarter::with(logins, dir.path().into());
+
+        let target = place();
+        let start = starter.start(USER, &target);
+        let cancelled = tokio::time::timeout(Duration::from_millis(50), start).await;
+        assert!(cancelled.is_err());
+
+        for _ in 0..50 {
+            if store.session(USER) == Some(Secret::new("renewed")) {
+                return;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the renewed session was lost");
+    }
+}

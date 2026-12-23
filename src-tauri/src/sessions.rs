@@ -1,0 +1,970 @@
+//! Starts accounts together and keeps the list of what is running.
+
+pub mod roblox;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{Instant, sleep_until, timeout_at};
+
+use crate::link::Target;
+use crate::log_reader::LogEvent;
+
+/// How long the others wait for the first one's game id, once its Roblox is
+/// open.
+const GAME_ID_WITHIN: Duration = Duration::from_secs(60);
+const JOIN_WITHIN: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Accepted, or its Roblox is open but hasn't said yet where it goes.
+    Starting,
+    Joining,
+    InGame,
+    /// Roblox is open, but in no game.
+    InApp,
+    /// The window is open, but something went wrong, with the text to show.
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Running {
+    pub user_id: u64,
+    /// The chosen place, or the one it went to last.
+    pub place_id: Option<u64>,
+    pub game_id: Option<String>,
+    pub phase: Phase,
+    /// Unix time at which its Roblox was started, or until then at which the
+    /// account was accepted.
+    pub since_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayError {
+    LoginExpired,
+    TooManyRequests,
+    NoConnection,
+    NotInstalled,
+    TimedOut,
+    /// Roblox gave an answer that doesn't fit.
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    AlreadyRunning(u64),
+    Failed(u64, PlayError),
+    MaybeDifferentServers,
+}
+
+/// A client that was opened.
+#[derive(Debug)]
+pub struct Started {
+    pub pid: u32,
+    pub events: mpsc::Receiver<LogEvent>,
+    /// Comes when the client is gone.
+    pub ended: oneshot::Receiver<()>,
+}
+
+/// Opens and closes Roblox.
+pub trait Starter: Send + Sync {
+    /// Opens Roblox for the account. Dropping the future cancels that, and then
+    /// the starter itself closes what still opens.
+    fn start(
+        &self,
+        user_id: u64,
+        target: &Target,
+    ) -> impl Future<Output = Result<Started, PlayError>> + Send;
+
+    /// Closes a client by the process id in its `Started`.
+    fn close(&self, pid: u32) -> impl Future<Output = ()> + Send;
+}
+
+pub struct Sessions<S> {
+    inner: Arc<Inner<S>>,
+}
+
+struct Inner<S> {
+    starter: S,
+    /// In the order in which they were accepted, which is also the order in
+    /// which they start.
+    entries: Mutex<Vec<Entry>>,
+    /// Counts the changes of `entries`.
+    changes: watch::Sender<u64>,
+    /// Counts the entries there have been.
+    runs: AtomicU64,
+    /// Held by the `play` whose accounts are starting.
+    one_group: tokio::sync::Mutex<()>,
+}
+
+/// An account that starts or runs.
+struct Entry {
+    /// Tells it from an earlier entry of the same account.
+    run: u64,
+    running: Running,
+    /// Set once its Roblox is open.
+    pid: Option<u32>,
+    /// It is being closed, so nobody follows it anymore.
+    closing: bool,
+}
+
+/// The accounts of one `play`, and where they go.
+struct Group {
+    place_id: Option<u64>,
+    same_server: bool,
+    /// The first one's game id didn't get known, so the rest joins any server.
+    gave_up: bool,
+    server: Option<String>,
+    /// The runs that are in that server or on their way. Without a server it is
+    /// the first one, whose game id the others wait for.
+    there: Vec<u64>,
+    wait_until: Instant,
+    /// Someone was started after giving up.
+    maybe_different: bool,
+}
+
+impl<S: Starter + 'static> Sessions<S> {
+    pub fn new(starter: S) -> Sessions<S> {
+        Sessions {
+            inner: Arc::new(Inner {
+                starter,
+                entries: Mutex::default(),
+                changes: watch::Sender::new(0),
+                runs: AtomicU64::new(0),
+                one_group: tokio::sync::Mutex::default(),
+            }),
+        }
+    }
+
+    /// Starts the accounts one after another, without a place only the Roblox
+    /// app. Returns when each one is open or failed.
+    pub async fn play(
+        &self,
+        users: &[u64],
+        place_id: Option<u64>,
+        same_server: bool,
+    ) -> Vec<Notice> {
+        let inner = &self.inner;
+        let (accepted, mut notices) = inner.accept(users, place_id);
+        let _one_group = inner.one_group.lock().await;
+        let mut group = Group {
+            place_id,
+            same_server,
+            gave_up: false,
+            server: None,
+            there: Vec::new(),
+            wait_until: Instant::now(),
+            maybe_different: false,
+        };
+        for (run, user_id) in accepted {
+            // Closed while it waited for its turn.
+            if inner.is_gone(run) {
+                continue;
+            }
+            let start = async {
+                let game_id = inner.server_for(&mut group).await;
+                let target = Target { place_id, game_id };
+                inner.starter.start(user_id, &target).await
+            };
+            let result = tokio::select! {
+                biased;
+                result = start => result,
+                () = inner.gone(run) => continue,
+            };
+            match result {
+                Ok(started) => {
+                    if inner.clone().opened(run, started).await {
+                        group.opened(run);
+                    }
+                }
+                Err(error) => {
+                    if inner.remove(run) {
+                        notices.push(Notice::Failed(user_id, error));
+                    }
+                }
+            }
+        }
+        if group.maybe_different {
+            notices.push(Notice::MaybeDifferentServers);
+        }
+        notices
+    }
+
+    /// What starts and runs, in the order of starting.
+    pub fn running(&self) -> Vec<Running> {
+        let entries = self.inner.entries();
+        entries.iter().map(|entry| entry.running.clone()).collect()
+    }
+
+    /// Closes the account's Roblox, or cancels its start.
+    pub async fn close(&self, user_id: u64) {
+        let pid = self.inner.change(|entries| {
+            let index = entries
+                .iter()
+                .position(|entry| entry.running.user_id == user_id)?;
+            let entry = &mut entries[index];
+            entry.closing = true;
+            if entry.pid.is_none() {
+                // `play` notices that it is gone.
+                entries.remove(index);
+                return None;
+            }
+            // This one goes when its client has ended.
+            entry.pid
+        });
+        if let Some(pid) = pid {
+            self.inner.starter.close(pid).await;
+        }
+    }
+
+    /// Changes whenever `running` does.
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.inner.changes.subscribe()
+    }
+}
+
+impl Group {
+    /// The account's Roblox is open.
+    fn opened(&mut self, run: u64) {
+        if self.gave_up {
+            self.maybe_different = true;
+            return;
+        }
+        if self.there.is_empty() {
+            self.wait_until = Instant::now() + GAME_ID_WITHIN;
+        }
+        self.there.push(run);
+    }
+}
+
+impl<S> Inner<S> {
+    fn entries(&self) -> MutexGuard<'_, Vec<Entry>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn change<R>(&self, f: impl FnOnce(&mut Vec<Entry>) -> R) -> R {
+        let result = f(&mut self.entries());
+        self.changes.send_modify(|count| *count += 1);
+        result
+    }
+
+    /// Lists the accounts as starting. Returns their runs and user ids, and
+    /// notices for those that are listed already.
+    fn accept(&self, users: &[u64], place_id: Option<u64>) -> (Vec<(u64, u64)>, Vec<Notice>) {
+        let (mut accepted, mut notices) = (Vec::new(), Vec::new());
+        self.change(|entries| {
+            for &user_id in users {
+                if entries.iter().any(|e| e.running.user_id == user_id) {
+                    notices.push(Notice::AlreadyRunning(user_id));
+                    continue;
+                }
+                let run = self.runs.fetch_add(1, Ordering::Relaxed);
+                accepted.push((run, user_id));
+                entries.push(Entry {
+                    run,
+                    running: Running {
+                        user_id,
+                        place_id,
+                        game_id: None,
+                        phase: Phase::Starting,
+                        since_ms: now_ms(),
+                    },
+                    pid: None,
+                    closing: false,
+                });
+            }
+        });
+        (accepted, notices)
+    }
+
+    /// False if it wasn't listed anymore.
+    fn remove(&self, run: u64) -> bool {
+        self.change(|entries| {
+            let before = entries.len();
+            entries.retain(|entry| entry.run != run);
+            entries.len() < before
+        })
+    }
+
+    fn is_gone(&self, run: u64) -> bool {
+        !self.entries().iter().any(|entry| entry.run == run)
+    }
+
+    async fn gone(&self, run: u64) {
+        let mut changes = self.changes.subscribe();
+        // Can't fail, the sender is in `self`.
+        let _ = changes.wait_for(|_| self.is_gone(run)).await;
+    }
+
+    /// The game id for the next account of the group. None if it is the first
+    /// one there, or if it just joins any server.
+    async fn server_for(&self, group: &mut Group) -> Option<String> {
+        let place_id = group.place_id?;
+        let mut changes = self.changes.subscribe();
+        while group.same_server && !group.gave_up {
+            if !group.there.iter().any(|&run| self.is_open(run)) {
+                let (run, server) = self.longest_in(place_id).unzip();
+                group.there = run.into_iter().collect();
+                group.server = server;
+                return group.server.clone();
+            }
+            if group.server.is_some() {
+                return group.server.clone();
+            }
+
+            let first = group.there[0];
+            let known = changes.wait_for(|_| !self.is_open(first) || self.went_to(first).is_some());
+            let in_time = timeout_at(group.wait_until, known).await.is_ok();
+            match self.went_to(first) {
+                Some((Some(place), game_id)) if place == place_id => group.server = Some(game_id),
+                // A game id of another place is of no use here.
+                Some(_) => group.gave_up = true,
+                None if !in_time => group.gave_up = true,
+                // It ended, so the next one leads.
+                None => {}
+            }
+        }
+        None
+    }
+
+    fn is_open(&self, run: u64) -> bool {
+        let entries = self.entries();
+        entries
+            .iter()
+            .any(|entry| entry.run == run && !entry.closing)
+    }
+
+    /// The place and game id an open account went to, if it is known.
+    fn went_to(&self, run: u64) -> Option<(Option<u64>, String)> {
+        let entries = self.entries();
+        let entry = entries.iter().find(|e| e.run == run && !e.closing)?;
+        Some((entry.running.place_id, entry.running.game_id.clone()?))
+    }
+
+    /// The run and game id of the account that is in this place the longest.
+    fn longest_in(&self, place_id: u64) -> Option<(u64, String)> {
+        let entries = self.entries();
+        entries
+            .iter()
+            .filter(|entry| !entry.closing && entry.running.phase == Phase::InGame)
+            .filter(|entry| entry.running.place_id == Some(place_id))
+            .find_map(|entry| Some((entry.run, entry.running.game_id.clone()?)))
+    }
+}
+
+impl<S: Starter + 'static> Inner<S> {
+    /// Notes that the account's Roblox is open, and follows it from now on. If
+    /// the account was closed meanwhile, it closes that Roblox and is false.
+    async fn opened(self: Arc<Self>, run: u64, started: Started) -> bool {
+        let pid = started.pid;
+        let listed = self.change(|entries| {
+            let Some(entry) = entries.iter_mut().find(|entry| entry.run == run) else {
+                return false;
+            };
+            entry.pid = Some(pid);
+            entry.running.since_ms = now_ms();
+            if entry.running.place_id.is_none() {
+                entry.running.phase = Phase::InApp;
+            }
+            true
+        });
+        if listed {
+            tokio::spawn(self.follow(run, started));
+        } else {
+            self.starter.close(pid).await;
+        }
+        listed
+    }
+
+    /// Keeps the entry up to date until its Roblox has ended.
+    async fn follow(self: Arc<Self>, run: u64, started: Started) {
+        let Started {
+            mut events,
+            mut ended,
+            ..
+        } = started;
+        // The place and game id it went to last, unless it left there.
+        let mut server = None;
+        let mut join_until: Option<Instant> = None;
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut ended => break,
+                Some(event) = events.recv() => {
+                    match &event {
+                        LogEvent::Player { .. } => continue,
+                        LogEvent::Joining { .. } => join_until = Some(Instant::now() + JOIN_WITHIN),
+                        LogEvent::Joined | LogEvent::Left => join_until = None,
+                    }
+                    self.update(run, |running| hear(running, &mut server, event));
+                }
+                () = sleep_until(join_until.unwrap_or_else(Instant::now)), if join_until.is_some() => {
+                    join_until = None;
+                    self.update(run, |running| {
+                        running.phase = Phase::Failed("Couldn't join".to_string());
+                    });
+                }
+            }
+        }
+        self.remove(run);
+    }
+
+    fn update(&self, run: u64, f: impl FnOnce(&mut Running)) {
+        self.change(|entries| {
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.run == run) {
+                f(&mut entry.running);
+            }
+        });
+    }
+}
+
+/// Notes what the log says. Scripts in a game could fake that, so it only
+/// decides what is shown and which server others join.
+fn hear(running: &mut Running, server: &mut Option<(u64, String)>, event: LogEvent) {
+    match event {
+        LogEvent::Joining { game_id, place_id } => {
+            running.phase = Phase::Joining;
+            running.place_id = Some(place_id);
+            running.game_id = Some(game_id.clone());
+            *server = Some((place_id, game_id));
+        }
+        LogEvent::Joined => {
+            running.phase = Phase::InGame;
+            if let Some((place_id, game_id)) = server.clone() {
+                running.place_id = Some(place_id);
+                running.game_id = Some(game_id);
+            }
+        }
+        LogEvent::Left => {
+            // While joining this can be a late line about the server before.
+            // Then `Joined` still comes, and is about the new one.
+            if running.phase == Phase::InGame {
+                *server = None;
+            }
+            running.phase = Phase::InApp;
+            running.game_id = None;
+        }
+        LogEvent::Player { .. } => {}
+    }
+}
+
+fn now_ms() -> u64 {
+    let time = SystemTime::now().duration_since(UNIX_EPOCH);
+    time.unwrap_or_default().as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    use tokio::task::JoinHandle;
+    use tokio::time::sleep;
+
+    const PLACE: u64 = 1818;
+    const OTHER_PLACE: u64 = 4820173365;
+    const SECOND: Duration = Duration::from_secs(1);
+    /// How long the fake takes to open Roblox.
+    const OPENING: Duration = Duration::from_secs(3);
+
+    /// The server an account gets when it isn't told to join one.
+    fn server_of(user_id: u64) -> String {
+        format!("0a1b2c3d-4e5f-6789-abcd-{user_id:012}")
+    }
+
+    fn joining(game_id: &str, place_id: u64) -> LogEvent {
+        LogEvent::Joining {
+            game_id: game_id.into(),
+            place_id,
+        }
+    }
+
+    #[derive(Clone)]
+    struct Fake(Arc<Mutex<State>>);
+
+    struct State {
+        began: Instant,
+        /// What was started, and after how many seconds.
+        starts: Vec<(u64, Target, u64)>,
+        starting: bool,
+        errors: HashMap<u64, PlayError>,
+        /// When the log tells the game id, after Roblox opened.
+        joins_after: Option<Duration>,
+        /// The clients by process id, which is the user id plus 100.
+        clients: HashMap<u32, Client>,
+        closed: Vec<u32>,
+    }
+
+    struct Client {
+        events: mpsc::Sender<LogEvent>,
+        _ended: oneshot::Sender<()>,
+    }
+
+    /// Notes the end of a start, also of a cancelled one.
+    struct OneStart(Fake);
+
+    impl Drop for OneStart {
+        fn drop(&mut self) {
+            self.0.state().starting = false;
+        }
+    }
+
+    impl Fake {
+        fn state(&self) -> MutexGuard<'_, State> {
+            self.0.lock().unwrap()
+        }
+
+        async fn say(&self, user_id: u64, event: LogEvent) {
+            let events = self.state().clients[&pid(user_id)].events.clone();
+            events.send(event).await.unwrap();
+            // Time for it to be read.
+            sleep(Duration::from_millis(1)).await;
+        }
+
+        async fn end(&self, user_id: u64) {
+            self.state().clients.remove(&pid(user_id)).unwrap();
+            sleep(Duration::from_millis(1)).await;
+        }
+
+        /// The accounts that were started, each with the game id it got.
+        fn targets(&self) -> Vec<(u64, Option<String>)> {
+            let state = self.state();
+            let starts = state.starts.iter();
+            starts
+                .map(|(user_id, target, _)| (*user_id, target.game_id.clone()))
+                .collect()
+        }
+
+        fn times(&self) -> Vec<u64> {
+            self.state().starts.iter().map(|start| start.2).collect()
+        }
+    }
+
+    fn pid(user_id: u64) -> u32 {
+        user_id as u32 + 100
+    }
+
+    impl Starter for Fake {
+        async fn start(&self, user_id: u64, target: &Target) -> Result<Started, PlayError> {
+            let (error, joins_after) = {
+                let mut state = self.state();
+                assert!(!state.starting, "two starts at once");
+                state.starting = true;
+                let after = state.began.elapsed().as_secs();
+                state.starts.push((user_id, target.clone(), after));
+                (state.errors.get(&user_id).copied(), state.joins_after)
+            };
+            let _one_start = OneStart(self.clone());
+            sleep(OPENING).await;
+            if let Some(error) = error {
+                return Err(error);
+            }
+
+            let (sender, events) = mpsc::channel(8);
+            let (_ended, ended) = oneshot::channel();
+            if let (Some(after), Some(place_id)) = (joins_after, target.place_id) {
+                let sender = sender.downgrade();
+                let game_id = target.game_id.clone().unwrap_or(server_of(user_id));
+                tokio::spawn(async move {
+                    sleep(after).await;
+                    if let Some(sender) = sender.upgrade() {
+                        let _ = sender.send(joining(&game_id, place_id)).await;
+                    }
+                });
+            }
+            let client = Client {
+                events: sender,
+                _ended,
+            };
+            self.state().clients.insert(pid(user_id), client);
+            Ok(Started {
+                pid: pid(user_id),
+                events,
+                ended,
+            })
+        }
+
+        async fn close(&self, pid: u32) {
+            sleep(SECOND).await;
+            let mut state = self.state();
+            state.closed.push(pid);
+            state.clients.remove(&pid);
+        }
+    }
+
+    /// Accounts whose log tells the game id this long after Roblox opened.
+    fn sessions(joins_after: Option<Duration>) -> (Arc<Sessions<Fake>>, Fake) {
+        let fake = Fake(Arc::new(Mutex::new(State {
+            began: Instant::now(),
+            starts: Vec::new(),
+            starting: false,
+            errors: HashMap::new(),
+            joins_after,
+            clients: HashMap::new(),
+            closed: Vec::new(),
+        })));
+        (Arc::new(Sessions::new(fake.clone())), fake)
+    }
+
+    /// `play` with the place and the same server, while the test goes on.
+    fn play(sessions: &Arc<Sessions<Fake>>, users: &[u64]) -> JoinHandle<Vec<Notice>> {
+        let (sessions, users) = (sessions.clone(), users.to_vec());
+        tokio::spawn(async move { sessions.play(&users, Some(PLACE), true).await })
+    }
+
+    fn one(sessions: &Sessions<Fake>) -> Running {
+        let [running] = &sessions.running()[..] else {
+            panic!("{:?}", sessions.running());
+        };
+        running.clone()
+    }
+
+    fn users(sessions: &Sessions<Fake>) -> Vec<u64> {
+        let running = sessions.running();
+        running.iter().map(|running| running.user_id).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn others_get_the_first_ones_game_id() {
+        let (sessions, fake) = sessions(Some(10 * SECOND));
+
+        let notices = sessions.play(&[1, 2, 3], Some(PLACE), true).await;
+
+        assert_eq!(notices, []);
+        let server = Some(server_of(1));
+        assert_eq!(
+            fake.targets(),
+            [(1, None), (2, server.clone()), (3, server)]
+        );
+        assert_eq!(fake.times(), [0, 13, 16]);
+        assert!(
+            fake.state()
+                .starts
+                .iter()
+                .all(|start| start.1.place_id == Some(PLACE))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_game_id_after_60_s_the_rest_joins_normally() {
+        let (sessions, fake) = sessions(None);
+
+        let notices = sessions.play(&[1, 2, 3], Some(PLACE), true).await;
+
+        assert_eq!(notices, [Notice::MaybeDifferentServers]);
+        assert_eq!(fake.targets(), [(1, None), (2, None), (3, None)]);
+        // They wait only once, and from when the first Roblox is open.
+        assert_eq!(fake.times(), [0, 63, 66]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_one_in_another_place_does_not_hold_up_the_rest() {
+        let (sessions, fake) = sessions(None);
+        let playing = play(&sessions, &[1, 2]);
+        sleep(OPENING + SECOND).await;
+        fake.say(1, joining(&server_of(1), OTHER_PLACE)).await;
+
+        assert_eq!(playing.await.unwrap(), [Notice::MaybeDifferentServers]);
+        assert_eq!(fake.targets(), [(1, None), (2, None)]);
+        assert_eq!(fake.times(), [0, 4]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn same_server_off_never_waits() {
+        let (sessions, fake) = sessions(None);
+
+        let notices = sessions.play(&[1, 2, 3], Some(PLACE), false).await;
+
+        assert_eq!(notices, []);
+        assert_eq!(fake.targets(), [(1, None), (2, None), (3, None)]);
+        assert_eq!(fake.times(), [0, 3, 6]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accounts_start_one_after_another() {
+        let (sessions, fake) = sessions(None);
+        let second = async {
+            sleep(SECOND).await;
+            sessions.play(&[3, 4], None, false).await
+        };
+
+        // The fake refuses two starts at once.
+        let (first, second) = tokio::join!(sessions.play(&[1, 2], None, false), second);
+
+        assert_eq!((first, second), (vec![], vec![]));
+        assert_eq!(fake.times(), [0, 3, 6, 9]);
+        assert_eq!(users(&sessions), [1, 2, 3, 4]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_expired_login_does_not_stop_the_others() {
+        let (sessions, fake) = sessions(Some(SECOND));
+        fake.state().errors.insert(2, PlayError::LoginExpired);
+
+        let notices = sessions.play(&[1, 2, 3], Some(PLACE), true).await;
+
+        assert_eq!(notices, [Notice::Failed(2, PlayError::LoginExpired)]);
+        assert_eq!(users(&sessions), [1, 3]);
+        assert_eq!(fake.targets()[2], (3, Some(server_of(1))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn if_the_first_fails_the_next_one_leads() {
+        let (sessions, fake) = sessions(Some(10 * SECOND));
+        fake.state().errors.insert(1, PlayError::NoConnection);
+
+        let notices = sessions.play(&[1, 2, 3], Some(PLACE), true).await;
+
+        assert_eq!(notices, [Notice::Failed(1, PlayError::NoConnection)]);
+        assert_eq!(
+            fake.targets(),
+            [(1, None), (2, None), (3, Some(server_of(2)))]
+        );
+        assert_eq!(fake.times(), [0, 3, 16]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn if_the_first_ends_while_others_wait_the_next_one_leads() {
+        for closed in [false, true] {
+            let (sessions, fake) = sessions(None);
+            let playing = play(&sessions, &[1, 2, 3]);
+            sleep(20 * SECOND).await;
+            if closed {
+                sessions.close(1).await;
+            } else {
+                fake.end(1).await;
+            }
+            sleep(2 * OPENING).await;
+            fake.say(2, joining(&server_of(2), PLACE)).await;
+
+            assert_eq!(playing.await.unwrap(), []);
+            assert_eq!(
+                fake.targets(),
+                [(1, None), (2, None), (3, Some(server_of(2)))]
+            );
+            assert_eq!(fake.times()[1], 20);
+            assert_eq!(users(&sessions), [2, 3]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn new_accounts_join_the_longest_running_one() {
+        let (sessions, fake) = sessions(None);
+        sessions.play(&[1, 2, 3, 4], None, true).await;
+        // 1 is somewhere else, and 2 isn't in the game yet.
+        for (user_id, place_id) in [(1, OTHER_PLACE), (2, PLACE), (3, PLACE), (4, PLACE)] {
+            fake.say(user_id, joining(&server_of(user_id), place_id))
+                .await;
+            if user_id != 2 {
+                fake.say(user_id, LogEvent::Joined).await;
+            }
+        }
+
+        let notices = sessions.play(&[5, 6], Some(PLACE), true).await;
+
+        assert_eq!(notices, []);
+        let server = Some(server_of(3));
+        assert_eq!(fake.targets()[4..], [(5, server.clone()), (6, server)]);
+
+        // Without the same server they go anywhere.
+        sessions.play(&[7], Some(PLACE), false).await;
+        assert_eq!(fake.targets()[6], (7, None));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn running_accounts_are_skipped() {
+        let (sessions, fake) = sessions(Some(SECOND));
+        sessions.play(&[1], Some(PLACE), true).await;
+
+        let notices = sessions.play(&[1, 2], Some(PLACE), false).await;
+
+        assert_eq!(notices, [Notice::AlreadyRunning(1)]);
+        assert_eq!(fake.targets(), [(1, None), (2, None)]);
+        assert_eq!(users(&sessions), [1, 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn play_twice_quickly_starts_each_account_once() {
+        let (sessions, fake) = sessions(Some(SECOND));
+
+        let (first, second) = tokio::join!(
+            sessions.play(&[1, 2], Some(PLACE), true),
+            sessions.play(&[1, 2], Some(PLACE), true),
+        );
+
+        assert_eq!(first, []);
+        assert_eq!(
+            second,
+            [Notice::AlreadyRunning(1), Notice::AlreadyRunning(2)]
+        );
+        assert_eq!(fake.targets().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn teleport_updates_ids() {
+        let (sessions, fake) = sessions(None);
+        sessions.play(&[1], Some(PLACE), true).await;
+        fake.say(1, LogEvent::Player { user_id: 1 }).await;
+        assert_eq!(one(&sessions).phase, Phase::Starting);
+
+        fake.say(1, joining(&server_of(1), PLACE)).await;
+        assert_eq!(one(&sessions).phase, Phase::Joining);
+        fake.say(1, LogEvent::Joined).await;
+        let before = one(&sessions);
+        assert_eq!(before.phase, Phase::InGame);
+        assert_eq!(before.place_id, Some(PLACE));
+        assert_eq!(before.game_id, Some(server_of(1)));
+
+        // The line about leaving the old server may come late.
+        fake.say(1, joining(&server_of(9), OTHER_PLACE)).await;
+        fake.say(1, LogEvent::Left).await;
+        fake.say(1, LogEvent::Joined).await;
+        let after = Running {
+            place_id: Some(OTHER_PLACE),
+            game_id: Some(server_of(9)),
+            ..before
+        };
+        assert_eq!(one(&sessions), after);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn leaving_a_game_leads_to_the_app() {
+        let (sessions, fake) = sessions(None);
+        sessions.play(&[1], Some(PLACE), true).await;
+        for event in [joining(&server_of(1), PLACE), LogEvent::Joined] {
+            fake.say(1, event).await;
+        }
+
+        // Left, and a moment later disconnected.
+        for _ in 0..2 {
+            fake.say(1, LogEvent::Left).await;
+            assert_eq!(one(&sessions).phase, Phase::InApp);
+            assert_eq!(one(&sessions).game_id, None);
+        }
+
+        // A join that is given up doesn't fail later.
+        fake.say(1, joining(&server_of(2), PLACE)).await;
+        fake.say(1, LogEvent::Left).await;
+        sleep(2 * JOIN_WITHIN).await;
+        assert_eq!(one(&sessions).phase, Phase::InApp);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_join_that_takes_too_long_fails() {
+        let (sessions, fake) = sessions(None);
+        sessions.play(&[1], Some(PLACE), true).await;
+        fake.say(1, joining(&server_of(1), PLACE)).await;
+
+        sleep(JOIN_WITHIN - SECOND).await;
+        assert_eq!(one(&sessions).phase, Phase::Joining);
+        sleep(SECOND).await;
+        assert_eq!(
+            one(&sessions).phase,
+            Phase::Failed("Couldn't join".to_string())
+        );
+
+        fake.say(1, LogEvent::Joined).await;
+        assert_eq!(one(&sessions).phase, Phase::InGame);
+        assert_eq!(one(&sessions).game_id, Some(server_of(1)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ended_process_disappears() {
+        let (sessions, fake) = sessions(Some(SECOND));
+        sessions.play(&[1, 2], Some(PLACE), true).await;
+        // Until the log of 2 has told the game id too.
+        sleep(2 * SECOND).await;
+        let changes = sessions.changes();
+
+        fake.end(1).await;
+
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(users(&sessions), [2]);
+        // It can be started again, and joins the other one's group.
+        fake.say(2, LogEvent::Joined).await;
+        assert_eq!(sessions.play(&[1], Some(PLACE), true).await, []);
+        assert_eq!(fake.targets()[2], (1, Some(server_of(1))));
+        assert_eq!(users(&sessions), [2, 1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_place_opens_the_app_for_each() {
+        let (sessions, fake) = sessions(None);
+
+        let notices = sessions.play(&[1, 2], None, true).await;
+
+        assert_eq!(notices, []);
+        assert_eq!(fake.times(), [0, 3]);
+        for start in &fake.state().starts {
+            assert_eq!(start.1, Target::default());
+        }
+        for running in sessions.running() {
+            assert_eq!(running.phase, Phase::InApp);
+            assert_eq!(running.place_id, None);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_a_running_account_closes_its_client() {
+        let (sessions, fake) = sessions(None);
+        sessions.play(&[1, 2], None, false).await;
+
+        sessions.close(1).await;
+        sleep(SECOND).await;
+
+        assert_eq!(fake.state().closed, [pid(1)]);
+        assert_eq!(users(&sessions), [2]);
+        // Nothing happens for an account that isn't running.
+        sessions.close(1).await;
+        assert_eq!(fake.state().closed, [pid(1)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_while_starting_cancels_the_start() {
+        let (sessions, fake) = sessions(None);
+        let playing = play(&sessions, &[1, 2, 3]);
+        sleep(SECOND).await;
+        assert_eq!(users(&sessions), [1, 2, 3]);
+        assert_eq!(sessions.running()[0].phase, Phase::Starting);
+
+        // 1 is being opened, and 3 waits for its turn.
+        sessions.close(1).await;
+        sessions.close(3).await;
+
+        assert_eq!(playing.await.unwrap(), []);
+        assert_eq!(fake.targets(), [(1, None), (2, None)]);
+        assert_eq!(fake.times(), [0, 1]);
+        sleep(60 * SECOND).await;
+        assert_eq!(users(&sessions), [2]);
+        assert_eq!(fake.state().clients.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_opens_just_after_closing_is_closed() {
+        let (sessions, fake) = sessions(None);
+        let started = fake.start(1, &Target::default()).await.unwrap();
+
+        // No such run is listed anymore.
+        let listed = sessions.inner.clone().opened(7, started).await;
+
+        assert!(!listed);
+        assert_eq!(fake.state().closed, [pid(1)]);
+        assert_eq!(sessions.running(), []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_an_account_that_waits_for_the_game_id_skips_it() {
+        let (sessions, fake) = sessions(None);
+        let playing = play(&sessions, &[1, 2]);
+        sleep(10 * SECOND).await;
+
+        sessions.close(2).await;
+
+        // Nobody is left to wait or to be on another server.
+        assert_eq!(playing.await.unwrap(), []);
+        assert_eq!(fake.state().began.elapsed().as_secs(), 10);
+        assert_eq!(fake.targets(), [(1, None)]);
+    }
+}
