@@ -1162,6 +1162,41 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_account_without_a_log_does_not_stay_on_starting() {
+        let (starter, fake) = starter(false);
+        let sessions = Sessions::new(starter);
+        let opening = async {
+            sleep(SECOND).await;
+            fs::remove_file(fake.log(2)).unwrap();
+        };
+        tokio::join!(sessions.play_through(&[1], Some(1818), true), opening);
+
+        sleep(59 * SECOND).await;
+        assert_eq!(sessions.running()[0].phase, Phase::Starting);
+        sleep(2 * SECOND).await;
+        assert_eq!(sessions.running()[0].phase, Phase::Failed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_time_of_an_update_does_not_count_for_joining() {
+        let (starter, fake) = starter(true);
+        let sessions = Sessions::new(starter);
+        sessions.play_through(&[1], Some(1818), true).await;
+        fake.world().installer_runs = true;
+        fake.end(2);
+        sleep(80 * SECOND).await;
+        assert_eq!(sessions.running()[0].phase, Phase::Starting);
+
+        fake.world().installer_runs = false;
+        // It is opened again after about 8 seconds.
+        sleep(60 * SECOND).await;
+        assert_eq!(fake.world().opened.len(), 2);
+        assert_eq!(sessions.running()[0].phase, Phase::Starting);
+        sleep(15 * SECOND).await;
+        assert_eq!(sessions.running()[0].phase, Phase::Failed);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn after_an_update_it_goes_where_the_others_are() {
         for arrived in [true, false] {
             let (_sessions, playing, fake) = play_outdated().await;

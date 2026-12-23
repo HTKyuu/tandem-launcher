@@ -34,6 +34,8 @@ export type Settings = {
 export type Running = {
   userId: number;
   placeId: number | null;
+  /** When it failed: the server it couldn't join. null if its log never said that
+   * it joins, so it may be in the game all the same. */
   gameId: string | null;
   gameName: string | null;
   phase: "starting" | "joining" | "inGame" | "inApp" | "failed";

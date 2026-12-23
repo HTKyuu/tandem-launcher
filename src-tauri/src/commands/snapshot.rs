@@ -57,8 +57,13 @@ impl RunningAccount {
                 None => names.get(&place_id)?.clone(),
             }
         });
-        let message = (running.phase == Phase::Failed)
-            .then(|| notices::could_not_join(notices::name_of(saved, running.user_id)));
+        let message = (running.phase == Phase::Failed).then(|| {
+            let name = notices::name_of(saved, running.user_id);
+            match running.game_id {
+                Some(_) => notices::could_not_join(name),
+                None => notices::not_joined_yet(name),
+            }
+        });
         RunningAccount {
             user_id: running.user_id,
             place_id: running.place_id,
@@ -140,6 +145,7 @@ mod tests {
             running(3, Some(4242), Some(3), Phase::Joining),
             running(4, Some(4343), None, Phase::Starting),
             running(5, None, None, Phase::InApp),
+            running(6, Some(1818), None, Phase::Failed),
         ]
         .map(|running| RunningAccount::new(running, &saved, &names));
         Snapshot {

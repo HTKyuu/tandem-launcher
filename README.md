@@ -19,6 +19,7 @@ In all other cases closing the window quits the launcher, also if a Roblox windo
 
 - Windows only. Tested on Windows 11.
 - If Roblox was open before the launcher, close Roblox once. Until then the launcher can't start accounts.
+- Don't open Roblox yourself while an account is starting: the launcher could take that window for the account's.
 - If Roblox doesn't tell within a minute which server the first account is in, the others join any server. The launcher says so.
 - Every Roblox window needs its own memory, about 2 to 4 GB.
 - Up to 50 accounts.

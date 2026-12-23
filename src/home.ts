@@ -86,7 +86,8 @@ const hasTime = ({ phase }: Running) => phase === "inGame" || phase === "inApp";
 
 function statusOf(running: Running): string {
   if (hasTime(running)) return clock(Date.now() - running.sinceMs);
-  if (running.phase === "failed") return "Couldn't join";
+  // Without a game ID nobody knows whether it joined.
+  if (running.phase === "failed") return running.gameId === null ? "Not joined yet" : "Couldn't join";
   return running.phase === "joining" ? "Joining" : "Starting";
 }
 

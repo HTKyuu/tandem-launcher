@@ -522,6 +522,7 @@ fn known(saved: &Saved, users: &[u64]) -> Vec<u64> {
 fn user_of(notice: Notice) -> Option<u64> {
     match notice {
         Notice::AlreadyRunning(user_id)
+        | Notice::CloseFirst(user_id)
         | Notice::Failed(user_id, _)
         | Notice::LoginNotSaved(user_id) => Some(user_id),
         Notice::MaybeDifferentServers => None,
@@ -541,7 +542,8 @@ fn once_per_play(notice: Notice) -> Option<Notice> {
             _,
             PlayError::LoginExpired | PlayError::TooManyRequests | PlayError::TimedOut,
         )
-        | Notice::AlreadyRunning(_) => None,
+        | Notice::AlreadyRunning(_)
+        | Notice::CloseFirst(_) => None,
     }
 }
 

@@ -16,6 +16,8 @@ use crate::log_reader::LogEvent;
 /// How long the others wait for the first one's game id, once its Roblox is
 /// open.
 const GAME_ID_WITHIN: Duration = Duration::from_secs(60);
+/// How long an account has to begin to join once its Roblox is open, and then
+/// to arrive.
 const JOIN_WITHIN: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -27,7 +29,9 @@ pub enum Phase {
     InGame,
     /// Roblox is open, but in no game.
     InApp,
-    /// Roblox is open, but it couldn't join the game.
+    /// Roblox is open, but it didn't join in time. With a game id it couldn't get
+    /// in there. Without one its log never said that it joins, or there is no
+    /// log, so it may be in the game all the same.
     Failed,
 }
 
@@ -57,6 +61,8 @@ pub enum PlayError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Notice {
     AlreadyRunning(u64),
+    /// It is open but didn't join, so it has to be closed before a new try.
+    CloseFirst(u64),
     Failed(u64, PlayError),
     MaybeDifferentServers,
     /// Roblox renewed the account's login, but it couldn't be saved.
@@ -141,13 +147,15 @@ impl Entry {
     /// The game id if it is in this place or on its way there.
     fn server_in(&self, place_id: u64) -> Option<&String> {
         match self.running.phase {
-            Phase::Starting => self.sent_to.as_ref(),
+            Phase::Starting | Phase::Failed if self.running.game_id.is_none() => {
+                self.sent_to.as_ref()
+            }
             Phase::Joining | Phase::InGame => self
                 .running
                 .game_id
                 .as_ref()
                 .filter(|_| self.running.place_id == Some(place_id)),
-            Phase::InApp | Phase::Failed => None,
+            Phase::Starting | Phase::InApp | Phase::Failed => None,
         }
     }
 
@@ -340,8 +348,11 @@ impl<S> Inner<S> {
         let (mut accepted, mut notices) = (Vec::new(), Vec::new());
         self.change(|entries| {
             for &user_id in users {
-                if entries.iter().any(|e| e.running.user_id == user_id) {
-                    notices.push(Notice::AlreadyRunning(user_id));
+                if let Some(entry) = entries.iter().find(|e| e.running.user_id == user_id) {
+                    notices.push(match entry.running.phase {
+                        Phase::Failed => Notice::CloseFirst(user_id),
+                        _ => Notice::AlreadyRunning(user_id),
+                    });
                     continue;
                 }
                 let run = self.runs.fetch_add(1, Ordering::Relaxed);
@@ -514,15 +525,22 @@ impl<S: Starter + 'static> Inner<S> {
             true
         });
         if listed {
-            tokio::spawn(self.follow(run, started, group.notices.clone()));
+            tokio::spawn(self.follow(run, group.place_id, started, group.notices.clone()));
         } else {
             self.starter.close(handle).await;
         }
         listed
     }
 
-    /// Keeps the entry up to date until its Roblox has ended.
-    async fn follow(self: Arc<Self>, run: u64, started: Started, notices: Notices) {
+    /// Keeps the entry up to date until its Roblox has ended. `place_id` is where
+    /// it was opened to go, also after an update.
+    async fn follow(
+        self: Arc<Self>,
+        run: u64,
+        place_id: Option<u64>,
+        started: Started,
+        notices: Notices,
+    ) {
         let Started {
             mut events,
             mut ended,
@@ -531,7 +549,8 @@ impl<S: Starter + 'static> Inner<S> {
         } = started;
         // The place and game id it went to last, unless it left there.
         let mut server = None;
-        let mut join_until: Option<Instant> = None;
+        let opened = || place_id.map(|_| Instant::now() + JOIN_WITHIN);
+        let mut join_until = opened();
         let ended = loop {
             tokio::select! {
                 biased;
@@ -549,8 +568,13 @@ impl<S: Starter + 'static> Inner<S> {
                     let updating = *updating.borrow_and_update();
                     if updating {
                         (server, join_until) = (None, None);
+                    } else {
+                        join_until = opened();
                     }
-                    self.update(run, |entry| entry.set_updating(updating));
+                    self.update(run, |entry| {
+                        entry.running.place_id = place_id;
+                        entry.set_updating(updating);
+                    });
                 }
                 () = sleep_until(join_until.unwrap_or_else(Instant::now)), if join_until.is_some() => {
                     join_until = None;
@@ -685,6 +709,7 @@ mod tests {
     struct Client {
         events: mpsc::Sender<LogEvent>,
         ended: oneshot::Sender<Result<(), PlayError>>,
+        updating: watch::Sender<bool>,
     }
 
     /// Notes the end of a start, also of a cancelled one.
@@ -705,6 +730,13 @@ mod tests {
             let events = self.state().clients[&handle(user_id)].events.clone();
             events.send(event).await.unwrap();
             // Time for it to be read.
+            sleep(Duration::from_millis(1)).await;
+        }
+
+        /// An update ends the client, or has replaced it.
+        async fn update(&self, user_id: u64, updating: bool) {
+            let state = self.state().clients[&handle(user_id)].updating.clone();
+            state.send_replace(updating);
             sleep(Duration::from_millis(1)).await;
         }
 
@@ -768,16 +800,18 @@ mod tests {
                     }
                 });
             }
+            let (updating, is_updating) = watch::channel(false);
             let client = Client {
                 events: sender,
                 ended: end,
+                updating,
             };
             self.state().clients.insert(handle(user_id), client);
             Ok(Some(Started {
                 handle: handle(user_id),
                 events,
                 ended,
-                updating: watch::channel(false).1,
+                updating: is_updating,
             }))
         }
 
@@ -1144,6 +1178,111 @@ mod tests {
         fake.say(1, LogEvent::Joined).await;
         assert_eq!(one(&sessions).phase, Phase::InGame);
         assert_eq!(one(&sessions).game_id, Some(server_of(1)));
+    }
+
+    /// Without a log nothing at all comes, so this is that case too.
+    #[tokio::test(start_paused = true)]
+    async fn an_account_that_never_joins_fails_until_it_does() {
+        for late in [joining(&server_of(1), PLACE), LogEvent::Joined] {
+            let (sessions, fake) = sessions(None);
+            sessions.play_through(&[1], Some(PLACE), true).await;
+
+            sleep(JOIN_WITHIN - SECOND).await;
+            assert_eq!(one(&sessions).phase, Phase::Starting);
+            sleep(SECOND + Duration::from_millis(1)).await;
+            assert_eq!(one(&sessions).phase, Phase::Failed);
+            // This is what tells it from a join that failed.
+            assert_eq!(one(&sessions).game_id, None);
+            assert_eq!(one(&sessions).place_id, Some(PLACE));
+            // It stays open.
+            let again = sessions.play_through(&[1], Some(PLACE), true).await;
+            assert_eq!(again, [Notice::CloseFirst(1)]);
+            assert!(fake.state().closed.is_empty());
+
+            let phase = match late {
+                LogEvent::Joined => Phase::InGame,
+                _ => Phase::Joining,
+            };
+            fake.say(1, late).await;
+            assert_eq!(one(&sessions).phase, phase);
+            let again = sessions.play_through(&[1], Some(PLACE), true).await;
+            assert_eq!(again, [Notice::AlreadyRunning(1)]);
+
+            sessions.close(1).await;
+            sleep(SECOND).await;
+            assert_eq!(sessions.running(), []);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_account_that_may_have_joined_still_tells_its_server() {
+        let (sessions, fake) = sessions(None);
+        let playing = play(&sessions, &[1, 2]);
+        sleep(OPENING + SECOND).await;
+        fake.say(1, joining(&server_of(1), PLACE)).await;
+        playing.await.unwrap();
+
+        sleep(JOIN_WITHIN + SECOND).await;
+
+        let entries = sessions.inner.entries();
+        let told = entries.iter().map(|entry| {
+            assert_eq!(entry.running.phase, Phase::Failed);
+            entry.server_in(PLACE).cloned()
+        });
+        // The first one really couldn't join.
+        assert_eq!(told.collect::<Vec<_>>(), [None, Some(server_of(1))]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opened_without_a_place_it_may_stay_there() {
+        let (sessions, fake) = sessions(None);
+        sessions.play_through(&[1], None, false).await;
+        sleep(2 * JOIN_WITHIN).await;
+        assert_eq!(one(&sessions).phase, Phase::InApp);
+
+        // An update opens it without a place again, wherever it went before.
+        fake.say(1, joining(&server_of(1), PLACE)).await;
+        fake.update(1, true).await;
+        fake.update(1, false).await;
+        for _ in 0..2 {
+            assert_eq!(one(&sessions).phase, Phase::InApp);
+            assert_eq!(one(&sessions).place_id, None);
+            sleep(2 * JOIN_WITHIN).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_an_update_it_has_as_long_to_join_again() {
+        let (sessions, fake) = sessions(None);
+        sessions.play_through(&[1], Some(PLACE), true).await;
+        sleep(JOIN_WITHIN / 2).await;
+
+        fake.update(1, true).await;
+        sleep(2 * JOIN_WITHIN).await;
+        assert_eq!(one(&sessions).phase, Phase::Starting);
+
+        fake.update(1, false).await;
+        sleep(JOIN_WITHIN - SECOND).await;
+        assert_eq!(one(&sessions).phase, Phase::Starting);
+        sleep(SECOND).await;
+        assert_eq!(one(&sessions).phase, Phase::Failed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_before_it_joined_nothing_comes_later() {
+        let (sessions, _fake) = sessions(None);
+        sessions.play_through(&[1], Some(PLACE), true).await;
+        sleep(JOIN_WITHIN / 2).await;
+        sessions.close(1).await;
+        sleep(SECOND).await;
+        assert_eq!(sessions.running(), []);
+        // The task that followed it had the other one.
+        assert_eq!(Arc::strong_count(&sessions.inner), 1);
+
+        let changes = sessions.changes();
+        sleep(2 * JOIN_WITHIN).await;
+
+        assert!(!changes.has_changed().unwrap());
     }
 
     #[tokio::test(start_paused = true)]

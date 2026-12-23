@@ -31,7 +31,18 @@ const one = (userId: number, over: Partial<Running> = {}): Running => ({
 const starting = (userId: number, over: Partial<Running> = {}) =>
   one(userId, { phase: "starting", ...over });
 const failed = (userId: number, over: Partial<Running> = {}) =>
-  one(userId, { phase: "failed", message: `Tester${userId} couldn't join the game.`, ...over });
+  one(userId, {
+    phase: "failed",
+    gameId: X,
+    message: `Tester${userId} couldn't join the game.`,
+    ...over,
+  });
+/** Its log never said that it joins, so there is no game ID. */
+const unheard = (userId: number) =>
+  failed(userId, {
+    gameId: null,
+    message: `Tester${userId} hasn't joined yet. Check its Roblox window.`,
+  });
 const inApp = (userId: number) => one(userId, { phase: "inApp" });
 
 const users = (list: ReturnType<typeof groups>) =>
@@ -150,6 +161,10 @@ test("the headings say what is going on in plain words", () => {
   expect(head(starting(1, { placeId: null, gameName: null }))).toEqual(["Roblox", "Starting"]);
   expect(head(inApp(1))).toEqual(["Roblox", "Open, in no game"]);
   expect(head(failed(1))).toEqual(["Crossroads", "Tester1 couldn't join the game."]);
+  expect(head(unheard(1))).toEqual([
+    "Crossroads",
+    "Tester1 hasn't joined yet. Check its Roblox window.",
+  ]);
   // One that is on its way there counts, one that couldn't get in doesn't.
   const there = one(1, { gameId: X });
   expect(head(there, one(2, { gameId: X, phase: "joining" }))[1]).toBe("2 accounts in the same server");
@@ -165,6 +180,10 @@ test("a row says the time, or what is going on", () => {
     "Couldn't join",
     "0:05",
   ]);
+  home.send([unheard(1)]);
+  expect(home.status(1)).toBe("Not joined yet");
+  home.send([one(1, { phase: "joining", gameId: X })]);
+  expect(home.status(1)).toBe("Joining");
 });
 
 test("without Roblox windows it says so, but not before the first state", () => {

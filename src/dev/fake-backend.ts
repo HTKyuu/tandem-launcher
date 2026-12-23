@@ -8,7 +8,7 @@
 //   expired        the second account has to log in again
 //   sel=1,2        the selected accounts, the third and fourth without it
 //   running=1,2    accounts that are running
-//   home=…         what Home shows: mockup, states, many or long
+//   home=…         what Home shows: mockup, states, unheard, many or long
 //   stuck          a Roblox that is closed stays open
 //   broken         the state can't be read
 //   place=…        the last place ID, that of the first game without it
@@ -65,7 +65,8 @@ function now(running: Running, phase: Phase, gameId: string | null = null): Runn
   running.phase = phase;
   running.gameId = gameId;
   const name = state.accounts.find((account) => account.userId === running.userId)?.displayName;
-  running.message = phase === "failed" ? `${name} couldn't join the game.` : null;
+  const failed = gameId === null ? "hasn't joined yet. Check its Roblox window." : "couldn't join the game.";
+  running.message = phase === "failed" ? `${name} ${failed}` : null;
   return running;
 }
 
@@ -88,6 +89,11 @@ const scenes: Record<string, () => Running[]> = {
     since(4, 60, SKY, "inApp"),
     since(5, 6, UNSAVED, "joining", server(3)),
     since(6, 2, null, "starting"),
+  ],
+  unheard: () => [
+    since(1, 724, HARBOR, "inGame", server(1)),
+    since(2, 90, HARBOR, "failed"),
+    since(3, 95, SKY, "failed", server(2)),
   ],
   many: () =>
     Array.from({ length: 12 }, (_, i) =>
@@ -245,9 +251,14 @@ async function play({ userIds, placeText }: { userIds: number[]; placeText: stri
   state.revision += 1;
   const started: Running[] = [];
   for (const userId of userIds) {
-    if (state.running.some((running) => running.userId === userId)) {
+    const open = state.running.find((running) => running.userId === userId);
+    if (open) {
       const { displayName } = state.accounts.find((account) => account.userId === userId)!;
-      await emit("notice", { text: `${displayName} is already running.` });
+      const text =
+        open.phase === "failed"
+          ? `Close ${displayName} first, then press Play again.`
+          : `${displayName} is already running.`;
+      await emit("notice", { text });
     } else {
       started.push(running(userId, placeId));
     }

@@ -92,6 +92,15 @@ export const examples: Snapshot[] = [
         "phase": "inApp",
         "message": null,
         "sinceMs": 1766500000004
+      },
+      {
+        "userId": 6,
+        "placeId": 1818,
+        "gameId": null,
+        "gameName": "Crossroads",
+        "phase": "failed",
+        "message": "This account hasn't joined yet. Check its Roblox window.",
+        "sinceMs": 1766500000005
       }
     ]
   },

@@ -26,6 +26,11 @@ pub fn could_not_join(name: &str) -> String {
     format!("{name} couldn't join the game.")
 }
 
+/// Without a log it may really be in the game.
+pub fn not_joined_yet(name: &str) -> String {
+    format!("{name} hasn't joined yet. Check its Roblox window.")
+}
+
 pub fn login_not_saved(name: &str) -> String {
     format!("Couldn't save the new login of {name}. You may have to log in again.")
 }
@@ -34,6 +39,7 @@ pub fn login_not_saved(name: &str) -> String {
 pub fn of_play(notice: Notice, name: &str) -> String {
     match notice {
         Notice::AlreadyRunning(_) => format!("{name} is already running."),
+        Notice::CloseFirst(_) => format!("Close {name} first, then press Play again."),
         Notice::MaybeDifferentServers => "The accounts may be in different servers.".into(),
         Notice::LoginNotSaved(_) => login_not_saved(name),
         Notice::Failed(_, error) => match error {
@@ -152,6 +158,14 @@ mod tests {
             (
                 could_not_join("NovaBuilds"),
                 "NovaBuilds couldn't join the game.",
+            ),
+            (
+                not_joined_yet("NovaBuilds"),
+                "NovaBuilds hasn't joined yet. Check its Roblox window.",
+            ),
+            (
+                play(Notice::CloseFirst(1)),
+                "Close NovaBuilds first, then press Play again.",
             ),
             (
                 play(Notice::LoginNotSaved(1)),
