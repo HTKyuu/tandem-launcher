@@ -4,6 +4,10 @@ version = "0.1.0"
 description = "Starts several Roblox accounts side by side"
 edition = "2024"
 
+[features]
+# The test program for the proof with two accounts. Deleted in Task 9.
+proof = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
