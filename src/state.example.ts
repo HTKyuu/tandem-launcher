@@ -42,7 +42,10 @@ export const examples: Snapshot[] = [
       "useFishstrap": true,
       "playersOpen": false,
       "selected": [1, 2],
-      "lastPlace": 1818
+      "lastPlace": 1818,
+      "windows": "onlyMain",
+      "transparency": 40,
+      "rejoin": true
     },
     "autostart": true,
     "fishstrapInstalled": true,
@@ -55,7 +58,8 @@ export const examples: Snapshot[] = [
         "gameName": "Crossroads",
         "phase": "inGame",
         "message": null,
-        "sinceMs": 1766500000000
+        "sinceMs": 1766500000000,
+        "hidden": false
       },
       {
         "userId": 2,
@@ -64,7 +68,8 @@ export const examples: Snapshot[] = [
         "gameName": "Crossroads",
         "phase": "failed",
         "message": "Tester couldn't join the game.",
-        "sinceMs": 1766500000001
+        "sinceMs": 1766500000001,
+        "hidden": true
       },
       {
         "userId": 3,
@@ -73,7 +78,8 @@ export const examples: Snapshot[] = [
         "gameName": "Not saved",
         "phase": "joining",
         "message": null,
-        "sinceMs": 1766500000002
+        "sinceMs": 1766500000002,
+        "hidden": true
       },
       {
         "userId": 4,
@@ -82,7 +88,8 @@ export const examples: Snapshot[] = [
         "gameName": null,
         "phase": "starting",
         "message": null,
-        "sinceMs": 1766500000003
+        "sinceMs": 1766500000003,
+        "hidden": true
       },
       {
         "userId": 5,
@@ -91,7 +98,8 @@ export const examples: Snapshot[] = [
         "gameName": null,
         "phase": "inApp",
         "message": null,
-        "sinceMs": 1766500000004
+        "sinceMs": 1766500000004,
+        "hidden": true
       },
       {
         "userId": 6,
@@ -100,7 +108,8 @@ export const examples: Snapshot[] = [
         "gameName": "Crossroads",
         "phase": "failed",
         "message": "This account hasn't joined yet. Check its Roblox window.",
-        "sinceMs": 1766500000005
+        "sinceMs": 1766500000005,
+        "hidden": true
       }
     ]
   },
@@ -114,7 +123,10 @@ export const examples: Snapshot[] = [
       "useFishstrap": true,
       "playersOpen": true,
       "selected": [],
-      "lastPlace": null
+      "lastPlace": null,
+      "windows": "hideAll",
+      "transparency": 0,
+      "rejoin": false
     },
     "autostart": false,
     "fishstrapInstalled": false,
@@ -131,7 +143,10 @@ export const examples: Snapshot[] = [
       "useFishstrap": false,
       "playersOpen": true,
       "selected": [],
-      "lastPlace": null
+      "lastPlace": null,
+      "windows": "showAll",
+      "transparency": 0,
+      "rejoin": false
     },
     "autostart": false,
     "fishstrapInstalled": false,

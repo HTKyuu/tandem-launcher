@@ -29,6 +29,13 @@ export type Settings = {
   selected: number[];
   /** What `play` was last asked for. Saving the settings leaves it as it is. */
   lastPlace: number | null;
+  /** Which Roblox windows accounts get that are started from now on. The main
+   * account is the first one in `Snapshot.accounts`. */
+  windows: "hideAll" | "onlyMain" | "showAll";
+  /** Of the launcher's own window, 0 to 100. */
+  transparency: number;
+  /** Whether an account joins again after Roblox kicked it for idling. */
+  rejoin: boolean;
 };
 
 export type Running = {
@@ -42,9 +49,12 @@ export type Running = {
   /** What to show when it failed. */
   message: string | null;
   sinceMs: number;
+  /** Whether its window is to be hidden, also while it isn't open yet. */
+  hidden: boolean;
 };
 
 export type Snapshot = {
+  /** In the person's order, see `orderAccounts`. */
   accounts: Account[];
   games: Game[];
   settings: Settings;
@@ -100,6 +110,9 @@ export const addAccount = () => invoke<void>("add_account");
 /** Refused with a notice while the account is running. */
 export const removeAccount = (userId: number) => invoke<void>("remove_account", { userId });
 
+/** Accounts that aren't in `userIds` stay in their order at the end. */
+export const orderAccounts = (userIds: number[]) => invoke<void>("order_accounts", { userIds });
+
 /** Takes a place id or a link. False if the game wasn't saved. */
 export const addGame = (text: string) => invoke<boolean>("add_game", { text });
 
@@ -113,11 +126,15 @@ export const saveSettings = async (settings: Settings) =>
 
 export const setAutostart = (on: boolean) => invoke<void>("set_autostart", { on });
 
-/** Starts the accounts, without a text only the Roblox app. Returns once they
- * are listed in `running`, not once they are open. False if nothing was started,
- * because the text is no place or Roblox was open before. */
+/** Starts the accounts. Returns once they are listed in `running`, not once they
+ * are open. False if nothing was started, because the text is no place or Roblox
+ * was open before. */
 export const play = (userIds: number[], placeText: string) =>
   invoke<boolean>("play", { userIds, placeText });
 
 /** Closes the account's Roblox or cancels its start. Can take a few seconds. */
 export const closeRunning = (userId: number) => invoke<void>("close_running", { userId });
+
+/** Hides the windows of running accounts or shows them again. Returns at once. */
+export const setHidden = (userIds: number[], hidden: boolean) =>
+  invoke<void>("set_hidden", { userIds, hidden });

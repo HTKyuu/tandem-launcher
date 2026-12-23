@@ -15,6 +15,9 @@ const start: Settings = {
   playersOpen: true,
   selected: [1, 2],
   lastPlace: null,
+  windows: "hideAll",
+  transparency: 0,
+  rejoin: false,
 };
 
 let page: typeof import("./current-settings");

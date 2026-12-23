@@ -23,11 +23,12 @@ use windows::Win32::System::Threading::{
     WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
+    EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
 };
 use windows::core::{BOOL, PWSTR};
 
 use crate::model::Secret;
+use crate::quiet::{is_hidden_by_us, is_visible};
 
 pub(crate) const ROBLOX: &str = "RobloxPlayerBeta.exe";
 /// Runs while Roblox updates itself.
@@ -327,7 +328,8 @@ impl Process {
         }
     }
 
-    /// Asks its visible windows to close, as the X in their corner does.
+    /// Asks its windows to close, as the X in their corner does: the visible
+    /// ones and those that `quiet` hid.
     fn close_windows(&self) {
         // SAFETY: `close_window` has the needed signature and gets a process id.
         let _ = unsafe { EnumWindows(Some(close_window), LPARAM(self.pid as isize)) };
@@ -346,7 +348,7 @@ unsafe extern "system" fn close_window(window: HWND, pid: LPARAM) -> BOOL {
     // SAFETY: `owner` outlives the call. A window that is gone only gives errors.
     unsafe {
         GetWindowThreadProcessId(window, Some(&mut owner));
-        if owner as isize == pid.0 && IsWindowVisible(window).as_bool() {
+        if owner as isize == pid.0 && (is_visible(window) || is_hidden_by_us(window)) {
             let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
     }
@@ -363,7 +365,8 @@ mod tests {
     use std::time::SystemTime;
 
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, GetMessageW, MSG, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        CreateWindowExW, GetMessageW, MSG, SW_HIDE, SW_SHOWMINNOACTIVE, ShowWindow,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
     };
     use windows::core::w;
 
@@ -441,7 +444,7 @@ mod tests {
             _ => {}
         }
         // Visible to Windows, but off the screen and without taking the focus.
-        unsafe {
+        let window = unsafe {
             CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                 w!("STATIC"),
@@ -458,12 +461,18 @@ mod tests {
             )
         }
         .unwrap();
+        if mode == "hidden" {
+            // The way `quiet` leaves it.
+            for how in [SW_SHOWMINNOACTIVE, SW_HIDE] {
+                let _ = unsafe { ShowWindow(window, how) };
+            }
+        }
         // Not `println!`, whose output the test runner holds back.
         writeln!(std::io::stdout(), "ready").unwrap();
 
         let mut message = MSG::default();
         while unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
-            if message.message == WM_CLOSE && mode == "polite" {
+            if message.message == WM_CLOSE && mode != "stubborn" {
                 std::process::exit(CLOSED_ITSELF);
             }
         }
@@ -489,13 +498,15 @@ mod tests {
 
     #[tokio::test]
     async fn closes_a_program_through_its_window() {
-        let mut helper = Helper::start("polite");
-        let started = Instant::now();
+        for mode in ["polite", "hidden"] {
+            let mut helper = Helper::start(mode);
+            let started = Instant::now();
 
-        close_program(helper.pid(), &own_name(), Duration::from_secs(20)).await;
+            close_program(helper.pid(), &own_name(), Duration::from_secs(20)).await;
 
-        assert!(started.elapsed() < Duration::from_secs(10));
-        assert_eq!(helper.exit_code(), Some(CLOSED_ITSELF));
+            assert!(started.elapsed() < Duration::from_secs(10), "{mode}");
+            assert_eq!(helper.exit_code(), Some(CLOSED_ITSELF), "{mode}");
+        }
     }
 
     #[tokio::test]

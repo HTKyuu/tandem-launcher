@@ -11,6 +11,7 @@
 //   home=…         what Home shows: usual, states, unheard, many or long
 //   stuck          a Roblox that is closed stays open
 //   broken         the state can't be read
+//   windows=…      which Roblox windows are hidden: hideAll, onlyMain or showAll
 //   place=…        the last place ID, that of the first game without it
 //   closed         the players are folded in
 //   busy, busy=ms  Roblox was open before, with a number only that long
@@ -53,7 +54,14 @@ const running = (userId: number, placeId: number | null): Running => ({
   phase: "starting",
   message: null,
   sinceMs: Date.now(),
+  hidden: isHidden(userId),
 });
+
+/** What the setting says for an account that starts now. */
+function isHidden(userId: number): boolean {
+  const main = state.accounts[0]?.userId;
+  return { hideAll: true, onlyMain: userId !== main, showAll: false }[state.settings.windows];
+}
 
 const [HARBOR, SKY, DUNGEON, UNSAVED] = [4820173365, 7719204418, 9130582277, 1234567890];
 const gameNames = new Map([[HARBOR, "Harbor Tycoon"], [SKY, "Sky Obby"], [DUNGEON, "Dungeon Draft"]]);
@@ -124,11 +132,14 @@ const state: Snapshot & { revision: number } = {
     playersOpen: !query.has("closed"),
     selected: ids("sel", "3,4"),
     lastPlace: lastPlace === "" ? null : Number(lastPlace),
+    windows: (query.get("windows") as Settings["windows"] | null) ?? "hideAll",
+    transparency: 0,
+    rejoin: false,
   },
   autostart: false,
   fishstrapInstalled: !query.has("nofishstrap"),
   lock: query.has("busy") ? "busy" : "held",
-  running: ids("running", "").map((userId) => running(userId, HARBOR)),
+  running: [],
 };
 while (state.games.length < Number(query.get("games") ?? 3)) {
   const number = state.games.length;
@@ -137,6 +148,7 @@ while (state.games.length < Number(query.get("games") ?? 3)) {
 if (query.has("games")) state.games.splice(Number(query.get("games")));
 if (query.has("long") && state.games.length > 0) state.games[0].name = LONG;
 if (query.get("home") === "long") gameNames.set(HARBOR, LONG);
+state.running.push(...ids("running", "").map((userId) => running(userId, HARBOR)));
 state.running.push(...(scenes[query.get("home") ?? ""]?.() ?? []));
 
 /** Rust sends a copy every time. */
@@ -165,6 +177,8 @@ async function answer(command: string, args: unknown): Promise<unknown> {
       return { settings: state.settings, revision: state.revision };
     case "remove_account":
       return removeAccount((args as { userId: number }).userId);
+    case "order_accounts":
+      return orderAccounts((args as { userIds: number[] }).userIds);
     case "add_game":
       return addGame((args as { text: string }).text);
     case "remove_game":
@@ -182,6 +196,11 @@ async function answer(command: string, args: unknown): Promise<unknown> {
       if (query.has("stuck")) return;
       state.running = state.running.filter(({ userId }) => userId !== (args as { userId: number }).userId);
       return send();
+    case "set_hidden": {
+      const { userIds, hidden } = args as { userIds: number[]; hidden: boolean };
+      for (const one of state.running) if (userIds.includes(one.userId)) one.hidden = hidden;
+      return send();
+    }
     default:
       throw new Error(`The fake backend doesn't know ${command}`);
   }
@@ -196,6 +215,13 @@ async function removeAccount(userId: number): Promise<void> {
   }
   state.accounts = state.accounts.filter((account) => account.userId !== userId);
   state.settings.selected = state.settings.selected.filter((id) => id !== userId);
+  state.revision += 1;
+  return send();
+}
+
+async function orderAccounts(userIds: number[]): Promise<void> {
+  const place = ({ userId }: Account) => (userIds.includes(userId) ? userIds.indexOf(userId) : userIds.length);
+  state.accounts.sort((a, b) => place(a) - place(b));
   state.revision += 1;
   return send();
 }
@@ -243,8 +269,10 @@ async function open(started: Running[]): Promise<void> {
 
 async function play({ userIds, placeText }: { userIds: number[]; placeText: string }): Promise<boolean> {
   const placeId = placeIn(placeText);
-  if (placeId === null && placeText.trim() !== "") {
-    await emit("notice", { text: "That's not a place ID or game link." });
+  if (placeId === null) {
+    const empty = placeText.trim() === "";
+    const text = empty ? "Pick a game or paste a place ID first." : "That's not a place ID or game link.";
+    await emit("notice", { text });
     return false;
   }
   state.settings = { ...state.settings, selected: userIds, lastPlace: placeId };

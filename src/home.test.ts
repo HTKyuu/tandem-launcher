@@ -26,6 +26,7 @@ const one = (userId: number, over: Partial<Running> = {}): Running => ({
   phase: "inGame",
   message: null,
   sinceMs: NOW - userId * 1000,
+  hidden: false,
   ...over,
 });
 const starting = (userId: number, over: Partial<Running> = {}) =>

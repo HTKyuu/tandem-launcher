@@ -9,11 +9,13 @@
     "allow-window-ready",
     "allow-add-account",
     "allow-remove-account",
+    "allow-order-accounts",
     "allow-add-game",
     "allow-remove-game",
     "allow-save-settings",
     "allow-set-autostart",
     "allow-play",
-    "allow-close-running"
+    "allow-close-running",
+    "allow-set-hidden"
   ]
 }

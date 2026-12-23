@@ -280,7 +280,7 @@ unsafe fn take(output: CRYPT_INTEGER_BLOB) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Account, Game, Saved, Secret, Settings, Style, Theme};
+    use crate::model::{Account, Game, Saved, Secret, Settings, Style, Theme, Windows};
     use std::fs::{self, OpenOptions};
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::Path;
@@ -327,6 +327,9 @@ mod tests {
                     players_open: false,
                     selected: vec![1],
                     last_place: Some(10),
+                    windows: Windows::OnlyMain,
+                    transparency: 30,
+                    rejoin: true,
                 };
             })
             .unwrap();
@@ -376,6 +379,9 @@ mod tests {
                 players_open: true,
                 selected: vec![],
                 last_place: None,
+                windows: Windows::HideAll,
+                transparency: 0,
+                rejoin: false,
             }
         );
     }
@@ -397,6 +403,9 @@ mod tests {
         assert!(!saved.settings.players_open);
         assert_eq!(saved.settings.style, Style::Tone);
         assert!(saved.settings.same_server);
+        assert_eq!(saved.settings.windows, Windows::HideAll);
+        assert_eq!(saved.settings.transparency, 0);
+        assert!(!saved.settings.rejoin);
 
         store.update(|_| {}).unwrap();
         let text = fs::read_to_string(dir.path().join("state.json")).unwrap();
@@ -404,8 +413,24 @@ mod tests {
             "\"userId\": 7",
             "\"theme\": \"dark\"",
             "\"style\": \"tone\"",
+            "\"windows\": \"hideAll\"",
         ] {
             assert!(text.contains(wanted), "{wanted} missing in {text}");
+        }
+    }
+
+    #[test]
+    fn transparency_is_a_percentage_when_read() {
+        for (written, read) in [
+            ("-1", 0),
+            ("0", 0),
+            ("42", 42),
+            ("99.5", 100),
+            ("1e300", 100),
+        ] {
+            let json = format!(r#"{{"transparency":{written}}}"#);
+            let settings: Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(settings.transparency, read, "{written}");
         }
     }
 

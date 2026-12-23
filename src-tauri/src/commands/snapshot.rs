@@ -42,6 +42,7 @@ pub struct RunningAccount {
     /// Only for `Failed`.
     pub message: Option<String>,
     pub since_ms: u64,
+    pub hidden: bool,
 }
 
 /// The names of games that run but aren't saved, by place id. None while a name
@@ -72,6 +73,7 @@ impl RunningAccount {
             phase: running.phase,
             message,
             since_ms: running.since_ms,
+            hidden: running.hidden,
         }
     }
 }
@@ -79,7 +81,7 @@ impl RunningAccount {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Style, Theme};
+    use crate::model::{Style, Theme, Windows};
     use serde_json::{Value, json};
 
     fn account(user_id: u64, display_name: &str) -> Account {
@@ -99,6 +101,7 @@ mod tests {
             game_id: game.map(|number| format!("0a1b2c3d-4e5f-6789-abcd-{number:012}")),
             phase,
             since_ms: 1_766_500_000_000 + user_id - 1,
+            hidden: user_id != 1,
         }
     }
 
@@ -134,6 +137,9 @@ mod tests {
                 players_open: false,
                 selected: vec![1, 2],
                 last_place: Some(1818),
+                windows: Windows::OnlyMain,
+                transparency: 40,
+                rejoin: true,
                 ..Settings::default()
             },
             told_of_tray: true,
@@ -186,6 +192,7 @@ mod tests {
             style: Style::Plain,
             same_server: false,
             use_fishstrap: false,
+            windows: Windows::ShowAll,
             ..Settings::default()
         };
         let ours = [full(), empty(Settings::default()), empty(light)].map(|state| {

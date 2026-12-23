@@ -14,11 +14,12 @@ use tokio::sync::{Notify, OwnedMutexGuard, mpsc, oneshot, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, sleep, timeout_at};
 
-use super::{Notice, Notices, PlayError, Route, Started, Starter, now_ms};
+use super::{Action, Notice, Notices, PlayError, Route, Started, Starter, now_ms};
 use crate::link::launch_link;
 use crate::log_reader::{LogEvent, find_log, follow};
 use crate::model::Secret;
 use crate::processes::{self, Opened, StartError};
+use crate::quiet;
 use crate::requests::Requests;
 use crate::storage::{Store, with_retries};
 use crate::web::{Web, WebError};
@@ -56,6 +57,11 @@ pub trait System: Send + Sync {
     /// All clients, oldest first. None if Windows can't tell.
     fn clients(&self) -> impl Future<Output = Option<Vec<u32>>> + Send;
     fn installer_runs(&self) -> impl Future<Output = Option<bool>> + Send;
+    fn act(&self, pid: u32, action: Action) -> impl Future<Output = ()> + Send;
+    /// Those of the clients that have a visible window.
+    fn visible(&self, pids: Vec<u32>) -> impl Future<Output = Vec<u32>> + Send;
+    /// See `Starter::show_leftovers`.
+    fn show_leftovers(&self);
 }
 
 pub struct Windows {
@@ -89,6 +95,28 @@ impl System for Windows {
 
     async fn installer_runs(&self) -> Option<bool> {
         processes::installer_runs().await
+    }
+
+    async fn act(&self, pid: u32, action: Action) {
+        let act = move || {
+            if let Some(client) = quiet::Client::open(pid) {
+                match action {
+                    Action::Hide => client.hide(),
+                    Action::Show => client.show(),
+                    Action::Trim { above } => client.trim(above),
+                }
+            }
+        };
+        let _ = spawn_blocking(act).await;
+    }
+
+    async fn visible(&self, pids: Vec<u32>) -> Vec<u32> {
+        let look = spawn_blocking(move || quiet::with_visible_window(&pids));
+        look.await.unwrap_or_default()
+    }
+
+    fn show_leftovers(&self) {
+        quiet::show_leftovers();
     }
 }
 
@@ -263,11 +291,38 @@ impl<W: System + 'static> Starter for RobloxStarter<W> {
     async fn close(&self, handle: u64) {
         self.inner.close(handle).await;
     }
+
+    async fn act(&self, handle: u64, action: Action) {
+        for (_, pid) in self.inner.pids(&[handle]) {
+            self.inner.system.act(pid, action).await;
+        }
+    }
+
+    async fn visible(&self, handles: &[u64]) -> Vec<u64> {
+        let clients = self.inner.pids(handles);
+        let pids = clients.iter().map(|&(_, pid)| pid).collect();
+        let visible = self.inner.system.visible(pids).await;
+        let clients = clients.into_iter();
+        let clients = clients.filter(|(_, pid)| visible.contains(pid));
+        clients.map(|(handle, _)| handle).collect()
+    }
+
+    fn show_leftovers(&self) {
+        self.inner.system.show_leftovers();
+    }
 }
 
 impl<W> Inner<W> {
     fn clients(&self) -> MutexGuard<'_, HashMap<u64, Client>> {
         self.clients.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Those of the clients that are open, each with its process id.
+    fn pids(&self, handles: &[u64]) -> Vec<(u64, u32)> {
+        let clients = self.clients();
+        let open = handles.iter();
+        open.filter_map(|handle| Some((*handle, clients.get(handle)?.pid?)))
+            .collect()
     }
 
     /// Notes that a client may still come that nobody waits for anymore.
@@ -700,6 +755,9 @@ mod tests {
         sent_to: Vec<Option<String>>,
         opening: bool,
         closed: Vec<u32>,
+        /// What each client was told.
+        acts: Vec<(u32, Action)>,
+        shows_leftovers: usize,
     }
 
     impl Fake {
@@ -798,6 +856,21 @@ mod tests {
         async fn installer_runs(&self) -> Option<bool> {
             Some(self.world().installer_runs)
         }
+
+        async fn act(&self, pid: u32, action: Action) {
+            self.world().acts.push((pid, action));
+        }
+
+        /// All of them.
+        async fn visible(&self, pids: Vec<u32>) -> Vec<u32> {
+            let world = self.world();
+            assert!(pids.iter().all(|pid| world.clients.contains(pid)));
+            pids
+        }
+
+        fn show_leftovers(&self) {
+            self.world().shows_leftovers += 1;
+        }
     }
 
     /// A starter, with a client of the person's own open already.
@@ -821,6 +894,8 @@ mod tests {
             sent_to: Vec::new(),
             opening: false,
             closed: Vec::new(),
+            acts: Vec::new(),
+            shows_leftovers: 0,
         };
         let fake = Fake(Arc::new((Mutex::new(world), dir)));
         (
@@ -1077,6 +1152,29 @@ mod tests {
             started.ended.await.unwrap().unwrap();
             assert_eq!(fake.world().clients, [1]);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_an_update_the_new_client_is_hidden() {
+        let (starter, fake) = starter(true);
+        let started = start_outdated(&starter, &fake).await;
+        let handles = [started.handle, started.handle + 1];
+        sleep(SECOND).await;
+        // There is none now, and the other one never existed.
+        for handle in handles {
+            starter.act(handle, Action::Hide).await;
+        }
+        assert!(starter.visible(&handles).await.is_empty());
+        assert_eq!(fake.world().acts, []);
+
+        fake.world().installer_runs = false;
+        sleep(15 * SECOND).await;
+        starter.act(started.handle, Action::Hide).await;
+
+        assert_eq!(fake.world().acts, [(3, Action::Hide)]);
+        assert_eq!(starter.visible(&handles).await, [started.handle]);
+        starter.show_leftovers();
+        assert_eq!(fake.world().shows_leftovers, 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1681,6 +1779,14 @@ mod tests {
         async fn installer_runs(&self) -> Option<bool> {
             None
         }
+
+        async fn act(&self, _: u32, _: Action) {}
+
+        async fn visible(&self, _: Vec<u32>) -> Vec<u32> {
+            Vec::new()
+        }
+
+        fn show_leftovers(&self) {}
     }
 
     #[tokio::test]

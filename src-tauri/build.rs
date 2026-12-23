@@ -7,12 +7,14 @@ const COMMANDS: &[&str] = &[
     "window_ready",
     "add_account",
     "remove_account",
+    "order_accounts",
     "add_game",
     "remove_game",
     "save_settings",
     "set_autostart",
     "play",
     "close_running",
+    "set_hidden",
 ];
 
 fn main() {

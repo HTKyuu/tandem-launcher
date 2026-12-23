@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::{Instant, sleep_until, timeout_at};
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::link::Target;
 use crate::log_reader::LogEvent;
@@ -19,6 +19,22 @@ const GAME_ID_WITHIN: Duration = Duration::from_secs(60);
 /// How long an account has to begin to join once its Roblox is open, and then
 /// to arrive.
 const JOIN_WITHIN: Duration = Duration::from_secs(60);
+
+/// How often hidden clients are looked at, because Roblox opens windows by
+/// itself. It does that mostly until it has been in the game for a while.
+const LOOK_EVERY: Duration = Duration::from_secs(2);
+const LOOK_EVERY_EARLY: Duration = Duration::from_millis(250);
+const EARLY: Duration = Duration::from_secs(30);
+/// How long a client has to hide its window before it is told again. One that
+/// hangs only collects what it is told.
+const HIDE_WITHIN: Duration = Duration::from_secs(1);
+/// A game that loads needs its memory, and lets go of most of it afterwards.
+const TRIM_AFTER_JOINING: Duration = Duration::from_secs(15);
+const TRIM_EVERY: Duration = Duration::from_secs(60);
+/// From the second time on. So many bytes are fine.
+const TRIM_ABOVE: u64 = 500 * 1024 * 1024;
+/// How long quitting waits for the windows to be shown.
+const SHOW_WITHIN: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +61,8 @@ pub struct Running {
     /// Unix time at which its Roblox was started, or until then at which the
     /// account was accepted.
     pub since_ms: u64,
+    /// Whether its window is to be hidden, also while it isn't open yet.
+    pub hidden: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,7 +107,18 @@ pub struct Started {
 /// Tells where to go right now. None if that isn't known yet.
 pub type Route = Arc<dyn Fn() -> Option<Target> + Send + Sync>;
 
-/// Opens and closes Roblox.
+/// What can be done with an open client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Hides them and slows the client down.
+    Hide,
+    /// Undoes that and brings its window to the front.
+    Show,
+    /// Frees unused memory if the client has more than so many bytes in RAM.
+    Trim { above: u64 },
+}
+
+/// Opens and closes Roblox, and hides it.
 pub trait Starter: Send + Sync {
     /// Opens Roblox for the account. Asks the `route` right before that, and
     /// again if an update makes it open once more. None if the route didn't
@@ -105,6 +134,17 @@ pub trait Starter: Send + Sync {
 
     /// Closes a client by the `handle` in its `Started`.
     fn close(&self, handle: u64) -> impl Future<Output = ()> + Send;
+
+    /// Does nothing while an update replaces the client.
+    fn act(&self, handle: u64, action: Action) -> impl Future<Output = ()> + Send;
+
+    /// Those of the clients that have a visible window. Can still name one for a
+    /// moment after `Hide`, and as long as it hangs.
+    fn visible(&self, handles: &[u64]) -> impl Future<Output = Vec<u64>> + Send;
+
+    /// Brings back what a launcher hid that didn't end normally. Blocks for a
+    /// moment.
+    fn show_leftovers(&self);
 }
 
 pub struct Sessions<S> {
@@ -141,9 +181,67 @@ struct Entry {
     sent_to: Option<String>,
     /// How long others wait for its game id.
     wait_until: Instant,
+    window: Window,
+}
+
+/// What `watch_windows` knows about the windows of a client. A new client after
+/// an update begins with a new one.
+#[derive(Default)]
+struct Window {
+    /// It was told to hide, and not to show since.
+    hidden: bool,
+    /// Whether one was visible at the last look. None if nobody has looked since
+    /// it is to be hidden.
+    visible: Option<bool>,
+    /// When it was told to hide, until it has done so.
+    told_at: Option<Instant>,
+    /// When it got into a game the last time.
+    joined_at: Option<Instant>,
+    trimmed_at: Option<Instant>,
+}
+
+impl Window {
+    fn is_early(&self) -> bool {
+        self.joined_at.is_none_or(|at| at.elapsed() < EARLY)
+    }
+
+    fn has_to_hide(&self) -> bool {
+        self.visible == Some(true) && self.told_at.is_none_or(|at| at.elapsed() >= HIDE_WITHIN)
+    }
+
+    /// The next `Trim` if it is time for it.
+    fn trim(&self) -> Option<Action> {
+        let joined_at = self.joined_at?;
+        match self.trimmed_at {
+            None => {
+                (joined_at.elapsed() >= TRIM_AFTER_JOINING).then_some(Action::Trim { above: 0 })
+            }
+            Some(at) => (at.elapsed() >= TRIM_EVERY).then_some(Action::Trim { above: TRIM_ABOVE }),
+        }
+    }
+}
+
+/// What `watch_windows` does next.
+enum Step {
+    Act {
+        run: u64,
+        handle: u64,
+        action: Action,
+    },
+    /// Find out which of these clients have a visible window.
+    Look(Vec<u64>),
+    /// Nothing until then, or until something changes.
+    Wait(Option<Instant>),
 }
 
 impl Entry {
+    /// Whether its window may be hidden now. Only this decides from when on:
+    /// from the first window. With `self.window.joined_at.is_some()` it would be
+    /// once it is in the game.
+    fn may_hide(&self) -> bool {
+        self.running.hidden && self.handle.is_some() && !self.closing && !self.updating
+    }
+
     /// The game id if it is in this place or on its way there.
     fn server_in(&self, place_id: u64) -> Option<&String> {
         match self.running.phase {
@@ -161,6 +259,7 @@ impl Entry {
 
     fn set_updating(&mut self, updating: bool) {
         self.updating = updating;
+        self.window = Window::default();
         if updating {
             self.running.phase = Phase::Starting;
             self.running.game_id = None;
@@ -212,7 +311,10 @@ impl<S> Drop for Unstarted<'_, S> {
 }
 
 impl<S: Starter + 'static> Sessions<S> {
+    /// Also shows what an earlier launcher left hidden. So make only one, and
+    /// not in a second start of the app.
     pub fn new(starter: S) -> Sessions<S> {
+        starter.show_leftovers();
         Sessions {
             inner: Arc::new(Inner {
                 starter,
@@ -228,16 +330,17 @@ impl<S: Starter + 'static> Sessions<S> {
     /// Starts the accounts one after another, without a place only the Roblox
     /// app. Returns when each one is open or failed. If one doesn't open in
     /// time, the rest fails too: its Roblox could still come and be taken for
-    /// theirs.
+    /// theirs. The windows of all but those in `shown` are hidden.
     pub async fn play(
         &self,
         users: &[u64],
         place_id: Option<u64>,
         same_server: bool,
+        shown: &[u64],
         notices: Notices,
     ) {
         let inner = &self.inner;
-        let (accepted, refused) = inner.accept(users, place_id);
+        let (accepted, refused) = inner.accept(users, place_id, shown);
         // Sending fails only if nobody listens, here and below.
         let tell = |notice| {
             let _ = notices.send(notice);
@@ -321,6 +424,41 @@ impl<S: Starter + 'static> Sessions<S> {
         }
     }
 
+    /// Hides the windows of these accounts or shows them again. `watch_windows`
+    /// does it, also for a client that isn't open yet.
+    pub fn set_hidden(&self, users: &[u64], hidden: bool) {
+        self.inner.change(|entries| {
+            for entry in entries {
+                let running = &mut entry.running;
+                if running.hidden != hidden && users.contains(&running.user_id) {
+                    running.hidden = hidden;
+                    (entry.window.visible, entry.window.told_at) = (None, None);
+                }
+            }
+        });
+    }
+
+    /// Shows every hidden window and returns once that is done, because the app
+    /// quits. Needs `watch_windows`, and gives up after 5 seconds.
+    pub async fn show_hidden(&self) {
+        let inner = &self.inner;
+        let mut changes = self.changes();
+        inner.change(|entries| {
+            for entry in entries {
+                entry.running.hidden = false;
+            }
+        });
+        let all_shown = |_: &u64| !inner.entries().iter().any(|entry| entry.window.hidden);
+        let _ = timeout(SHOW_WITHIN, changes.wait_for(all_shown)).await;
+    }
+
+    /// Hides and shows the windows. Never ends. One loop does it for all
+    /// clients, so what they are told can't overtake each other.
+    pub fn watch_windows(&self) -> impl Future<Output = ()> + Send + 'static {
+        let inner = self.inner.clone();
+        async move { inner.watch_windows().await }
+    }
+
     /// Changes whenever `running` does.
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.inner.changes.subscribe()
@@ -344,7 +482,12 @@ impl<S> Inner<S> {
 
     /// Lists the accounts as starting. Returns their runs and user ids, and
     /// notices for those that are listed already.
-    fn accept(&self, users: &[u64], place_id: Option<u64>) -> (Vec<(u64, u64)>, Vec<Notice>) {
+    fn accept(
+        &self,
+        users: &[u64],
+        place_id: Option<u64>,
+        shown: &[u64],
+    ) -> (Vec<(u64, u64)>, Vec<Notice>) {
         let (mut accepted, mut notices) = (Vec::new(), Vec::new());
         self.change(|entries| {
             for &user_id in users {
@@ -365,12 +508,14 @@ impl<S> Inner<S> {
                         game_id: None,
                         phase: Phase::Starting,
                         since_ms: now_ms(),
+                        hidden: !shown.contains(&user_id),
                     },
                     handle: None,
                     closing: false,
                     updating: false,
                     sent_to: None,
                     wait_until: Instant::now(),
+                    window: Window::default(),
                 });
             }
         });
@@ -393,6 +538,74 @@ impl<S> Inner<S> {
         let mut changes = self.changes.subscribe();
         // Can't fail, the sender is in `self`.
         let _ = changes.wait_for(|_| self.is_gone(run)).await;
+    }
+
+    /// `looked_at` is when `Look` was done the last time.
+    fn next_step(&self, looked_at: Option<Instant>) -> Step {
+        let now = Instant::now();
+        let mut entries = self.entries();
+        let act = |run, handle, action| Step::Act {
+            run,
+            handle,
+            action,
+        };
+        // First, because the person waits for it. Also one that is being closed,
+        // in case the app quits before it is.
+        let mut opened = entries.iter().filter_map(|e| Some((e, e.handle?)));
+        if let Some((entry, handle)) =
+            opened.find(|(entry, _)| entry.window.hidden && !entry.running.hidden)
+        {
+            return act(entry.run, handle, Action::Show);
+        }
+        let mut hidden: Vec<(&mut Entry, u64)> = entries
+            .iter_mut()
+            .filter(|entry| entry.may_hide())
+            .filter_map(|entry| entry.handle.map(|handle| (entry, handle)))
+            .collect();
+        for (entry, handle) in &mut hidden {
+            if entry.window.has_to_hide() {
+                entry.window.hidden = true;
+                entry.window.told_at = Some(now);
+                return act(entry.run, *handle, Action::Hide);
+            }
+        }
+        if hidden.is_empty() {
+            return Step::Wait(None);
+        }
+        // One look covers them all, so they share the time of the next one.
+        let every = if hidden.iter().any(|(entry, _)| entry.window.is_early()) {
+            LOOK_EVERY_EARLY
+        } else {
+            LOOK_EVERY
+        };
+        let never_looked = hidden
+            .iter()
+            .any(|(entry, _)| entry.window.visible.is_none());
+        let look_at = looked_at.map_or(now, |at| at + every);
+        if never_looked || look_at <= now {
+            return Step::Look(hidden.iter().map(|&(_, handle)| handle).collect());
+        }
+        for (entry, handle) in &mut hidden {
+            if let Some(trim) = entry.window.trim() {
+                entry.window.trimmed_at = Some(now);
+                return act(entry.run, *handle, trim);
+            }
+        }
+        Step::Wait(Some(look_at))
+    }
+
+    /// Notes which of the clients that were looked at had a visible window.
+    fn looked(&self, handles: &[u64], visible: &[u64]) {
+        for entry in self.entries().iter_mut() {
+            let Some(handle) = entry.handle.filter(|handle| handles.contains(handle)) else {
+                continue;
+            };
+            let is_visible = visible.contains(&handle);
+            entry.window.visible = Some(is_visible);
+            if !is_visible {
+                entry.window.told_at = None;
+            }
+        }
     }
 
     /// Where the account goes now: to the server another one of its group is in
@@ -468,6 +681,38 @@ fn server_for(
 }
 
 impl<S: Starter + 'static> Inner<S> {
+    /// Takes one step at a time, each chosen from how things are then.
+    async fn watch_windows(&self) {
+        let mut changes = self.changes.subscribe();
+        let mut looked_at = None;
+        loop {
+            changes.mark_unchanged();
+            match self.next_step(looked_at) {
+                Step::Act {
+                    run,
+                    handle,
+                    action,
+                } => {
+                    self.starter.act(handle, action).await;
+                    if action == Action::Show {
+                        self.update(run, |entry| entry.window.hidden = false);
+                    }
+                }
+                Step::Look(handles) => {
+                    let visible = self.starter.visible(&handles).await;
+                    self.looked(&handles, &visible);
+                    looked_at = Some(Instant::now());
+                }
+                Step::Wait(Some(until)) => {
+                    let _ = timeout_at(until, changes.changed()).await;
+                }
+                Step::Wait(None) => {
+                    let _ = changes.changed().await;
+                }
+            }
+        }
+    }
+
     /// Starts the account as soon as it is known where to.
     async fn start(
         self: &Arc<Self>,
@@ -560,7 +805,12 @@ impl<S: Starter + 'static> Inner<S> {
                         LogEvent::Joining { .. } => join_until = Some(Instant::now() + JOIN_WITHIN),
                         LogEvent::Joined | LogEvent::Left => join_until = None,
                     }
-                    self.update(run, |entry| hear(&mut entry.running, &mut server, event));
+                    self.update(run, |entry| {
+                        if event == LogEvent::Joined {
+                            entry.window.joined_at = Some(Instant::now());
+                        }
+                        hear(&mut entry.running, &mut server, event);
+                    });
                 }
                 // After the events, which are still about the ended client.
                 Ok(()) = updating.changed() => {
@@ -646,7 +896,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use tokio::task::JoinHandle;
     use tokio::time::sleep;
@@ -678,7 +928,7 @@ mod tests {
             same_server: bool,
         ) -> Vec<Notice> {
             let (sender, mut notices) = mpsc::unbounded_channel();
-            self.play(users, place_id, same_server, sender).await;
+            self.play(users, place_id, same_server, users, sender).await;
             all(&mut notices)
         }
     }
@@ -702,6 +952,17 @@ mod tests {
         /// The clients by handle, which is the user id plus 100.
         clients: HashMap<u64, Client>,
         closed: Vec<u64>,
+        /// The clients that have a visible window.
+        visible: HashSet<u64>,
+        /// They don't do what they are told.
+        hang: bool,
+        /// How long it takes to tell them.
+        act_takes: Duration,
+        /// What the clients were told, and after how many milliseconds.
+        acts: Vec<(u64, Action, u128)>,
+        /// The clients that were looked at, and after how many milliseconds.
+        looks: Vec<(Vec<u64>, u128)>,
+        shows_leftovers: usize,
     }
 
     struct Client {
@@ -751,6 +1012,28 @@ mod tests {
             starts
                 .map(|(user_id, target, _)| (*user_id, target.game_id.clone()))
                 .collect()
+        }
+
+        /// Roblox opens a window by itself.
+        fn open_window(&self, user_id: u64) {
+            self.state().visible.insert(handle(user_id));
+        }
+
+        /// What the clients were told since the last call.
+        fn told(&self) -> Vec<(u64, Action)> {
+            let acts = std::mem::take(&mut self.state().acts);
+            let acts = acts.into_iter();
+            acts.map(|(handle, action, _)| (handle - 100, action))
+                .collect()
+        }
+
+        /// How long after each other the clients were looked at while the time
+        /// went by.
+        async fn looks_during(&self, time: Duration) -> Vec<u128> {
+            self.state().looks.clear();
+            sleep(time).await;
+            let looks: Vec<u128> = self.state().looks.iter().map(|look| look.1).collect();
+            looks.windows(2).map(|two| two[1] - two[0]).collect()
         }
 
         fn times(&self) -> Vec<u64> {
@@ -819,6 +1102,40 @@ mod tests {
             state.closed.push(handle);
             state.clients.remove(&handle);
         }
+
+        async fn act(&self, handle: u64, action: Action) {
+            let takes = self.state().act_takes;
+            sleep(takes).await;
+            let mut state = self.state();
+            let at = state.began.elapsed().as_millis();
+            state.acts.push((handle, action, at));
+            if state.hang {
+                return;
+            }
+            match action {
+                Action::Hide => {
+                    state.visible.remove(&handle);
+                }
+                Action::Show => {
+                    state.visible.insert(handle);
+                }
+                Action::Trim { .. } => {}
+            }
+        }
+
+        async fn visible(&self, handles: &[u64]) -> Vec<u64> {
+            let mut state = self.state();
+            let at = state.began.elapsed().as_millis();
+            state.looks.push((handles.to_vec(), at));
+            let visible = handles
+                .iter()
+                .filter(|handle| state.visible.contains(handle));
+            visible.copied().collect()
+        }
+
+        fn show_leftovers(&self) {
+            self.state().shows_leftovers += 1;
+        }
     }
 
     /// Accounts whose log tells the game id this long after Roblox opened.
@@ -831,6 +1148,12 @@ mod tests {
             joins_after,
             clients: HashMap::new(),
             closed: Vec::new(),
+            visible: HashSet::new(),
+            hang: false,
+            act_takes: Duration::ZERO,
+            acts: Vec::new(),
+            looks: Vec::new(),
+            shows_leftovers: 0,
         })));
         (Arc::new(Sessions::new(fake.clone())), fake)
     }
@@ -946,7 +1269,11 @@ mod tests {
         let playing = {
             let sessions = sessions.clone();
             let users = [9, 1, 2, 3, 4];
-            tokio::spawn(async move { sessions.play(&users, Some(PLACE), true, sender).await })
+            tokio::spawn(async move {
+                sessions
+                    .play(&users, Some(PLACE), true, &users, sender)
+                    .await
+            })
         };
 
         sleep(SECOND).await;
@@ -988,7 +1315,7 @@ mod tests {
     async fn a_client_that_does_not_come_back_is_told_later() {
         let (sessions, fake) = sessions(None);
         let (sender, mut notices) = mpsc::unbounded_channel();
-        sessions.play(&[1, 2, 3], None, false, sender).await;
+        sessions.play(&[1, 2, 3], None, false, &[], sender).await;
         assert_eq!(all(&mut notices), []);
 
         fake.end(1, Err(PlayError::LoginExpired)).await;
@@ -1402,5 +1729,292 @@ mod tests {
         assert_eq!(playing.await.unwrap(), []);
         assert_eq!(fake.state().began.elapsed().as_secs(), 10);
         assert_eq!(fake.targets(), [(1, None)]);
+    }
+
+    const TRIM: Action = Action::Trim { above: 0 };
+    const TRIM_AGAIN: Action = Action::Trim {
+        above: 500 * 1024 * 1024,
+    };
+
+    /// These accounts, open and hidden, but without a window yet.
+    async fn hidden(users: &[u64]) -> (Arc<Sessions<Fake>>, Fake) {
+        let (sessions, fake) = sessions(None);
+        tokio::spawn(sessions.watch_windows());
+        let nobody = mpsc::unbounded_channel().0;
+        sessions.play(users, Some(PLACE), false, &[], nobody).await;
+        (sessions, fake)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_shows_leftovers() {
+        let (_sessions, fake) = sessions(None);
+
+        // Before there is anything that could start an account.
+        assert_eq!(fake.state().shows_leftovers, 1);
+        assert_eq!(fake.targets(), []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_those_not_shown_are_hidden() {
+        let (sessions, fake) = sessions(None);
+        tokio::spawn(sessions.watch_windows());
+        let nobody = mpsc::unbounded_channel().0;
+        let playing = sessions.play(&[1, 2, 3], Some(PLACE), false, &[2], nobody);
+        let check = async {
+            // Known from the beginning, long before the last one is open.
+            sleep(Duration::from_millis(1)).await;
+            let running = sessions.running().into_iter();
+            running.map(|running| running.hidden).collect::<Vec<_>>()
+        };
+        let ((), hidden) = tokio::join!(playing, check);
+        assert_eq!(hidden, [true, false, true]);
+
+        for user_id in [1, 2, 3] {
+            fake.open_window(user_id);
+        }
+        sleep(SECOND).await;
+
+        assert_eq!(fake.told(), [(1, Action::Hide), (3, Action::Hide)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_window_that_comes_back_is_hidden_again() {
+        let quick = Duration::from_millis(250);
+        let (sessions, fake) = hidden(&[1]).await;
+        // Without a window there is nothing to hide yet.
+        assert_eq!(fake.looks_during(10 * SECOND).await, [250; 39]);
+        assert_eq!(fake.told(), []);
+
+        // Also a second one right after the first.
+        for _ in 0..2 {
+            fake.open_window(1);
+            sleep(quick).await;
+            assert_eq!(fake.told(), [(1, Action::Hide)]);
+            sleep(quick).await;
+        }
+        fake.say(1, LogEvent::Joined).await;
+        sleep(29 * SECOND).await;
+        assert_eq!(fake.told(), [(1, TRIM)]);
+        fake.open_window(1);
+        sleep(quick).await;
+        assert_eq!(fake.told(), [(1, Action::Hide)]);
+
+        sleep(3 * SECOND).await;
+        assert_eq!(fake.looks_during(21 * SECOND).await, [2000; 9]);
+        fake.open_window(1);
+        sleep(2 * SECOND).await;
+        assert_eq!(fake.told(), [(1, Action::Hide)]);
+        assert!(one(&sessions).hidden);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn not_after_the_person_showed_it() {
+        let (sessions, fake) = hidden(&[1, 2]).await;
+        for user_id in [1, 2] {
+            fake.open_window(user_id);
+        }
+        sleep(SECOND).await;
+        fake.told();
+
+        sessions.set_hidden(&[1], false);
+        sleep(Duration::from_millis(1)).await;
+        assert_eq!(fake.told(), [(1, Action::Show)]);
+        assert!(!sessions.running()[0].hidden);
+
+        // Showing it once more would only make it flicker.
+        sessions.set_hidden(&[1], false);
+        fake.open_window(1);
+        fake.say(1, LogEvent::Joined).await;
+        sleep(5 * 60 * SECOND).await;
+        assert_eq!(fake.told(), []);
+
+        // Until the person hides it, and then at once.
+        sessions.set_hidden(&[1, 2], true);
+        sleep(Duration::from_millis(1)).await;
+        assert_eq!(fake.told(), [(1, Action::Hide), (1, TRIM)]);
+        assert!(sessions.running()[0].hidden);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_last_wish_counts_also_while_a_window_is_told() {
+        let (sessions, fake) = hidden(&[1]).await;
+        fake.state().act_takes = SECOND / 2;
+        fake.open_window(1);
+        let is_visible = || fake.state().visible.contains(&handle(1));
+
+        // Always while the one before is under way.
+        for hidden in [false, true, false] {
+            sleep(SECOND / 2).await;
+            sessions.set_hidden(&[1], hidden);
+        }
+        sleep(3 * SECOND).await;
+        assert!(is_visible());
+
+        sessions.set_hidden(&[1], true);
+        sleep(3 * SECOND).await;
+        assert!(!is_visible());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shown_before_it_opened_it_is_left_alone() {
+        let (sessions, fake) = sessions(None);
+        tokio::spawn(sessions.watch_windows());
+        let nobody = mpsc::unbounded_channel().0;
+        let playing = sessions.play(&[1], Some(PLACE), false, &[], nobody);
+        let show = async {
+            sleep(SECOND).await;
+            sessions.set_hidden(&[1], false);
+        };
+        tokio::join!(playing, show);
+        fake.open_window(1);
+
+        sleep(10 * SECOND).await;
+
+        assert_eq!(fake.told(), []);
+        assert!(!one(&sessions).hidden);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_hangs_is_told_only_once_a_second() {
+        let (sessions, fake) = hidden(&[1]).await;
+        fake.state().hang = true;
+        fake.open_window(1);
+
+        sleep(10 * SECOND).await;
+        let hides = fake.told();
+        assert!((9..=11).contains(&hides.len()), "{hides:?}");
+
+        // What the person wants still comes at once, and last.
+        sessions.set_hidden(&[1], false);
+        sleep(10 * SECOND).await;
+        assert_eq!(fake.told(), [(1, Action::Show)]);
+        sessions.set_hidden(&[1], true);
+        sleep(Duration::from_millis(1)).await;
+        assert_eq!(fake.told(), [(1, Action::Hide)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trimmed_once_in_the_game_and_again_above_500_mb_at_most_once_a_minute() {
+        let (sessions, fake) = hidden(&[1]).await;
+        fake.say(1, joining(&server_of(1), PLACE)).await;
+        sleep(20 * SECOND).await;
+        assert_eq!(fake.told(), []);
+
+        fake.say(1, LogEvent::Joined).await;
+        // It still needs most of its memory while the game loads.
+        sleep(14 * SECOND).await;
+        assert_eq!(fake.told(), []);
+        sleep(2 * SECOND).await;
+        assert_eq!(fake.told(), [(1, TRIM)]);
+        // A teleport doesn't start it over.
+        fake.say(1, joining(&server_of(2), OTHER_PLACE)).await;
+        fake.say(1, LogEvent::Joined).await;
+        sleep(58 * SECOND).await;
+        assert_eq!(fake.told(), []);
+        sleep(4 * SECOND).await;
+        assert_eq!(fake.told(), [(1, TRIM_AGAIN)]);
+        sleep(55 * SECOND).await;
+        assert_eq!(fake.told(), []);
+        sleep(7 * SECOND).await;
+        assert_eq!(fake.told(), [(1, TRIM_AGAIN)]);
+
+        // Never one that is shown.
+        sessions.set_hidden(&[1], false);
+        sleep(5 * 60 * SECOND).await;
+        assert_eq!(fake.told(), []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_update_keeps_it_hidden() {
+        let (sessions, fake) = hidden(&[1]).await;
+        fake.open_window(1);
+        fake.say(1, LogEvent::Joined).await;
+        sleep(16 * SECOND).await;
+        assert_eq!(fake.told(), [(1, Action::Hide), (1, TRIM)]);
+
+        // Nothing is looked at or told while there is no client.
+        fake.update(1, true).await;
+        assert!(one(&sessions).hidden);
+        assert_eq!(fake.looks_during(60 * SECOND).await, []);
+        fake.update(1, false).await;
+        fake.open_window(1);
+        sleep(SECOND).await;
+
+        assert!(one(&sessions).hidden);
+        assert_eq!(fake.told(), [(1, Action::Hide)]);
+        // The new one gets into the game later.
+        fake.say(1, LogEvent::Joined).await;
+        sleep(16 * SECOND).await;
+        assert_eq!(fake.told(), [(1, TRIM)]);
+
+        // One that was shown meanwhile stays shown, and nothing has to undo what
+        // the old one was told.
+        fake.update(1, true).await;
+        sessions.set_hidden(&[1], false);
+        fake.update(1, false).await;
+        fake.open_window(1);
+        sleep(10 * SECOND).await;
+        assert_eq!(fake.told(), []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quitting_shows_hidden_windows() {
+        let (sessions, fake) = hidden(&[1, 2, 3]).await;
+        for user_id in [1, 2] {
+            fake.open_window(user_id);
+        }
+        sleep(SECOND).await;
+        sessions.set_hidden(&[2], false);
+        sleep(SECOND).await;
+        fake.told();
+        let began = Instant::now();
+
+        sessions.show_hidden().await;
+
+        // 3 has no window yet, so nothing was done to it.
+        assert_eq!(fake.told(), [(1, Action::Show)]);
+        assert_eq!(began.elapsed(), Duration::ZERO);
+        fake.open_window(3);
+        sleep(10 * SECOND).await;
+        assert_eq!(fake.told(), []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quitting_shows_one_that_is_just_being_closed() {
+        let (sessions, fake) = hidden(&[1]).await;
+        fake.open_window(1);
+        sleep(SECOND).await;
+        fake.told();
+
+        // It takes a second, and the launcher may be gone before.
+        let quit = async {
+            sleep(SECOND / 2).await;
+            sessions.show_hidden().await;
+            fake.told()
+        };
+        let ((), told) = tokio::join!(sessions.close(1), quit);
+
+        assert_eq!(told, [(1, Action::Show)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_look_is_enough_for_all_clients() {
+        let everyone: Vec<u64> = (1..=50).collect();
+        let (sessions, fake) = hidden(&everyone).await;
+        for &user_id in &everyone {
+            fake.say(user_id, LogEvent::Joined).await;
+        }
+        sleep(40 * SECOND).await;
+
+        assert_eq!(fake.looks_during(21 * SECOND).await, [2000; 9]);
+        let handles: Vec<u64> = everyone.iter().map(|&id| handle(id)).collect();
+        for (looked_at, _) in &fake.state().looks {
+            assert_eq!(*looked_at, handles);
+        }
+
+        // And none at all while nobody is hidden.
+        sessions.set_hidden(&everyone, false);
+        sleep(SECOND).await;
+        assert_eq!(fake.looks_during(60 * SECOND).await, []);
     }
 }

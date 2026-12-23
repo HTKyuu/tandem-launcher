@@ -7,6 +7,7 @@ use crate::sessions::{Notice, PlayError};
 use crate::web::WebError;
 
 pub const NOT_A_PLACE: &str = "That's not a place ID or game link.";
+pub const NO_PLACE: &str = "Pick a game or paste a place ID first.";
 const NO_CONNECTION: &str = "No internet connection.";
 const ROBLOX_FAILED: &str = "Something went wrong at Roblox. Try again later.";
 pub const NOT_SAVED: &str = "Couldn't save your changes.";

@@ -21,6 +21,7 @@ const running = (userId: number): Running => ({
   phase: "inGame",
   message: null,
   sinceMs: 0,
+  hidden: false,
 });
 
 type Change = Partial<Omit<Snapshot, "settings">> & { settings?: Partial<Settings> };
@@ -57,6 +58,9 @@ beforeEach(async () => {
       playersOpen: true,
       selected: [1, 2],
       lastPlace: 1818,
+      windows: "hideAll",
+      transparency: 0,
+      rejoin: false,
     },
     autostart: false,
     fishstrapInstalled: true,

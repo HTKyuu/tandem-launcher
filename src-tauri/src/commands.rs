@@ -112,6 +112,7 @@ pub fn start(app: &AppHandle, lock: Lock) -> Result<(), Box<dyn Error>> {
             let _ = page.emit_to(MAIN, "notice", NoticeText { text });
         }
     });
+    spawn(launcher.watch_windows());
     let refreshed = launcher.clone();
     spawn(async move { refreshed.refresh().await });
 
@@ -191,6 +192,11 @@ pub async fn remove_account(app: AppHandle, user_id: u64) {
 }
 
 #[tauri::command]
+pub async fn order_accounts(app: AppHandle, user_ids: Vec<u64>) {
+    launcher(&app).order_accounts(user_ids).await;
+}
+
+#[tauri::command]
 pub async fn add_game(app: AppHandle, text: String) -> bool {
     launcher(&app).add_game(&text).await
 }
@@ -220,4 +226,9 @@ pub async fn play(app: AppHandle, user_ids: Vec<u64>, place_text: String) -> boo
 #[tauri::command]
 pub async fn close_running(app: AppHandle, user_id: u64) {
     launcher(&app).close_running(user_id).await;
+}
+
+#[tauri::command]
+pub async fn set_hidden(app: AppHandle, user_ids: Vec<u64>, hidden: bool) {
+    launcher(&app).set_hidden(&user_ids, hidden);
 }

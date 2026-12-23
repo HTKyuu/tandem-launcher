@@ -15,7 +15,7 @@ use super::snapshot::{Names, RunningAccount, SavedSettings, Snapshot};
 use crate::link::parse_place;
 use crate::lock::LockState;
 use crate::login::LoginError;
-use crate::model::{Account, Game, Saved, Secret, Settings};
+use crate::model::{Account, Game, Saved, Secret, Settings, Windows};
 use crate::requests::Requests;
 use crate::sessions::{Notice, PlayError, Sessions, Starter};
 use crate::storage::{Store, with_retries};
@@ -392,6 +392,37 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         self.check_again();
     }
 
+    /// Sorts the accounts like this. Those that aren't in it stay in their order
+    /// at the end.
+    pub async fn order_accounts(&self, users: Vec<u64>) {
+        let place = move |account: &Account| {
+            let place = users.iter().position(|&user_id| user_id == account.user_id);
+            place.unwrap_or(users.len())
+        };
+        // Keeps the order of those with the same place.
+        let sort = |saved: &mut Saved| saved.accounts.sort_by_key(place);
+        self.save(move |store| store.update(sort)).await;
+    }
+
+    /// Hides the windows of running accounts or shows them again. Not while the
+    /// app is quitting, which shows them all.
+    pub fn set_hidden(&self, users: &[u64], hidden: bool) {
+        if self.requests.is_closed() {
+            return;
+        }
+        self.sessions.set_hidden(users, hidden);
+    }
+
+    /// Shows every hidden window and returns once that is done.
+    pub async fn show_hidden(&self) {
+        self.sessions.show_hidden().await;
+    }
+
+    /// Hides and shows the windows. Never ends.
+    pub fn watch_windows(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.sessions.watch_windows()
+    }
+
     /// Starts the accounts. Returns once they are listed as running; the rest
     /// goes on by itself. False if the text wasn't accepted or Roblox was open
     /// before. The notice says why. Also false, without one, if the app is
@@ -405,7 +436,11 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
             return false;
         }
         let place_id = match parse_place(place_text) {
-            Ok(place_id) => place_id,
+            Ok(Some(place_id)) => place_id,
+            Ok(None) => {
+                self.tell(notices::NO_PLACE);
+                return false;
+            }
             Err(error) => {
                 self.tell(notices::of_place(error));
                 return false;
@@ -422,7 +457,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         self.save(move |store| {
             store.update(|saved| {
                 saved.settings.selected = selected;
-                saved.settings.last_place = place_id;
+                saved.settings.last_place = Some(place_id);
             })
         })
         .await;
@@ -431,9 +466,12 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         tokio::spawn(self.clone().tell_of_play(notices));
         let this = self.clone();
         let same_server = saved.settings.same_server;
+        let shown = shown(&saved, &users);
         let mut play = Box::pin(async move {
             let sessions = &this.sessions;
-            sessions.play(&users, place_id, same_server, sender).await;
+            sessions
+                .play(&users, Some(place_id), same_server, &shown, sender)
+                .await;
         });
         // The first step lists the accounts. The rest is a task of its own, so
         // that nothing breaks it off.
@@ -518,6 +556,15 @@ fn known(saved: &Saved, users: &[u64]) -> Vec<u64> {
     known
 }
 
+/// Those of the accounts whose windows aren't hidden when they start now.
+fn shown(saved: &Saved, users: &[u64]) -> Vec<u64> {
+    match saved.settings.windows {
+        Windows::HideAll => Vec::new(),
+        Windows::OnlyMain => saved.accounts.iter().take(1).map(|a| a.user_id).collect(),
+        Windows::ShowAll => users.to_vec(),
+    }
+}
+
 /// The account the notice is about.
 fn user_of(notice: Notice) -> Option<u64> {
     match notice {
@@ -584,7 +631,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use crate::log_reader::LogEvent;
-    use crate::sessions::{Notices, Phase, Route, Started};
+    use crate::sessions::{Action, Notices, Phase, Route, Started};
 
     const COOKIE: &str = "_|WARNING:-DO-NOT-SHARE-THIS.--fake-test-cookie-1234567890";
     const WHO: &str = "/v1/users/authenticated";
@@ -603,6 +650,10 @@ mod tests {
         /// The accounts that were started, and with which place.
         starts: Vec<(u64, Option<u64>)>,
         open: HashMap<u64, Client>,
+        /// The accounts whose clients were told to hide or show their windows.
+        acts: Vec<(u64, Action)>,
+        /// Those whose windows are hidden now.
+        hidden: HashSet<u64>,
     }
 
     struct Client {
@@ -651,6 +702,25 @@ mod tests {
         async fn close(&self, handle: u64) {
             locked(&self.0).open.remove(&handle);
         }
+
+        async fn act(&self, handle: u64, action: Action) {
+            let mut clients = locked(&self.0);
+            clients.acts.push((handle, action));
+            match action {
+                Action::Hide => clients.hidden.insert(handle),
+                Action::Show => clients.hidden.remove(&handle),
+                Action::Trim { .. } => false,
+            };
+        }
+
+        /// Each has a window until it is hidden.
+        async fn visible(&self, handles: &[u64]) -> Vec<u64> {
+            let hidden = &locked(&self.0).hidden;
+            let handles = handles.iter().copied();
+            handles.filter(|handle| !hidden.contains(handle)).collect()
+        }
+
+        fn show_leftovers(&self) {}
     }
 
     impl FakeRoblox {
@@ -712,6 +782,21 @@ mod tests {
             Test::with_web("http://127.0.0.1:9")
         }
 
+        /// One whose windows are really hidden.
+        fn watching() -> Test {
+            let test = Test::new();
+            tokio::spawn(test.launcher.watch_windows());
+            test
+        }
+
+        /// One whose accounts don't wait for each other.
+        fn any_server() -> Test {
+            let test = Test::new();
+            let any = |saved: &mut Saved| saved.settings.same_server = false;
+            test.launcher.store.update(any).unwrap();
+            test
+        }
+
         fn with_web(url: &str) -> Test {
             let folder = tempdir().unwrap();
             let store = Store::open(folder.path());
@@ -767,6 +852,32 @@ mod tests {
         fn listed(&self) -> Vec<u64> {
             let running = self.launcher.sessions.running();
             running.iter().map(|running| running.user_id).collect()
+        }
+
+        /// Changes the settings the way the page does.
+        async fn set(&self, change: impl Fn(&mut Settings)) {
+            let mut settings = self.saved().settings;
+            change(&mut settings);
+            self.launcher.save_settings(settings).await;
+        }
+
+        /// Starts the accounts, and gives those whose windows were hidden.
+        async fn hidden_after_play(&self, users: &[u64]) -> Vec<u64> {
+            self.set(|settings| settings.same_server = false).await;
+            assert!(self.launcher.play(users, "1818").await);
+            sleep((users.len() as u32 + 1) * OPENING).await;
+            let running = self.launcher.sessions.running().into_iter();
+            let hidden = running.filter(|r| r.hidden && users.contains(&r.user_id));
+            let hidden: Vec<u64> = hidden.map(|running| running.user_id).collect();
+            let acts = std::mem::take(&mut locked(&self.roblox.0).acts);
+            assert_eq!(
+                acts,
+                hidden
+                    .iter()
+                    .map(|&id| (id, Action::Hide))
+                    .collect::<Vec<_>>()
+            );
+            hidden
         }
 
         fn block_writes(&self) {
@@ -880,7 +991,7 @@ mod tests {
         let mut test = Test::new();
         test.log_in(1, COOKIE);
         // It counts from the moment `play` returns, before Roblox is open.
-        test.launcher.play(&[1], "").await;
+        test.launcher.play(&[1], "1818").await;
 
         test.launcher.remove_account(1).await;
 
@@ -912,17 +1023,121 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn without_a_text_only_roblox_opens() {
+    async fn play_without_a_place_starts_nothing() {
         let mut test = Test::new();
-        let place = |saved: &mut Saved| saved.settings.last_place = Some(1);
+        let place = |saved: &mut Saved| saved.settings.last_place = Some(1818);
         test.launcher.store.update(place).unwrap();
+        let before = test.saved();
 
-        test.launcher.play(&[1], "  ").await;
+        for text in ["", "  "] {
+            assert!(!test.launcher.play(&[1], text).await);
+            assert_eq!(test.told(), ["Pick a game or paste a place ID first."]);
+        }
+
         sleep(2 * OPENING).await;
+        assert!(test.starts().is_empty());
+        assert!(test.listed().is_empty());
+        assert_eq!(test.saved(), before);
+    }
 
-        assert_eq!(test.starts(), [(1, None)]);
-        assert_eq!(test.saved().settings.last_place, None);
+    #[tokio::test(start_paused = true)]
+    async fn hide_all_hides_everyone() {
+        let test = Test::watching();
+        // It is what a new person has.
+        assert_eq!(test.saved().settings.windows, Windows::HideAll);
+
+        assert_eq!(test.hidden_after_play(&[1, 2, 3]).await, [1, 2, 3]);
+        let snapshot = test.launcher.snapshot().await.unwrap();
+        assert!(snapshot.running.iter().all(|running| running.hidden));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_main_shows_only_the_first_place() {
+        // The order of the accounts counts, not that of the start.
+        let test = Test::watching();
+        test.set(|settings| settings.windows = Windows::OnlyMain)
+            .await;
+        test.launcher.order_accounts(vec![2, 1, 3]).await;
+        assert_eq!(test.hidden_after_play(&[3, 1, 2]).await, [3, 1]);
+
+        // The main account isn't part of this start.
+        let test = Test::watching();
+        test.set(|settings| settings.windows = Windows::OnlyMain)
+            .await;
+        assert_eq!(test.hidden_after_play(&[2, 3]).await, [2, 3]);
+        assert!(test.hidden_after_play(&[1]).await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn show_all_hides_nobody() {
+        let test = Test::watching();
+        test.set(|settings| settings.windows = Windows::ShowAll)
+            .await;
+
+        assert!(test.hidden_after_play(&[1, 2, 3]).await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_setting_counts_only_for_later_starts() {
+        let test = Test::watching();
+        assert_eq!(test.hidden_after_play(&[1]).await, [1]);
+
+        test.set(|settings| settings.windows = Windows::ShowAll)
+            .await;
+        sleep(OPENING).await;
+        assert!(test.launcher.sessions.running()[0].hidden);
+        assert!(test.hidden_after_play(&[2]).await.is_empty());
+
+        test.set(|settings| settings.windows = Windows::HideAll)
+            .await;
+        sleep(OPENING).await;
+        assert!(!test.launcher.sessions.running()[1].hidden);
+        assert_eq!(locked(&test.roblox.0).acts, []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_person_shows_and_hides_windows() {
+        let test = Test::watching();
+        test.hidden_after_play(&[1, 2]).await;
+        let acts = || std::mem::take(&mut locked(&test.roblox.0).acts);
+
+        test.launcher.set_hidden(&[2, 99], false);
+        sleep(Duration::from_millis(1)).await;
+        assert_eq!(acts(), [(2, Action::Show)]);
+        test.launcher.set_hidden(&[2], true);
+        sleep(Duration::from_millis(1)).await;
+        assert_eq!(acts(), [(2, Action::Hide)]);
+
+        test.launcher.requests.close();
+        test.launcher.show_hidden().await;
+        assert_eq!(acts(), [(1, Action::Show), (2, Action::Show)]);
+        // The page may still ask while the app quits.
+        test.launcher.set_hidden(&[1], true);
+        sleep(OPENING).await;
+        assert_eq!(acts(), []);
+    }
+
+    #[tokio::test]
+    async fn ordering_accounts_is_saved() {
+        let mut test = Test::new();
+        let order = |test: &Test| -> Vec<u64> {
+            let accounts = Store::open(test.folder.path()).saved().accounts;
+            accounts.iter().map(|account| account.user_id).collect()
+        };
+
+        test.launcher.order_accounts(vec![3, 1, 2]).await;
+        assert_eq!(order(&test), [3, 1, 2]);
+        // Unknown ones don't matter, and missing ones stay in their order.
+        test.launcher.order_accounts(vec![99, 2, 2]).await;
+        assert_eq!(order(&test), [2, 3, 1]);
+        let snapshot = test.launcher.snapshot().await.unwrap();
+        assert_eq!(snapshot.accounts, [account(2), account(3), account(1)]);
         assert!(test.told().is_empty());
+
+        test.block_writes();
+        test.launcher.order_accounts(vec![1]).await;
+        assert_eq!(order(&test), [2, 3, 1]);
+        assert_eq!(test.told(), ["Couldn't save your changes."]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -956,16 +1171,16 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_running_account_is_told_at_once() {
-        let mut test = Test::new();
-        test.launcher.play(&[1], "").await;
+        let mut test = Test::any_server();
+        test.launcher.play(&[1], "1818").await;
 
-        test.launcher.play(&[1, 2], "").await;
+        test.launcher.play(&[1, 2], "1818").await;
         sleep(Duration::from_millis(1)).await;
 
         assert_eq!(test.told(), ["User 1 is already running."]);
         assert_eq!(test.listed(), [1, 2]);
         sleep(3 * OPENING).await;
-        assert_eq!(test.starts(), [(1, None), (2, None)]);
+        assert_eq!(test.starts(), [(1, Some(1818)), (2, Some(1818))]);
         assert!(test.told().is_empty());
     }
 
@@ -974,7 +1189,7 @@ mod tests {
         let mut test = Test::new();
         test.block_writes();
 
-        test.launcher.play(&[1], "").await;
+        test.launcher.play(&[1], "1818").await;
 
         assert_eq!(test.told(), ["Couldn't save your changes."]);
         assert_eq!(test.listed(), [1]);
@@ -1001,10 +1216,10 @@ mod tests {
                 vec!["User 1 has to log in again.", "User 2 has to log in again."],
             ),
         ] {
-            let mut test = Test::new();
+            let mut test = Test::any_server();
             locked(&test.roblox.0).errors = HashMap::from([(1, error), (2, error)]);
             for _ in 0..2 {
-                test.launcher.play(&[1, 2], "").await;
+                test.launcher.play(&[1, 2], "1818").await;
                 sleep(3 * OPENING).await;
                 assert_eq!(test.told(), notices);
             }
@@ -1013,10 +1228,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_expired_login_is_told_while_the_next_one_starts() {
-        let mut test = Test::new();
+        let mut test = Test::any_server();
         locked(&test.roblox.0).errors = HashMap::from([(1, PlayError::LoginExpired)]);
 
-        test.launcher.play(&[1, 2], "").await;
+        test.launcher.play(&[1, 2], "1818").await;
         sleep(OPENING + Duration::from_secs(1)).await;
 
         assert_eq!(test.told(), ["User 1 has to log in again."]);
@@ -1029,14 +1244,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_lost_login_is_told_once_per_account_and_play() {
-        let mut test = Test::new();
+        let mut test = Test::any_server();
         locked(&test.roblox.0).loses_logins = true;
         let texts = [1, 2].map(|id| {
             format!("Couldn't save the new login of User {id}. You may have to log in again.")
         });
 
         for _ in 0..2 {
-            test.launcher.play(&[1, 2], "").await;
+            test.launcher.play(&[1, 2], "1818").await;
             sleep(3 * OPENING).await;
             assert_eq!(test.told(), texts);
             for user_id in [1, 2] {
@@ -1047,12 +1262,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn plays_that_overlap_each_give_their_notices() {
-        let mut test = Test::new();
+        let mut test = Test::any_server();
         locked(&test.roblox.0).errors =
             HashMap::from([1, 2, 3].map(|id| (id, PlayError::NoConnection)));
 
-        test.launcher.play(&[1, 2], "").await;
-        test.launcher.play(&[3], "").await;
+        test.launcher.play(&[1, 2], "1818").await;
+        test.launcher.play(&[3], "1818").await;
         sleep(4 * OPENING).await;
 
         assert_eq!(test.told(), ["No internet connection."; 2]);
@@ -1060,9 +1275,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn late_notices_belong_to_their_play() {
-        let mut test = Test::new();
+        let mut test = Test::any_server();
         locked(&test.roblox.0).errors = HashMap::from([(3, PlayError::NoConnection)]);
-        test.launcher.play(&[1, 2, 3], "").await;
+        test.launcher.play(&[1, 2, 3], "1818").await;
         sleep(4 * OPENING).await;
         assert_eq!(test.told(), ["No internet connection."]);
 
@@ -1071,7 +1286,7 @@ mod tests {
         test.roblox.end(2, Err(PlayError::TimedOut)).await;
         assert_eq!(test.told(), ["Roblox didn't open for User 2."]);
 
-        test.launcher.play(&[1], "").await;
+        test.launcher.play(&[1], "1818").await;
         sleep(2 * OPENING).await;
         test.roblox.end(1, Err(PlayError::NoConnection)).await;
         assert_eq!(test.told(), ["No internet connection."]);
@@ -1080,7 +1295,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn closing_cancels_a_start() {
         let mut test = Test::new();
-        test.launcher.play(&[1], "").await;
+        test.launcher.play(&[1], "1818").await;
 
         test.launcher.close_running(1).await;
         sleep(2 * OPENING).await;
@@ -1260,11 +1475,11 @@ mod tests {
         sleep(Duration::from_millis(500)).await;
         assert_eq!(locked(&sent).last().unwrap().1.lock, LockState::Busy);
         test.launcher.computer.lock.send_replace(LockState::Held);
-        test.launcher.play(&[1], "").await;
+        test.launcher.play(&[1], "1818").await;
         sleep(OPENING + SEND_EVERY).await;
         let newest = locked(&sent).last().unwrap().1.clone();
         assert_eq!(newest.lock, LockState::Held);
-        assert_eq!(newest.running[0].phase, Phase::InApp);
+        assert_eq!(newest.running[0].phase, Phase::Starting);
 
         test.launcher
             .computer
@@ -1484,7 +1699,7 @@ mod tests {
 
         test.launcher.requests.close();
 
-        assert!(!test.launcher.play(&[2], "").await);
+        assert!(!test.launcher.play(&[2], "1818").await);
         assert_eq!(test.listed(), [1]);
         assert_eq!(test.saved().settings.selected, [1]);
     }

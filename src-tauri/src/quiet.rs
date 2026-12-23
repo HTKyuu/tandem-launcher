@@ -76,11 +76,6 @@ impl Client {
         }
     }
 
-    /// Whether one of its windows is on the screen or minimized on the taskbar.
-    pub fn has_visible_window(&self) -> bool {
-        windows_of(self.0.pid).into_iter().any(is_visible)
-    }
-
     /// The windows that are visible or that `hide` hid.
     fn windows(&self) -> Vec<HWND> {
         let mut windows = windows_of(self.0.pid);
@@ -135,6 +130,18 @@ impl Client {
     }
 }
 
+/// Those of the processes that have a window on the screen or minimized on the
+/// taskbar. Goes through the windows only once, however many processes it is
+/// asked about.
+pub fn with_visible_window(pids: &[u32]) -> Vec<u32> {
+    let mut windows = windows_of_all(pids);
+    windows.retain(|&(_, window)| is_visible(window));
+    let mut visible: Vec<u32> = windows.into_iter().map(|(pid, _)| pid).collect();
+    visible.sort_unstable();
+    visible.dedup();
+    visible
+}
+
 /// Puts every hidden Roblox window back on the taskbar and gives every client
 /// full power, for after a crash.
 pub fn show_leftovers() {
@@ -164,22 +171,28 @@ fn show_window(window: HWND, how: SHOW_WINDOW_CMD) {
     let _ = unsafe { ShowWindowAsync(window, how) };
 }
 
-fn is_visible(window: HWND) -> bool {
+pub(crate) fn is_visible(window: HWND) -> bool {
     // SAFETY: a window that is gone only gives false.
     unsafe { IsWindowVisible(window).as_bool() }
 }
 
 /// Only `Client::hide` leaves a window minimized and hidden. A helper window
 /// that was never visible isn't minimized. This also holds after a crash.
-fn is_hidden_by_us(window: HWND) -> bool {
+pub(crate) fn is_hidden_by_us(window: HWND) -> bool {
     // SAFETY: a window that is gone only gives false.
     !is_visible(window) && unsafe { IsIconic(window).as_bool() }
 }
 
 /// All windows of the process on the top level, the front one first.
 fn windows_of(pid: u32) -> Vec<HWND> {
+    let windows = windows_of_all(&[pid]).into_iter();
+    windows.map(|(_, window)| window).collect()
+}
+
+/// The same for several processes at once, each window with its process.
+fn windows_of_all(pids: &[u32]) -> Vec<(u32, HWND)> {
     let mut search = Search {
-        pid,
+        pids,
         found: Vec::new(),
     };
     // SAFETY: `add_window` has the needed signature and gets a `Search` that
@@ -188,21 +201,21 @@ fn windows_of(pid: u32) -> Vec<HWND> {
     search.found
 }
 
-struct Search {
-    pid: u32,
-    found: Vec<HWND>,
+struct Search<'a> {
+    pids: &'a [u32],
+    found: Vec<(u32, HWND)>,
 }
 
 /// Called for every window on the top level, with a `Search` in `search`.
 unsafe extern "system" fn add_window(window: HWND, search: LPARAM) -> BOOL {
     let mut owner = 0;
-    // SAFETY: `windows_of` gives a valid `Search`, and `owner` outlives the
+    // SAFETY: `windows_of_all` gives a valid `Search`, and `owner` outlives the
     // call. A window that is gone only gives an error.
     unsafe {
         let search = &mut *(search.0 as *mut Search);
         GetWindowThreadProcessId(window, Some(&mut owner));
-        if owner == search.pid {
-            search.found.push(window);
+        if search.pids.contains(&owner) {
+            search.found.push((owner, window));
         }
     }
     true.into()
@@ -457,18 +470,22 @@ mod tests {
         let helper = Helper::start("normal");
         let client = helper.client();
         soon(|| helper.main(), SHOWN);
-        assert!(client.has_visible_window());
+        let other = Helper::start("normal");
+        let visible = || with_visible_window(&[other.pid(), helper.pid()]);
+        let mut both = [other.pid(), helper.pid()];
+        both.sort_unstable();
+        assert_eq!(visible(), both);
 
         client.hide();
 
         soon(|| helper.main(), HIDDEN);
-        assert!(!client.has_visible_window());
+        assert_eq!(visible(), [other.pid()]);
         assert_eq!(slowed(&client), (true, true));
 
         client.bring_back();
 
         soon(|| helper.main(), SHOWN);
-        assert!(client.has_visible_window());
+        assert_eq!(visible(), both);
         assert_eq!(slowed(&client), (false, false));
     }
 
@@ -586,7 +603,7 @@ mod tests {
         client.hide();
         client.trim(0);
         client.bring_back();
-        assert!(!client.has_visible_window());
+        assert!(with_visible_window(&[helper.pid()]).is_empty());
     }
 
     #[test]

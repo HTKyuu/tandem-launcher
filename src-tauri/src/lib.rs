@@ -31,12 +31,14 @@ pub fn run() {
         commands::window_ready,
         commands::add_account,
         commands::remove_account,
+        commands::order_accounts,
         commands::add_game,
         commands::remove_game,
         commands::save_settings,
         commands::set_autostart,
         commands::play,
         commands::close_running,
+        commands::set_hidden,
     ])
     .run(tauri::generate_context!())
     .expect("error while running tauri application");
