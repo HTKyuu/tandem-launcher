@@ -3,13 +3,18 @@
 
 use std::ffi::c_void;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use tauri::window::{Color, Effect, EffectsBuilder};
 use tauri::{AppHandle, WebviewWindow, WebviewWindowBuilder};
 use tokio::sync::Notify;
 use tokio::time::timeout;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dwm::{
+    DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DwmEnableBlurBehindWindow,
+};
+use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::core::w;
 
@@ -18,8 +23,7 @@ use crate::requests::Requests;
 
 /// How long the page may take to draw itself. Then the window is shown anyway.
 const SHOW_AFTER: Duration = Duration::from_secs(3);
-/// What `windows_transparency` was when the window was dressed.
-static DRESSED_FOR: AtomicBool = AtomicBool::new(true);
+const CLEAR: Color = Color(0, 0, 0, 0);
 
 /// Creates the window from tauri.conf.json, still hidden.
 pub fn create(app: &AppHandle, settings: &Settings) -> tauri::Result<WebviewWindow> {
@@ -34,19 +38,106 @@ pub fn create(app: &AppHandle, settings: &Settings) -> tauri::Result<WebviewWind
 /// Gives the window the look that belongs to the settings. In WebView2 the
 /// theme of the window is also what the page gets as `prefers-color-scheme`.
 pub fn dress(window: &WebviewWindow, settings: &Settings) -> tauri::Result<()> {
-    let allowed = windows_transparency();
-    DRESSED_FOR.store(allowed, Ordering::SeqCst);
+    static WORN: Mutex<Look> = Mutex::new(Look::NEW);
+    // Does nothing if it is the same.
     window.set_theme(forced(settings.theme))?;
-    let effect = effect_for(settings.transparency, allowed);
-    window.set_effects(effect.map(|effect| EffectsBuilder::new().effect(effect).build()))?;
-    let shown = window.theme()?;
-    let color = background(shown, settings.style, settings.transparency);
-    window.set_background_color(Some(color))
+    let look = Look::of(window.theme()?, settings, windows_transparency());
+    // Not held while the window changes: that waits for the main thread.
+    let worn = *WORN.lock().unwrap_or_else(PoisonError::into_inner);
+    for step in steps(worn, look) {
+        match step {
+            Step::Background(color) => window.set_background_color(Some(color))?,
+            Step::Effect(effect) => {
+                let config = effect.map(|effect| EffectsBuilder::new().effect(effect).build());
+                window.set_effects(config)?;
+            }
+            Step::Solid => set_clear(window, false)?,
+            Step::Clear => set_clear(window, true)?,
+        }
+    }
+    *WORN.lock().unwrap_or_else(PoisonError::into_inner) = look;
+    Ok(())
 }
 
-/// Whether the person switched "Transparency effects" since the last `dress`.
-pub fn is_outdated() -> bool {
-    windows_transparency() != DRESSED_FOR.load(Ordering::SeqCst)
+/// What the window wears, apart from its theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Look {
+    effect: Option<Effect>,
+    background: Color,
+}
+
+impl Look {
+    /// That of a new window, because tauri.conf.json makes it transparent.
+    const NEW: Look = Look {
+        effect: None,
+        background: CLEAR,
+    };
+
+    /// `shown` is the theme and `allowed` whether Windows shows transparency.
+    fn of(shown: tauri::Theme, settings: &Settings, allowed: bool) -> Look {
+        Look {
+            effect: effect_for(settings.transparency, allowed),
+            background: background(shown, settings.style, settings.transparency),
+        }
+    }
+
+    fn is_clear(self) -> bool {
+        self.background == CLEAR
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Background(Color),
+    Effect(Option<Effect>),
+    /// The window lets nothing through, also where the page isn't drawn yet.
+    Solid,
+    Clear,
+}
+
+/// What to change, in an order in which the sharp desktop never shows between
+/// glass and a solid window.
+fn steps(worn: Look, new: Look) -> Vec<Step> {
+    let background =
+        (new.background != worn.background).then_some(Step::Background(new.background));
+    let effect = (new.effect != worn.effect).then_some(Step::Effect(new.effect));
+    let window = match (worn.is_clear(), new.is_clear()) {
+        (true, false) => Some(Step::Solid),
+        (false, true) => Some(Step::Clear),
+        _ => None,
+    };
+    let steps = if new.is_clear() {
+        [effect, window, background]
+    } else {
+        [background, window, effect]
+    };
+    steps.into_iter().flatten().collect()
+}
+
+/// Whether what is behind the window shows where nothing is drawn. The
+/// background alone can't prevent that: it is drawn without opacity.
+fn set_clear(window: &WebviewWindow, clear: bool) -> tauri::Result<()> {
+    let on_main_thread = window.clone();
+    window.run_on_main_thread(move || {
+        let Ok(window) = on_main_thread.hwnd() else {
+            return;
+        };
+        // SAFETY: the window belongs to this thread, and the region is freed only
+        // after the call that uses it.
+        unsafe {
+            // Empty, so nothing is blurred. Tauri does the same for a new window.
+            let region = CreateRectRgn(0, 0, -1, -1);
+            let blur = DWM_BLURBEHIND {
+                dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+                fEnable: clear.into(),
+                hRgnBlur: region,
+                fTransitionOnMaximized: false.into(),
+            };
+            // If it fails, the window looks as before.
+            let _ = DwmEnableBlurBehindWindow(HWND(window.0), &blur);
+            let _ = DeleteObject(region.into());
+        }
+    })
 }
 
 /// Whether "Transparency effects" is on in Windows. Without it Windows draws a
@@ -118,7 +209,7 @@ fn effect_for(transparency: u8, allowed: bool) -> Option<Effect> {
 /// page itself draws as much of the color as is left.
 fn background(shown: tauri::Theme, style: Style, transparency: u8) -> Color {
     if transparency > 0 {
-        return Color(0, 0, 0, 0);
+        return CLEAR;
     }
     let gray = match (shown, style) {
         (tauri::Theme::Light, Style::Plain) => 0xff,
@@ -173,8 +264,7 @@ mod tests {
             for style in [Style::Plain, Style::Tone] {
                 assert_eq!(background(theme, style, 0).3, 255);
                 for transparency in [1, 50, 99, 100] {
-                    let clear = Color(0, 0, 0, 0);
-                    assert_eq!(background(theme, style, transparency), clear);
+                    assert_eq!(background(theme, style, transparency), CLEAR);
                 }
             }
         }
@@ -195,6 +285,69 @@ mod tests {
             let chosen = effect_for(transparency, allowed);
             assert_eq!(chosen, effect, "{transparency} {allowed}");
         }
+    }
+
+    fn look(transparency: u8, allowed: bool) -> Look {
+        let settings = Settings {
+            transparency,
+            ..Settings::default()
+        };
+        Look::of(tauri::Theme::Dark, &settings, allowed)
+    }
+
+    #[test]
+    fn the_window_itself_is_solid_at_zero() {
+        // It has nothing to take off yet, so that isn't tried.
+        let solid = look(0, true);
+        assert_eq!(
+            steps(Look::NEW, solid),
+            [Step::Background(solid.background), Step::Solid]
+        );
+        assert_eq!(
+            steps(solid, look(100, true)),
+            [Step::Clear, Step::Background(CLEAR)]
+        );
+    }
+
+    #[test]
+    fn nothing_sharp_shows_between_glass_and_solid() {
+        let (solid, glass) = (look(0, true), look(50, true));
+        assert_eq!(
+            steps(glass, solid),
+            [
+                Step::Background(solid.background),
+                Step::Solid,
+                Step::Effect(None),
+            ]
+        );
+        assert_eq!(
+            steps(solid, glass),
+            [
+                Step::Effect(Some(Effect::Acrylic)),
+                Step::Clear,
+                Step::Background(CLEAR),
+            ]
+        );
+    }
+
+    #[test]
+    fn what_did_not_change_is_left_alone() {
+        for transparency in [0, 50, 100] {
+            let worn = look(transparency, true);
+            assert_eq!(steps(worn, worn), []);
+        }
+        assert_eq!(steps(look(1, true), look(99, true)), []);
+        assert_eq!(steps(look(99, true), look(100, true)), [Step::Effect(None)]);
+        assert_eq!(steps(Look::NEW, look(100, true)), []);
+    }
+
+    #[test]
+    fn switching_transparency_in_windows_changes_only_the_glass() {
+        let (off, on) = (look(50, false), look(50, true));
+        let glass = Step::Effect(Some(Effect::Acrylic));
+        assert_eq!(steps(off, on), [glass]);
+        assert_eq!(steps(on, off), [Step::Effect(None)]);
+        assert_eq!(steps(look(0, false), look(0, true)), []);
     }
 
     #[test]

@@ -192,9 +192,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
         // the settings of Windows.
         WindowEvent::Focused(true) => {
             window.state::<App>().launcher.check_again();
-            if window::is_outdated() {
-                spawn(dress_again(window.app_handle().clone()));
-            }
+            spawn(dress_again(window.app_handle().clone()));
         }
         // Not only through `toggle_maximize`: also with Win+Up, for example.
         WindowEvent::Resized(_) => tell_maximized(window),
@@ -241,8 +239,15 @@ pub async fn get_state(app: AppHandle) -> Result<Snapshot, &'static str> {
 }
 
 #[tauri::command]
-pub async fn window_ready(app: AppHandle) {
-    app.state::<App>().page_ready.notify_one();
+pub async fn window_ready(window: WebviewWindow) {
+    window.state::<App>().page_ready.notify_one();
+    // After a reload the page doesn't know it any more. On the main thread,
+    // because there a newer value can't come in between.
+    let page = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        let maximized = page.state::<App>().maximized.load(Ordering::SeqCst);
+        let _ = page.emit_to(MAIN, "maximized", maximized);
+    });
 }
 
 #[tauri::command]
