@@ -93,7 +93,6 @@ pub fn start(app: &AppHandle, lock: Lock) -> Result<(), Box<dyn Error>> {
         // Fails only if the window is gone.
         let _ = page.emit_to(MAIN, "state", state);
     }));
-    spawn(launcher.tell_late_notices());
     let (page, listens) = (app.clone(), page_listens.clone());
     spawn(async move {
         listens.notified().await;

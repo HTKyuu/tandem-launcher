@@ -14,7 +14,7 @@ use tokio::sync::{Notify, OwnedMutexGuard, mpsc, oneshot, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, sleep, timeout_at};
 
-use super::{PlayError, Route, Started, Starter, now_ms};
+use super::{Notice, Notices, PlayError, Route, Started, Starter, now_ms};
 use crate::link::launch_link;
 use crate::log_reader::{LogEvent, find_log, follow};
 use crate::model::Secret;
@@ -45,7 +45,11 @@ const SAVE_EVERY: Duration = Duration::from_millis(300);
 /// What the starter needs from Roblox and Windows, so that tests can replace it.
 pub trait System: Send + Sync {
     /// A fresh ticket for the account.
-    fn ticket(&self, user_id: u64) -> impl Future<Output = Result<Secret, PlayError>> + Send;
+    fn ticket(
+        &self,
+        user_id: u64,
+        notices: &Notices,
+    ) -> impl Future<Output = Result<Secret, PlayError>> + Send;
     fn open(&self, link: &Secret) -> impl Future<Output = Result<Opened, StartError>> + Send;
     /// Returns when this client is gone.
     fn ended(&self, pid: u32) -> impl Future<Output = ()> + Send;
@@ -61,8 +65,8 @@ pub struct Windows {
 }
 
 impl System for Windows {
-    async fn ticket(&self, user_id: u64) -> Result<Secret, PlayError> {
-        self.logins.ticket(user_id).await
+    async fn ticket(&self, user_id: u64, notices: &Notices) -> Result<Secret, PlayError> {
+        self.logins.ticket(user_id, notices).await
     }
 
     async fn open(&self, link: &Secret) -> Result<Opened, StartError> {
@@ -97,7 +101,7 @@ struct Logins {
 
 impl Logins {
     /// Never drop this halfway: Roblox may just be replacing the session.
-    async fn ticket(&self, user_id: u64) -> Result<Secret, PlayError> {
+    async fn ticket(&self, user_id: u64, notices: &Notices) -> Result<Secret, PlayError> {
         let store = self.store.clone();
         let session = spawn_blocking(move || store.session(user_id)).await;
         let Some(mut session) = session.ok().flatten() else {
@@ -110,8 +114,13 @@ impl Logins {
         if let Some(renewed) = reply.new_session {
             let new = renewed.clone();
             let save = move |store: &Store| store.set_session(user_id, &new);
-            if self.save(user_id, Some(session.clone()), save).await {
-                session = renewed;
+            match self.save(user_id, Some(session.clone()), save).await {
+                Ok(true) => session = renewed,
+                Ok(false) => {}
+                Err(_) => {
+                    // Fails only if nobody listens.
+                    let _ = notices.send(Notice::LoginNotSaved(user_id));
+                }
             }
         }
         if reply.value == Err(WebError::LoginExpired) {
@@ -133,32 +142,34 @@ impl Logins {
                 }
             })
         };
-        self.save(user_id, session, save).await;
+        // If it fails, the next start finds out again.
+        let _ = self.save(user_id, session, save).await;
     }
 
     /// Saves something about the account's session, with a few tries if the
-    /// file is blocked. Does nothing if that session isn't the saved one
-    /// anymore: the person logged in again or removed the account.
+    /// file is blocked. False if that session isn't the saved one anymore:
+    /// then the person logged in again or removed the account.
     async fn save(
         &self,
         user_id: u64,
         session: Option<Secret>,
         save: impl Fn(&Store) -> io::Result<()> + Send + 'static,
-    ) -> bool {
+    ) -> io::Result<bool> {
         let store = self.store.clone();
         let saving = spawn_blocking(move || {
-            for _ in 0..SAVE_TRIES {
+            let mut tries = 1;
+            loop {
                 if store.session(user_id) != session {
-                    return false;
+                    return Ok(false);
                 }
-                if save(&store).is_ok() {
-                    return true;
+                match save(&store) {
+                    Err(_) if tries < SAVE_TRIES => tries += 1,
+                    result => return result.map(|()| true),
                 }
                 thread::sleep(SAVE_EVERY);
             }
-            false
         });
-        saving.await.unwrap_or(false)
+        saving.await?
     }
 }
 
@@ -236,7 +247,12 @@ impl<W> RobloxStarter<W> {
 }
 
 impl<W: System + 'static> Starter for RobloxStarter<W> {
-    async fn start(&self, user_id: u64, route: Route) -> Result<Option<Started>, PlayError> {
+    async fn start(
+        &self,
+        user_id: u64,
+        route: Route,
+        notices: &Notices,
+    ) -> Result<Option<Started>, PlayError> {
         let timeouts = self.inner.timeouts.load(Ordering::SeqCst);
         let turn = self.inner.turn.clone().lock_owned().await;
         if self.inner.timeouts.load(Ordering::SeqCst) != timeouts {
@@ -248,7 +264,7 @@ impl<W: System + 'static> Starter for RobloxStarter<W> {
         let (accept, accepted) = oneshot::channel();
         // On its own, so that cancelling this breaks nothing off halfway.
         let run = self.inner.clone();
-        tokio::spawn(run.run(user_id, route, turn, answer, accepted));
+        tokio::spawn(run.run(user_id, route, notices.clone(), turn, answer, accepted));
         let result = result.await.unwrap_or(Err(PlayError::Other));
         let _ = accept.send(());
         result
@@ -293,12 +309,15 @@ impl<W: System + 'static> Inner<W> {
         self: Arc<Self>,
         user_id: u64,
         route: Route,
+        notices: Notices,
         mut turn: Turn,
         answer: oneshot::Sender<Result<Option<Started>, PlayError>>,
         accepted: oneshot::Receiver<()>,
     ) {
         let cancelled = || answer.is_closed();
-        let opened = self.open(user_id, &route, &mut turn, cancelled).await;
+        let opened = self
+            .open(user_id, &route, &notices, &mut turn, cancelled)
+            .await;
         let (mut client, with_place) = match opened {
             Ok(Some(opened)) => opened,
             Ok(None) => {
@@ -363,7 +382,10 @@ impl<W: System + 'static> Inner<W> {
                     at: Instant::now(),
                 },
                 (Some(Next::StartAgain), Some(turn)) => {
-                    match self.open_again(handle, user_id, &route, turn).await {
+                    match self
+                        .open_again(handle, user_id, &route, &notices, turn)
+                        .await
+                    {
                         Ok(Some(client)) => client,
                         Ok(None) => break Ok(()),
                         Err(error) => break Err(error),
@@ -402,12 +424,13 @@ impl<W: System + 'static> Inner<W> {
         handle: u64,
         user_id: u64,
         route: &Route,
+        notices: &Notices,
         turn: &mut Turn,
     ) -> Result<Option<Found>, PlayError> {
         let closing = || self.is_closing(handle);
         while !closing() {
             if route().is_some()
-                && let Some((client, _)) = self.open(user_id, route, turn, closing).await?
+                && let Some((client, _)) = self.open(user_id, route, notices, turn, closing).await?
             {
                 return Ok(Some(client));
             }
@@ -422,10 +445,11 @@ impl<W: System + 'static> Inner<W> {
         &self,
         user_id: u64,
         route: &Route,
+        notices: &Notices,
         taken: &mut Turn,
         cancelled: impl Fn() -> bool,
     ) -> Result<Option<(Found, bool)>, PlayError> {
-        let ticket = self.system.ticket(user_id).await?;
+        let ticket = self.system.ticket(user_id, notices).await?;
         // The logs there are now belong to other clients, also if those ended
         // before their log was found.
         let folder = self.folder.join("logs");
@@ -649,7 +673,7 @@ mod tests {
 
     use crate::link::Target;
     use crate::model::Account;
-    use crate::sessions::{Notice, Phase, Sessions};
+    use crate::sessions::{Phase, Sessions};
 
     const SECOND: Duration = Duration::from_secs(1);
     const USER: u64 = 1000001;
@@ -673,6 +697,8 @@ mod tests {
         times_out: bool,
         tickets: usize,
         ticket_takes: Duration,
+        /// Roblox renews the logins, and they can't be saved.
+        loses_logins: bool,
         /// When a client was opened, in seconds.
         opened: Vec<u64>,
         /// The game id each of them was sent to.
@@ -712,10 +738,13 @@ mod tests {
     }
 
     impl System for Fake {
-        async fn ticket(&self, _: u64) -> Result<Secret, PlayError> {
+        async fn ticket(&self, user_id: u64, notices: &Notices) -> Result<Secret, PlayError> {
             let takes = self.world().ticket_takes;
             sleep(takes).await;
             let mut world = self.world();
+            if world.loses_logins {
+                let _ = notices.send(Notice::LoginNotSaved(user_id));
+            }
             if let Some(error) = world.ticket_error {
                 return Err(error);
             }
@@ -792,6 +821,7 @@ mod tests {
             times_out: false,
             tickets: 0,
             ticket_takes: Duration::ZERO,
+            loses_logins: false,
             opened: Vec::new(),
             sent_to: Vec::new(),
             opening: false,
@@ -799,6 +829,11 @@ mod tests {
         };
         let fake = Fake(Arc::new((Mutex::new(world), dir)));
         (RobloxStarter::with(fake.clone(), folder), fake)
+    }
+
+    /// For notices that don't matter.
+    fn nobody() -> Notices {
+        mpsc::unbounded_channel().0
     }
 
     fn place() -> Route {
@@ -815,7 +850,7 @@ mod tests {
     }
 
     async fn start(starter: &RobloxStarter<Fake>, user_id: u64) -> Result<Started, PlayError> {
-        let started = starter.start(user_id, place()).await?;
+        let started = starter.start(user_id, place(), &nobody()).await?;
         Ok(started.expect("the route is known"))
     }
 
@@ -826,8 +861,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn each_client_gets_its_own_log() {
         let (starter, fake) = starter(false);
-        let (a, b) =
-            tokio::try_join!(starter.start(1, no_place()), starter.start(2, no_place())).unwrap();
+        let nobody = nobody();
+        let (a, b) = tokio::try_join!(
+            starter.start(1, no_place(), &nobody),
+            starter.start(2, no_place(), &nobody)
+        )
+        .unwrap();
         let (mut a, mut b) = (a.unwrap(), b.unwrap());
         assert_ne!(a.handle, b.handle);
 
@@ -947,6 +986,29 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_login_lost_after_an_update_is_told() {
+        let (starter, fake) = starter(true);
+        let (sender, mut notices) = mpsc::unbounded_channel();
+        let started = starter.start(1, place(), &sender).await;
+        let _started = started.unwrap().unwrap();
+        assert!(notices.try_recv().is_err());
+        sleep(SECOND).await;
+        {
+            let mut world = fake.world();
+            world.installer_runs = true;
+            world.loses_logins = true;
+        }
+        fake.end(2);
+        sleep(SECOND).await;
+        fake.world().installer_runs = false;
+        sleep(10 * SECOND).await;
+
+        assert_eq!(fake.world().opened.len(), 2);
+        assert_eq!(notices.try_recv(), Ok(Notice::LoginNotSaved(1)));
+        assert!(notices.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn if_windows_cannot_tell_who_came_back_it_fails_in_the_end() {
         let (starter, fake) = starter(true);
         let started = start_outdated(&starter, &fake).await;
@@ -1012,7 +1074,8 @@ mod tests {
                 sleep(20 * SECOND).await;
                 world().installer_runs = false;
             };
-            tokio::join!(starter.start(2, no_place()), finish).0
+            let nobody = nobody();
+            tokio::join!(starter.start(2, no_place(), &nobody), finish).0
         });
 
         // The first account is back before the second one is opened.
@@ -1050,7 +1113,8 @@ mod tests {
         let (starter, fake) = starter(true);
         let sessions = Arc::new(Sessions::new(starter));
         let ours = sessions.clone();
-        let playing = tokio::spawn(async move { ours.play(&[1, 2], Some(1818), true).await });
+        let playing =
+            tokio::spawn(async move { ours.play_through(&[1, 2], Some(1818), true).await });
         sleep(SECOND).await;
         (sessions, playing, fake)
     }
@@ -1393,7 +1457,7 @@ mod tests {
             let server = server(status).await;
             let logins = logins(dir.path(), &server);
 
-            assert_eq!(logins.ticket(USER).await, Err(error), "{status}");
+            assert_eq!(logins.ticket(USER, &nobody()).await, Err(error), "{status}");
 
             let reopened = Store::open(dir.path());
             assert_eq!(reopened.session(USER), Some(Secret::new("renewed")));
@@ -1407,7 +1471,8 @@ mod tests {
         let server = server(200).await;
         let logins = logins(dir.path(), &server);
 
-        assert_eq!(logins.ticket(2).await, Err(PlayError::LoginExpired));
+        let ticket = logins.ticket(2, &nobody()).await;
+        assert_eq!(ticket, Err(PlayError::LoginExpired));
 
         assert_eq!(needs_login(&logins.store), [false, true]);
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -1428,10 +1493,29 @@ mod tests {
             sleep(Duration::from_millis(500)).await;
             drop(blocked);
         };
-        let (ticket, ()) = tokio::join!(logins.ticket(USER), free);
+        let (sender, mut notices) = mpsc::unbounded_channel();
+        let (ticket, ()) = tokio::join!(logins.ticket(USER, &sender), free);
 
         assert!(ticket.is_err());
         assert_eq!(logins.store.session(USER), Some(Secret::new("renewed")));
+        assert!(notices.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_renewed_session_that_cannot_be_saved_is_told() {
+        let dir = tempdir().unwrap();
+        let server = server(500).await;
+        let logins = logins(dir.path(), &server);
+        // A folder where the temporary file should go makes the write fail.
+        fs::create_dir(dir.path().join("sessions.json.tmp")).unwrap();
+        let store = logins.store.clone();
+        let sessions = Sessions::new(RobloxStarter::with(logins, dir.path().into()));
+
+        let notices = sessions.play_through(&[USER], None, false).await;
+
+        let failed = Notice::Failed(USER, PlayError::Other);
+        assert_eq!(notices, [Notice::LoginNotSaved(USER), failed]);
+        assert_eq!(store.session(USER), Some(Secret::new("old")));
     }
 
     #[tokio::test]
@@ -1445,17 +1529,19 @@ mod tests {
             logins.store.set_session(USER, &newer).unwrap();
         };
 
-        let (ticket, ()) = tokio::join!(logins.ticket(USER), log_in);
+        let (sender, mut notices) = mpsc::unbounded_channel();
+        let (ticket, ()) = tokio::join!(logins.ticket(USER, &sender), log_in);
 
         assert_eq!(ticket, Err(PlayError::LoginExpired));
         assert_eq!(logins.store.session(USER), Some(Secret::new("newer")));
+        assert!(notices.try_recv().is_err());
         assert_eq!(needs_login(&logins.store), [false, false]);
     }
 
     /// Real tickets, but nothing can be opened.
     impl System for Logins {
-        async fn ticket(&self, user_id: u64) -> Result<Secret, PlayError> {
-            Logins::ticket(self, user_id).await
+        async fn ticket(&self, user_id: u64, notices: &Notices) -> Result<Secret, PlayError> {
+            Logins::ticket(self, user_id, notices).await
         }
 
         async fn open(&self, _: &Secret) -> Result<Opened, StartError> {
@@ -1483,7 +1569,8 @@ mod tests {
         let store = logins.store.clone();
         let starter = RobloxStarter::with(logins, dir.path().into());
 
-        let start = starter.start(USER, place());
+        let nobody = nobody();
+        let start = starter.start(USER, place(), &nobody);
         let cancelled = tokio::time::timeout(Duration::from_millis(50), start).await;
         assert!(cancelled.is_err());
 

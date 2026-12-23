@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::link::Target;
@@ -16,8 +16,6 @@ use crate::log_reader::LogEvent;
 /// open.
 const GAME_ID_WITHIN: Duration = Duration::from_secs(60);
 const JOIN_WITHIN: Duration = Duration::from_secs(60);
-/// How many a slow listener may leave unread. More than there are accounts.
-const LATE_NOTICES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -59,7 +57,13 @@ pub enum Notice {
     AlreadyRunning(u64),
     Failed(u64, PlayError),
     MaybeDifferentServers,
+    /// Roblox renewed the account's login, but it couldn't be saved.
+    LoginNotSaved(u64),
 }
+
+/// Where the notices of one `play` go as soon as something happens, also after
+/// it returned. The same one can come again after an update.
+pub type Notices = mpsc::UnboundedSender<Notice>;
 
 /// A client that was opened.
 #[derive(Debug)]
@@ -82,11 +86,13 @@ pub trait Starter: Send + Sync {
     /// Opens Roblox for the account. Asks the `route` right before that, and
     /// again if an update makes it open once more. None if the route didn't
     /// know: then nothing was opened. Dropping the future cancels the start,
-    /// and the starter itself closes what still opens.
+    /// and the starter itself closes what still opens. Only what doesn't end the
+    /// start goes to `notices`.
     fn start(
         &self,
         user_id: u64,
         route: Route,
+        notices: &Notices,
     ) -> impl Future<Output = Result<Option<Started>, PlayError>> + Send;
 
     /// Closes a client by the `handle` in its `Started`.
@@ -104,7 +110,6 @@ struct Inner<S> {
     entries: Mutex<Vec<Entry>>,
     /// Counts the changes of `entries`.
     changes: watch::Sender<u64>,
-    late_notices: broadcast::Sender<Notice>,
     /// Counts the clients that didn't come back in time after an update.
     late_timeouts: AtomicU64,
     /// Counts the entries there have been.
@@ -168,6 +173,7 @@ impl Entry {
 struct Group {
     place_id: Option<u64>,
     same_server: bool,
+    notices: Notices,
     members: Mutex<Members>,
 }
 
@@ -202,7 +208,6 @@ impl<S: Starter + 'static> Sessions<S> {
                 starter,
                 entries: Mutex::default(),
                 changes: watch::Sender::new(0),
-                late_notices: broadcast::Sender::new(LATE_NOTICES),
                 late_timeouts: AtomicU64::new(0),
                 runs: AtomicU64::new(0),
                 one_group: tokio::sync::Mutex::default(),
@@ -219,9 +224,15 @@ impl<S: Starter + 'static> Sessions<S> {
         users: &[u64],
         place_id: Option<u64>,
         same_server: bool,
-    ) -> Vec<Notice> {
+        notices: Notices,
+    ) {
         let inner = &self.inner;
-        let (accepted, mut notices) = inner.accept(users, place_id);
+        let (accepted, refused) = inner.accept(users, place_id);
+        // Sending fails only if nobody listens, here and below.
+        let tell = |notice| {
+            let _ = notices.send(notice);
+        };
+        refused.into_iter().for_each(tell);
         let _unstarted = Unstarted {
             inner,
             runs: accepted.iter().map(|&(run, _)| run).collect(),
@@ -230,6 +241,7 @@ impl<S: Starter + 'static> Sessions<S> {
         let group = Arc::new(Group {
             place_id,
             same_server,
+            notices: notices.clone(),
             members: Mutex::default(),
         });
         let late_timeouts = inner.late_timeouts.load(Ordering::SeqCst);
@@ -238,7 +250,7 @@ impl<S: Starter + 'static> Sessions<S> {
         for (run, user_id) in accepted {
             if timed_out {
                 if inner.remove(run).is_some() {
-                    notices.push(Notice::Failed(user_id, PlayError::TimedOut));
+                    tell(Notice::Failed(user_id, PlayError::TimedOut));
                 }
                 continue;
             }
@@ -253,24 +265,23 @@ impl<S: Starter + 'static> Sessions<S> {
             };
             match result {
                 Ok(started) => {
-                    if inner.clone().opened(run, started).await {
+                    if inner.clone().opened(&group, run, started).await {
                         let mut members = locked(&group.members);
                         members.runs.push(run);
-                        maybe_different |= members.gave_up;
+                        if members.gave_up && !maybe_different {
+                            maybe_different = true;
+                            tell(Notice::MaybeDifferentServers);
+                        }
                     }
                 }
                 Err(error) => {
                     timed_out = error == PlayError::TimedOut;
                     if inner.remove(run).is_some() {
-                        notices.push(Notice::Failed(user_id, error));
+                        tell(Notice::Failed(user_id, error));
                     }
                 }
             }
         }
-        if maybe_different {
-            notices.push(Notice::MaybeDifferentServers);
-        }
-        notices
     }
 
     /// What starts and runs, in the order of starting.
@@ -303,12 +314,6 @@ impl<S: Starter + 'static> Sessions<S> {
     /// Changes whenever `running` does.
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.inner.changes.subscribe()
-    }
-
-    /// Notices that come after `play` has returned. Only those from now on, so
-    /// listen before the first `play`.
-    pub fn late_notices(&self) -> broadcast::Receiver<Notice> {
-        self.inner.late_notices.subscribe()
     }
 }
 
@@ -391,7 +396,7 @@ impl<S> Inner<S> {
                 let game_id = server_for(&entries, &mut members, place_id, run, again)?;
                 if members.gave_up && again {
                     // `play` may have returned already.
-                    let _ = self.late_notices.send(Notice::MaybeDifferentServers);
+                    let _ = group.notices.send(Notice::MaybeDifferentServers);
                 }
                 game_id
             }
@@ -472,7 +477,11 @@ impl<S: Starter + 'static> Inner<S> {
             match chosen {
                 Ok(_) => {
                     // The route may have changed when its turn comes.
-                    if let Some(started) = self.starter.start(user_id, route.clone()).await? {
+                    if let Some(started) = self
+                        .starter
+                        .start(user_id, route.clone(), &group.notices)
+                        .await?
+                    {
                         return Ok(started);
                     }
                 }
@@ -488,7 +497,7 @@ impl<S: Starter + 'static> Inner<S> {
 
     /// Notes that the account's Roblox is open, and follows it from now on. If
     /// the account was closed meanwhile, it closes that Roblox and is false.
-    async fn opened(self: Arc<Self>, run: u64, started: Started) -> bool {
+    async fn opened(self: Arc<Self>, group: &Group, run: u64, started: Started) -> bool {
         let handle = started.handle;
         let listed = self.change(|entries| {
             let Some(entry) = entries.iter_mut().find(|entry| entry.run == run) else {
@@ -503,7 +512,7 @@ impl<S: Starter + 'static> Inner<S> {
             true
         });
         if listed {
-            tokio::spawn(self.follow(run, started));
+            tokio::spawn(self.follow(run, started, group.notices.clone()));
         } else {
             self.starter.close(handle).await;
         }
@@ -511,7 +520,7 @@ impl<S: Starter + 'static> Inner<S> {
     }
 
     /// Keeps the entry up to date until its Roblox has ended.
-    async fn follow(self: Arc<Self>, run: u64, started: Started) {
+    async fn follow(self: Arc<Self>, run: u64, started: Started, notices: Notices) {
         let Started {
             mut events,
             mut ended,
@@ -562,7 +571,7 @@ impl<S: Starter + 'static> Inner<S> {
         {
             // Fails only if nobody listens.
             let notice = Notice::Failed(entry.running.user_id, error);
-            let _ = self.late_notices.send(notice);
+            let _ = notices.send(notice);
         }
     }
 
@@ -636,6 +645,25 @@ mod tests {
         }
     }
 
+    impl<S: Starter + 'static> Sessions<S> {
+        /// `play` until it returns, with the notices there were by then.
+        pub async fn play_through(
+            &self,
+            users: &[u64],
+            place_id: Option<u64>,
+            same_server: bool,
+        ) -> Vec<Notice> {
+            let (sender, mut notices) = mpsc::unbounded_channel();
+            self.play(users, place_id, same_server, sender).await;
+            all(&mut notices)
+        }
+    }
+
+    /// The notices since the last call.
+    fn all(notices: &mut mpsc::UnboundedReceiver<Notice>) -> Vec<Notice> {
+        std::iter::from_fn(|| notices.try_recv().ok()).collect()
+    }
+
     #[derive(Clone)]
     struct Fake(Arc<Mutex<State>>);
 
@@ -703,7 +731,12 @@ mod tests {
     }
 
     impl Starter for Fake {
-        async fn start(&self, user_id: u64, route: Route) -> Result<Option<Started>, PlayError> {
+        async fn start(
+            &self,
+            user_id: u64,
+            route: Route,
+            _: &Notices,
+        ) -> Result<Option<Started>, PlayError> {
             let Some(target) = route() else {
                 return Ok(None);
             };
@@ -771,7 +804,7 @@ mod tests {
     /// `play` with the place and the same server, while the test goes on.
     fn play(sessions: &Arc<Sessions<Fake>>, users: &[u64]) -> JoinHandle<Vec<Notice>> {
         let (sessions, users) = (sessions.clone(), users.to_vec());
-        tokio::spawn(async move { sessions.play(&users, Some(PLACE), true).await })
+        tokio::spawn(async move { sessions.play_through(&users, Some(PLACE), true).await })
     }
 
     fn one(sessions: &Sessions<Fake>) -> Running {
@@ -790,7 +823,7 @@ mod tests {
     async fn others_get_the_first_ones_game_id() {
         let (sessions, fake) = sessions(Some(10 * SECOND));
 
-        let notices = sessions.play(&[1, 2, 3], Some(PLACE), true).await;
+        let notices = sessions.play_through(&[1, 2, 3], Some(PLACE), true).await;
 
         assert_eq!(notices, []);
         let server = Some(server_of(1));
@@ -811,7 +844,7 @@ mod tests {
     async fn without_game_id_after_60_s_the_rest_joins_normally() {
         let (sessions, fake) = sessions(None);
 
-        let notices = sessions.play(&[1, 2, 3], Some(PLACE), true).await;
+        let notices = sessions.play_through(&[1, 2, 3], Some(PLACE), true).await;
 
         assert_eq!(notices, [Notice::MaybeDifferentServers]);
         assert_eq!(fake.targets(), [(1, None), (2, None), (3, None)]);
@@ -835,7 +868,7 @@ mod tests {
     async fn same_server_off_never_waits() {
         let (sessions, fake) = sessions(None);
 
-        let notices = sessions.play(&[1, 2, 3], Some(PLACE), false).await;
+        let notices = sessions.play_through(&[1, 2, 3], Some(PLACE), false).await;
 
         assert_eq!(notices, []);
         assert_eq!(fake.targets(), [(1, None), (2, None), (3, None)]);
@@ -847,11 +880,11 @@ mod tests {
         let (sessions, fake) = sessions(None);
         let second = async {
             sleep(SECOND).await;
-            sessions.play(&[3, 4], None, false).await
+            sessions.play_through(&[3, 4], None, false).await
         };
 
         // The fake refuses two starts at once.
-        let (first, second) = tokio::join!(sessions.play(&[1, 2], None, false), second);
+        let (first, second) = tokio::join!(sessions.play_through(&[1, 2], None, false), second);
 
         assert_eq!((first, second), (vec![], vec![]));
         assert_eq!(fake.times(), [0, 3, 6, 9]);
@@ -863,11 +896,39 @@ mod tests {
         let (sessions, fake) = sessions(Some(SECOND));
         fake.state().errors.insert(2, PlayError::LoginExpired);
 
-        let notices = sessions.play(&[1, 2, 3], Some(PLACE), true).await;
+        let notices = sessions.play_through(&[1, 2, 3], Some(PLACE), true).await;
 
         assert_eq!(notices, [Notice::Failed(2, PlayError::LoginExpired)]);
         assert_eq!(users(&sessions), [1, 3]);
         assert_eq!(fake.targets()[2], (3, Some(server_of(1))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_notice_comes_when_it_happens() {
+        let (sessions, fake) = sessions(None);
+        sessions.play_through(&[9], None, false).await;
+        fake.state().errors.insert(1, PlayError::LoginExpired);
+        let (sender, mut notices) = mpsc::unbounded_channel();
+        let playing = {
+            let sessions = sessions.clone();
+            let users = [9, 1, 2, 3, 4];
+            tokio::spawn(async move { sessions.play(&users, Some(PLACE), true, sender).await })
+        };
+
+        sleep(SECOND).await;
+        assert_eq!(all(&mut notices), [Notice::AlreadyRunning(9)]);
+        sleep(OPENING).await;
+        let expired = Notice::Failed(1, PlayError::LoginExpired);
+        assert_eq!(all(&mut notices), [expired]);
+        // 2 isn't open yet, and 3 will wait 60 seconds for its game id.
+        assert_eq!(fake.state().clients.len(), 1);
+        sleep(66 * SECOND).await;
+        assert_eq!(all(&mut notices), [Notice::MaybeDifferentServers]);
+        assert!(!playing.is_finished());
+
+        playing.await.unwrap();
+        assert_eq!(all(&mut notices), []);
+        assert_eq!(users(&sessions), [9, 2, 3, 4]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -885,22 +946,21 @@ mod tests {
         assert_eq!(users(&sessions), [1]);
 
         // A new `play` works as always.
-        assert_eq!(sessions.play(&[3, 4], Some(PLACE), true).await, []);
+        assert_eq!(sessions.play_through(&[3, 4], Some(PLACE), true).await, []);
         assert_eq!(users(&sessions), [1, 3, 4]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_client_that_does_not_come_back_is_told_later() {
         let (sessions, fake) = sessions(None);
-        let mut late = sessions.late_notices();
-        sessions.play(&[1, 2, 3], None, false).await;
+        let (sender, mut notices) = mpsc::unbounded_channel();
+        sessions.play(&[1, 2, 3], None, false, sender).await;
+        assert_eq!(all(&mut notices), []);
 
         fake.end(1, Err(PlayError::LoginExpired)).await;
         assert_eq!(users(&sessions), [2, 3]);
-        assert_eq!(
-            late.try_recv(),
-            Ok(Notice::Failed(1, PlayError::LoginExpired))
-        );
+        let failed = Notice::Failed(1, PlayError::LoginExpired);
+        assert_eq!(all(&mut notices), [failed]);
 
         // Not if it just ended, or if the person closed it.
         fake.end(2, Ok(())).await;
@@ -911,21 +971,19 @@ mod tests {
         };
         tokio::join!(sessions.close(3), closing);
         assert_eq!(sessions.running(), []);
-        assert!(late.try_recv().is_err());
+        assert_eq!(all(&mut notices), []);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_late_timeout_stops_the_group_too() {
         let (sessions, fake) = sessions(None);
-        let mut late = sessions.late_notices();
         let playing = play(&sessions, &[1, 2, 3]);
         sleep(20 * SECOND).await;
 
         fake.end(1, Err(PlayError::TimedOut)).await;
 
-        let notices = [2, 3].map(|user_id| Notice::Failed(user_id, PlayError::TimedOut));
+        let notices = [1, 2, 3].map(|user_id| Notice::Failed(user_id, PlayError::TimedOut));
         assert_eq!(playing.await.unwrap(), notices);
-        assert_eq!(late.try_recv(), Ok(Notice::Failed(1, PlayError::TimedOut)));
         assert_eq!(fake.targets().len(), 1);
     }
 
@@ -934,7 +992,7 @@ mod tests {
         let (sessions, fake) = sessions(Some(10 * SECOND));
         fake.state().errors.insert(1, PlayError::NoConnection);
 
-        let notices = sessions.play(&[1, 2, 3], Some(PLACE), true).await;
+        let notices = sessions.play_through(&[1, 2, 3], Some(PLACE), true).await;
 
         assert_eq!(notices, [Notice::Failed(1, PlayError::NoConnection)]);
         assert_eq!(
@@ -971,7 +1029,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn new_accounts_join_the_longest_running_one() {
         let (sessions, fake) = sessions(None);
-        sessions.play(&[1, 2, 3, 4], None, true).await;
+        sessions.play_through(&[1, 2, 3, 4], None, true).await;
         // 1 is somewhere else, and 2 isn't in the game yet.
         for (user_id, place_id) in [(1, OTHER_PLACE), (2, PLACE), (3, PLACE), (4, PLACE)] {
             fake.say(user_id, joining(&server_of(user_id), place_id))
@@ -981,23 +1039,23 @@ mod tests {
             }
         }
 
-        let notices = sessions.play(&[5, 6], Some(PLACE), true).await;
+        let notices = sessions.play_through(&[5, 6], Some(PLACE), true).await;
 
         assert_eq!(notices, []);
         let server = Some(server_of(3));
         assert_eq!(fake.targets()[4..], [(5, server.clone()), (6, server)]);
 
         // Without the same server they go anywhere.
-        sessions.play(&[7], Some(PLACE), false).await;
+        sessions.play_through(&[7], Some(PLACE), false).await;
         assert_eq!(fake.targets()[6], (7, None));
     }
 
     #[tokio::test(start_paused = true)]
     async fn running_accounts_are_skipped() {
         let (sessions, fake) = sessions(Some(SECOND));
-        sessions.play(&[1], Some(PLACE), true).await;
+        sessions.play_through(&[1], Some(PLACE), true).await;
 
-        let notices = sessions.play(&[1, 2], Some(PLACE), false).await;
+        let notices = sessions.play_through(&[1, 2], Some(PLACE), false).await;
 
         assert_eq!(notices, [Notice::AlreadyRunning(1)]);
         assert_eq!(fake.targets(), [(1, None), (2, None)]);
@@ -1009,8 +1067,8 @@ mod tests {
         let (sessions, fake) = sessions(Some(SECOND));
 
         let (first, second) = tokio::join!(
-            sessions.play(&[1, 2], Some(PLACE), true),
-            sessions.play(&[1, 2], Some(PLACE), true),
+            sessions.play_through(&[1, 2], Some(PLACE), true),
+            sessions.play_through(&[1, 2], Some(PLACE), true),
         );
 
         assert_eq!(first, []);
@@ -1024,7 +1082,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn teleport_updates_ids() {
         let (sessions, fake) = sessions(None);
-        sessions.play(&[1], Some(PLACE), true).await;
+        sessions.play_through(&[1], Some(PLACE), true).await;
         fake.say(1, LogEvent::Player { user_id: 1 }).await;
         assert_eq!(one(&sessions).phase, Phase::Starting);
 
@@ -1051,7 +1109,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn leaving_a_game_leads_to_the_app() {
         let (sessions, fake) = sessions(None);
-        sessions.play(&[1], Some(PLACE), true).await;
+        sessions.play_through(&[1], Some(PLACE), true).await;
         for event in [joining(&server_of(1), PLACE), LogEvent::Joined] {
             fake.say(1, event).await;
         }
@@ -1073,7 +1131,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_join_that_takes_too_long_fails() {
         let (sessions, fake) = sessions(None);
-        sessions.play(&[1], Some(PLACE), true).await;
+        sessions.play_through(&[1], Some(PLACE), true).await;
         fake.say(1, joining(&server_of(1), PLACE)).await;
 
         sleep(JOIN_WITHIN - SECOND).await;
@@ -1092,7 +1150,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn ended_process_disappears() {
         let (sessions, fake) = sessions(Some(SECOND));
-        sessions.play(&[1, 2], Some(PLACE), true).await;
+        sessions.play_through(&[1, 2], Some(PLACE), true).await;
         // Until the log of 2 has told the game id too.
         sleep(2 * SECOND).await;
         let changes = sessions.changes();
@@ -1103,7 +1161,7 @@ mod tests {
         assert_eq!(users(&sessions), [2]);
         // It can be started again, and joins the other one's group.
         fake.say(2, LogEvent::Joined).await;
-        assert_eq!(sessions.play(&[1], Some(PLACE), true).await, []);
+        assert_eq!(sessions.play_through(&[1], Some(PLACE), true).await, []);
         assert_eq!(fake.targets()[2], (1, Some(server_of(1))));
         assert_eq!(users(&sessions), [2, 1]);
     }
@@ -1112,7 +1170,7 @@ mod tests {
     async fn no_place_opens_the_app_for_each() {
         let (sessions, fake) = sessions(None);
 
-        let notices = sessions.play(&[1, 2], None, true).await;
+        let notices = sessions.play_through(&[1, 2], None, true).await;
 
         assert_eq!(notices, []);
         assert_eq!(fake.times(), [0, 3]);
@@ -1128,7 +1186,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn closing_a_running_account_closes_its_client() {
         let (sessions, fake) = sessions(None);
-        sessions.play(&[1, 2], None, false).await;
+        sessions.play_through(&[1, 2], None, false).await;
 
         sessions.close(1).await;
         sleep(SECOND).await;
@@ -1163,11 +1221,18 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_client_that_opens_just_after_closing_is_closed() {
         let (sessions, fake) = sessions(None);
-        let started = fake.start(1, Arc::new(|| Some(Target::default()))).await;
+        let group = Group {
+            place_id: None,
+            same_server: false,
+            notices: mpsc::unbounded_channel().0,
+            members: Mutex::default(),
+        };
+        let route: Route = Arc::new(|| Some(Target::default()));
+        let started = fake.start(1, route, &group.notices).await;
         let started = started.unwrap().unwrap();
 
         // No such run is listed anymore.
-        let listed = sessions.inner.clone().opened(7, started).await;
+        let listed = sessions.inner.clone().opened(&group, 7, started).await;
 
         assert!(!listed);
         assert_eq!(fake.state().closed, [handle(1)]);
@@ -1185,7 +1250,7 @@ mod tests {
         assert!(playing.await.unwrap_err().is_cancelled());
 
         assert_eq!(users(&sessions), [1]);
-        assert_eq!(sessions.play(&[2, 3], Some(PLACE), true).await, []);
+        assert_eq!(sessions.play_through(&[2, 3], Some(PLACE), true).await, []);
         assert_eq!(users(&sessions), [1, 2, 3]);
         assert!(fake.state().closed.is_empty());
     }

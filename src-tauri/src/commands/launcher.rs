@@ -1,13 +1,11 @@
 //! What the commands do. Tauri isn't needed here, so tests can run it.
 
-use std::collections::HashMap;
 use std::future::poll_fn;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 use std::{io, thread};
 
-use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{mpsc, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::sleep;
@@ -45,22 +43,10 @@ pub struct Launcher<S, C> {
     /// Changes when the store or something in Windows may have changed.
     changed: watch::Sender<()>,
     notices: mpsc::UnboundedSender<String>,
-    told: Mutex<Told>,
     names: Mutex<Names>,
     /// Held while accounts are listed as running or one is removed, so that
     /// none is removed that is just being started.
     one_at_a_time: tokio::sync::Mutex<()>,
-}
-
-/// The notices one play gave that aren't repeated in it.
-type Once = Arc<Mutex<Vec<Notice>>>;
-
-/// Late notices don't say to which play they belong.
-#[derive(Default)]
-struct Told {
-    newest: Once,
-    /// By user id, the play in which the account was started last.
-    of: HashMap<u64, Once>,
 }
 
 impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
@@ -79,7 +65,6 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
             computer,
             changed: watch::Sender::new(()),
             notices,
-            told: Mutex::default(),
             names: Mutex::default(),
             one_at_a_time: tokio::sync::Mutex::default(),
         })
@@ -155,29 +140,6 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
                     this.check_again();
                 }
             });
-        }
-    }
-
-    /// Passes on what goes wrong after a play is over. Listens from now on, so
-    /// call it before the first play. Never ends.
-    pub fn tell_late_notices(self: &Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
-        let this = self.clone();
-        let mut late = this.sessions.late_notices();
-        async move {
-            loop {
-                match late.recv().await {
-                    Ok(notice) => {
-                        let once = {
-                            let told = locked(&this.told);
-                            let of = user_of(notice).and_then(|user_id| told.of.get(&user_id));
-                            of.unwrap_or(&told.newest).clone()
-                        };
-                        this.tell_of_play(&once, notice).await;
-                    }
-                    Err(RecvError::Lagged(_)) => {}
-                    Err(RecvError::Closed) => return,
-                }
-            }
         }
     }
 
@@ -398,8 +360,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         if selected.is_empty() {
             return;
         }
-        let (running, users): (Vec<u64>, Vec<u64>) =
-            selected.iter().partition(|&&id| self.is_running(id));
+        let users = selected.clone();
         self.save(move |store| {
             store.update(|saved| {
                 saved.settings.selected = selected;
@@ -407,27 +368,14 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
             })
         })
         .await;
-        // `Sessions` would tell this only when all others are open.
-        for user_id in running {
-            let name = notices::name_of(&saved, user_id);
-            self.tell(notices::of_play(Notice::AlreadyRunning(user_id), name));
-        }
-        if users.is_empty() {
-            return;
-        }
 
-        let once = Once::default();
-        {
-            let mut told = locked(&self.told);
-            told.newest = once.clone();
-            told.of.extend(users.iter().map(|&id| (id, once.clone())));
-        }
+        let (sender, notices) = mpsc::unbounded_channel();
+        tokio::spawn(self.clone().tell_of_play(notices));
         let this = self.clone();
         let same_server = saved.settings.same_server;
         let mut play = Box::pin(async move {
-            for notice in this.sessions.play(&users, place_id, same_server).await {
-                this.tell_of_play(&once, notice).await;
-            }
+            let sessions = &this.sessions;
+            sessions.play(&users, place_id, same_server, sender).await;
         });
         // The first step lists the accounts. The rest is a task of its own, so
         // that nothing breaks it off.
@@ -453,17 +401,20 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         let _ = self.notices.send(text.into());
     }
 
-    async fn tell_of_play(&self, once: &Once, notice: Notice) {
-        if let Some(same) = same_for_all(notice) {
-            let mut once = locked(once);
-            if once.contains(&same) {
-                return;
+    /// Passes on the notices of one play, until all its clients are gone.
+    async fn tell_of_play(self: Arc<Self>, mut notices: mpsc::UnboundedReceiver<Notice>) {
+        let mut told = Vec::new();
+        while let Some(notice) = notices.recv().await {
+            if let Some(once) = once_per_play(notice) {
+                if told.contains(&once) {
+                    continue;
+                }
+                told.push(once);
             }
-            once.push(same);
+            let saved = self.on_store(Store::saved).await;
+            let name = user_of(notice).map_or("", |user_id| notices::name_of(&saved, user_id));
+            self.tell(notices::of_play(notice, name));
         }
-        let saved = self.on_store(Store::saved).await;
-        let name = user_of(notice).map_or("", |user_id| notices::name_of(&saved, user_id));
-        self.tell(notices::of_play(notice, name));
     }
 
     /// Saves what the person changed. If that fails it says so and is false.
@@ -498,13 +449,16 @@ fn is_known(saved: &Saved, user_id: u64) -> bool {
 /// The account the notice is about.
 fn user_of(notice: Notice) -> Option<u64> {
     match notice {
-        Notice::AlreadyRunning(user_id) | Notice::Failed(user_id, _) => Some(user_id),
+        Notice::AlreadyRunning(user_id)
+        | Notice::Failed(user_id, _)
+        | Notice::LoginNotSaved(user_id) => Some(user_id),
         Notice::MaybeDifferentServers => None,
     }
 }
 
-/// The notice without its account, if one of its kind is enough for a play.
-fn same_for_all(notice: Notice) -> Option<Notice> {
+/// What a play tells only once, None if it may repeat it. Those that fit all
+/// accounts come without theirs.
+fn once_per_play(notice: Notice) -> Option<Notice> {
     match notice {
         Notice::Failed(
             _,
@@ -513,7 +467,7 @@ fn same_for_all(notice: Notice) -> Option<Notice> {
             | PlayError::NotInstalled
             | PlayError::Other),
         ) => Some(Notice::Failed(0, error)),
-        Notice::MaybeDifferentServers => Some(notice),
+        Notice::MaybeDifferentServers | Notice::LoginNotSaved(_) => Some(notice),
         Notice::Failed(_, PlayError::LoginExpired | PlayError::TimedOut)
         | Notice::AlreadyRunning(_) => None,
     }
@@ -558,7 +512,7 @@ fn renew_session(store: &Store, user_id: u64, old: &Secret, new: &Secret) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::fs;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -570,7 +524,7 @@ mod tests {
 
     use super::super::snapshot::PhaseName;
     use crate::log_reader::LogEvent;
-    use crate::sessions::{Route, Started};
+    use crate::sessions::{Notices, Route, Started};
 
     const COOKIE: &str = "_|WARNING:-DO-NOT-SHARE-THIS.--fake-test-cookie-1234567890";
     const WHO: &str = "/v1/users/authenticated";
@@ -584,6 +538,8 @@ mod tests {
     #[derive(Default)]
     struct Clients {
         errors: HashMap<u64, PlayError>,
+        /// Roblox renews the logins, and they can't be saved.
+        loses_logins: bool,
         /// The accounts that were started, and with which place.
         starts: Vec<(u64, Option<u64>)>,
         open: HashMap<u64, Client>,
@@ -596,8 +552,19 @@ mod tests {
     }
 
     impl Starter for FakeRoblox {
-        async fn start(&self, user_id: u64, route: Route) -> Result<Option<Started>, PlayError> {
+        async fn start(
+            &self,
+            user_id: u64,
+            route: Route,
+            notices: &Notices,
+        ) -> Result<Option<Started>, PlayError> {
             let target = route().unwrap();
+            if locked(&self.0).loses_logins {
+                // Twice, as if an update made it start again.
+                for _ in 0..2 {
+                    notices.send(Notice::LoginNotSaved(user_id)).unwrap();
+                }
+            }
             sleep(OPENING).await;
             let mut clients = locked(&self.0);
             clients.starts.push((user_id, target.place_id));
@@ -928,6 +895,7 @@ mod tests {
         test.launcher.play(&[1], "").await;
 
         test.launcher.play(&[1, 2], "").await;
+        sleep(Duration::from_millis(1)).await;
 
         assert_eq!(test.told(), ["User 1 is already running."]);
         assert_eq!(test.listed(), [1, 2]);
@@ -976,9 +944,55 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_expired_login_is_told_while_the_next_one_starts() {
+        let mut test = Test::new();
+        locked(&test.roblox.0).errors = HashMap::from([(1, PlayError::LoginExpired)]);
+
+        test.launcher.play(&[1, 2], "").await;
+        sleep(OPENING + Duration::from_secs(1)).await;
+
+        assert_eq!(test.told(), ["User 1 has to log in again."]);
+        assert_eq!(test.listed(), [2]);
+        assert!(locked(&test.roblox.0).open.is_empty());
+        sleep(OPENING).await;
+        assert_eq!(locked(&test.roblox.0).open.len(), 1);
+        assert!(test.told().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_login_is_told_once_per_account_and_play() {
+        let mut test = Test::new();
+        locked(&test.roblox.0).loses_logins = true;
+        let texts = [1, 2].map(|id| {
+            format!("Couldn't save the new login of User {id}. You may have to log in again.")
+        });
+
+        for _ in 0..2 {
+            test.launcher.play(&[1, 2], "").await;
+            sleep(3 * OPENING).await;
+            assert_eq!(test.told(), texts);
+            for user_id in [1, 2] {
+                test.roblox.end(user_id, Ok(())).await;
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plays_that_overlap_each_give_their_notices() {
+        let mut test = Test::new();
+        locked(&test.roblox.0).errors =
+            HashMap::from([1, 2, 3].map(|id| (id, PlayError::NoConnection)));
+
+        test.launcher.play(&[1, 2], "").await;
+        test.launcher.play(&[3], "").await;
+        sleep(4 * OPENING).await;
+
+        assert_eq!(test.told(), ["No internet connection."; 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn late_notices_belong_to_their_play() {
         let mut test = Test::new();
-        tokio::spawn(test.launcher.tell_late_notices());
         locked(&test.roblox.0).errors = HashMap::from([(3, PlayError::NoConnection)]);
         test.launcher.play(&[1, 2, 3], "").await;
         sleep(4 * OPENING).await;
