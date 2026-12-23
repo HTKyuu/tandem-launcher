@@ -37,6 +37,8 @@ struct Lost {
     counts_at: Instant,
     code: Option<u32>,
     reason: Option<String>,
+    /// Whether Roblox's sentence speaks of idling, if there is one.
+    for_idling: Option<bool>,
     /// It ended when Roblox kicks hidden accounts for idling.
     in_idle_time: bool,
 }
@@ -58,11 +60,17 @@ impl Heard {
 
     /// Scripts in a game could perhaps fake lines, so this only decides what is
     /// shown, which server others join and whether the account joins again. What
-    /// comes while the launcher closes the client says nothing.
+    /// comes while the launcher closes the client only counts if it stays open.
     pub fn hear(&mut self, entry: &mut Entry, event: LogEvent) {
         if entry.closing {
+            if let LogEvent::Left | LogEvent::ClientDisconnect | LogEvent::ConnectionEnded = event {
+                entry.left_while_closing();
+            }
             return;
         }
+        // If its log says that it left. Nobody can do that by hand while it is
+        // hidden.
+        let could_not_join = entry.running.hidden && entry.did_not_get_in();
         let running = &mut entry.running;
         match event {
             LogEvent::Joining { game_id, place_id } => {
@@ -96,6 +104,9 @@ impl Heard {
             // Whoever leaves does it before the connection ends.
             LogEvent::Left if self.lost.is_some() => {}
             LogEvent::Left if matches!(running.phase, Phase::Kicked | Phase::Disconnected) => {}
+            LogEvent::Left if could_not_join => {
+                self.join_until = Some(Instant::now());
+            }
             LogEvent::Left => {
                 self.join_until = None;
                 // While joining this can be a late line about the server before.
@@ -105,11 +116,28 @@ impl Heard {
                 }
                 running.phase = Phase::InApp;
                 running.game_id = None;
+                if !running.hidden {
+                    entry.stop_rejoining();
+                }
             }
             // Just after joining it is about the server before.
             LogEvent::ClientDisconnect if joined_within(entry, MOVES_WITHIN) => {}
-            LogEvent::ClientDisconnect | LogEvent::ConnectionEnded => self.lose(entry, None, None),
-            LogEvent::Disconnected { code, reason } => self.lose(entry, code, reason),
+            LogEvent::ClientDisconnect | LogEvent::ConnectionEnded => {
+                self.lose(entry);
+            }
+            LogEvent::Disconnected {
+                code,
+                reason,
+                for_idling,
+            } => {
+                if let Some(lost) = self.lose(entry) {
+                    if lost.code.is_none() || code == Some(IDLE_CODE) {
+                        lost.code = code.or(lost.code);
+                    }
+                    lost.reason = lost.reason.take().or(reason);
+                    lost.for_idling = lost.for_idling.max(for_idling);
+                }
+            }
         }
     }
 
@@ -118,23 +146,20 @@ impl Heard {
         self.join_until = Some(Instant::now() + JOIN_WITHIN);
     }
 
-    /// Several lines tell about the same end.
-    fn lose(&mut self, entry: &Entry, code: Option<u32>, reason: Option<String>) {
-        // Otherwise it is about a server that it left already.
+    /// Several lines tell about the same end. None if it is about a server that it
+    /// left already.
+    fn lose(&mut self, entry: &Entry) -> Option<&mut Lost> {
         if entry.running.phase != Phase::InGame {
-            return;
+            return None;
         }
         self.server = None;
-        let lost = self.lost.get_or_insert_with(|| Lost {
+        Some(self.lost.get_or_insert_with(|| Lost {
             counts_at: Instant::now() + MOVES_WITHIN,
             code: None,
             reason: None,
+            for_idling: None,
             in_idle_time: is_idle_time(entry),
-        });
-        if lost.code.is_none() || code == Some(IDLE_CODE) {
-            lost.code = code.or(lost.code);
-        }
-        lost.reason = lost.reason.take().or(reason);
+        }))
     }
 
     /// The connection is lost for good, or a join took too long.
@@ -142,15 +167,21 @@ impl Heard {
         let lost = self.lost.take();
         self.join_until = None;
         if entry.closing {
+            if lost.is_some() {
+                entry.left_while_closing();
+            }
             return;
         }
         let Some(lost) = lost else {
             entry.running.phase = Phase::Failed;
             return;
         };
-        let is_idle = lost
-            .code
-            .map_or(lost.in_idle_time, |code| code == IDLE_CODE);
+        // The code tells most surely, then the sentence, and the time only without
+        // both.
+        let is_idle = match lost.code {
+            Some(code) => code == IDLE_CODE,
+            None => lost.for_idling.unwrap_or(lost.in_idle_time),
+        };
         entry.running.phase = if is_idle {
             Phase::Kicked
         } else {

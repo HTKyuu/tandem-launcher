@@ -99,6 +99,8 @@ pub enum Notice {
     LoginNotSaved(u64),
     /// It was kicked for idling, and joining again by itself didn't work.
     RejoinFailed(u64),
+    /// Its Roblox didn't close, so it didn't start again.
+    NotClosed(u64),
 }
 
 /// Where the notices of one `play` go as soon as something happens, also after
@@ -178,7 +180,8 @@ struct Inner<S> {
     late_timeouts: AtomicU64,
     /// Counts the entries there have been.
     runs: AtomicU64,
-    /// Hidden windows go back on the taskbar instead of being shown.
+    /// The app is quitting. Hidden windows go back on the taskbar instead of being
+    /// shown, and nobody rejoins.
     quits: AtomicBool,
     /// Accounts rejoin by themselves after an idle kick.
     rejoins: AtomicBool,
@@ -463,6 +466,12 @@ impl<S: Starter + 'static> Sessions<S> {
         entries.iter().map(|entry| entry.running.clone()).collect()
     }
 
+    /// How many accounts start, or have a Roblox that is open.
+    pub fn open(&self) -> usize {
+        let entries = self.inner.entries();
+        entries.iter().filter(|e| e.is_open_or_starts()).count()
+    }
+
     /// Closes the account's Roblox, or cancels its start.
     pub async fn close(&self, user_id: u64) {
         let handle = self.inner.change(|entries| {
@@ -502,12 +511,17 @@ impl<S: Starter + 'static> Sessions<S> {
         });
     }
 
+    /// From now on nobody rejoins.
+    pub fn begin_to_quit(&self) {
+        self.inner.quits.store(true, Ordering::SeqCst);
+    }
+
     /// Puts every hidden window back on the taskbar and returns once that is done,
     /// because the app quits. Needs `watch_windows`, and gives up after 5 seconds.
     pub async fn put_back_hidden(&self) {
         let inner = &self.inner;
         let mut changes = self.changes();
-        inner.quits.store(true, Ordering::SeqCst);
+        self.begin_to_quit();
         inner.change(|entries| {
             for entry in entries {
                 entry.running.hidden = false;
@@ -908,7 +922,7 @@ impl<S: Starter + 'static> Inner<S> {
             entry.is_some_and(|entry| entry.stays_after_end(error.is_some()))
         });
         if stays {
-            self.rejoin_by_itself(run, &notices);
+            self.try_failed(run, error, &notices);
             return;
         }
         if let Some(entry) = self.remove(run)
@@ -1002,6 +1016,8 @@ mod tests {
         visible: HashSet<u64>,
         /// They don't do what they are told.
         hang: bool,
+        /// The accounts whose client doesn't close.
+        stuck: HashSet<u64>,
         /// How long it takes to tell them.
         act_takes: Duration,
         /// What the clients were told, and after how many milliseconds.
@@ -1015,6 +1031,7 @@ mod tests {
         events: mpsc::Sender<LogEvent>,
         ended: oneshot::Sender<Result<(), PlayError>>,
         updating: watch::Sender<bool>,
+        route: Route,
     }
 
     /// Notes the end of a start, also of a cancelled one.
@@ -1134,6 +1151,7 @@ mod tests {
                 events: sender,
                 ended: end,
                 updating,
+                route,
             };
             self.state().clients.insert(handle(user_id), client);
             Ok(Some(Started {
@@ -1148,7 +1166,9 @@ mod tests {
             sleep(SECOND).await;
             let mut state = self.state();
             state.closed.push(handle);
-            state.clients.remove(&handle);
+            if !state.stuck.contains(&(handle - 100)) {
+                state.clients.remove(&handle);
+            }
         }
 
         async fn act(&self, handle: u64, action: Action) {
@@ -1198,6 +1218,7 @@ mod tests {
             closed: Vec::new(),
             visible: HashSet::new(),
             hang: false,
+            stuck: HashSet::new(),
             act_takes: Duration::ZERO,
             acts: Vec::new(),
             looks: Vec::new(),

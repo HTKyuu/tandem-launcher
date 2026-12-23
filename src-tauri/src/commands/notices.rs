@@ -41,6 +41,7 @@ pub fn of_play(notice: Notice, name: &str) -> String {
     match notice {
         Notice::AlreadyRunning(_) => format!("{name} is already running."),
         Notice::CloseFirst(_) => format!("Close {name} first, then press Play again."),
+        Notice::NotClosed(_) => format!("Couldn't close Roblox for {name}."),
         Notice::MaybeDifferentServers => "The accounts may be in different servers.".into(),
         Notice::LoginNotSaved(_) => login_not_saved(name),
         Notice::RejoinFailed(_) => {
@@ -178,6 +179,10 @@ mod tests {
             (
                 play(Notice::RejoinFailed(1)),
                 "NovaBuilds couldn't rejoin. Use Rejoin server in its menu.",
+            ),
+            (
+                play(Notice::NotClosed(1)),
+                "Couldn't close Roblox for NovaBuilds.",
             ),
             (NOT_SAVED.into(), "Couldn't save your changes."),
             (

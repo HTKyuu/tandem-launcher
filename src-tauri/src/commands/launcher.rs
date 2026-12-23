@@ -416,6 +416,14 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         self.sessions.set_hidden(users, hidden);
     }
 
+    /// From now on nothing new begins. False if that was so already.
+    pub fn begin_to_quit(&self) -> bool {
+        // First, or a waiting rejoin could still close a Roblox that then can't be
+        // opened again.
+        self.sessions.begin_to_quit();
+        self.requests.close()
+    }
+
     /// Puts every hidden window back on the taskbar and returns once that is done.
     pub async fn put_back_hidden(&self) {
         self.sessions.put_back_hidden().await;
@@ -500,9 +508,10 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         self.sessions.close(user_id).await;
     }
 
-    /// How many accounts start or run.
+    /// How many accounts start or have a Roblox that is open. One that is only
+    /// listed as kicked doesn't count.
     pub fn running(&self) -> usize {
-        self.sessions.running().len()
+        self.sessions.open()
     }
 
     /// The accounts that start or run, in the order of starting.
@@ -597,7 +606,8 @@ fn user_of(notice: Notice) -> Option<u64> {
         | Notice::CloseFirst(user_id)
         | Notice::Failed(user_id, _)
         | Notice::LoginNotSaved(user_id)
-        | Notice::RejoinFailed(user_id) => Some(user_id),
+        | Notice::RejoinFailed(user_id)
+        | Notice::NotClosed(user_id) => Some(user_id),
         Notice::MaybeDifferentServers => None,
     }
 }
@@ -617,7 +627,8 @@ fn once_per_play(notice: Notice) -> Option<Notice> {
         )
         | Notice::AlreadyRunning(_)
         | Notice::CloseFirst(_)
-        | Notice::RejoinFailed(_) => None,
+        | Notice::RejoinFailed(_)
+        | Notice::NotClosed(_) => None,
     }
 }
 
@@ -1153,6 +1164,7 @@ mod tests {
         let kick = LogEvent::Disconnected {
             code: Some(278),
             reason: None,
+            for_idling: None,
         };
         for event in [joining, LogEvent::Joined, kick] {
             test.roblox.say(user_id, event).await;
@@ -1239,6 +1251,47 @@ mod tests {
         sleep(2 * OPENING).await;
         assert_eq!(test.starts().len(), 3);
         assert!(locked(&test.roblox.0).open.contains_key(&2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_rejoin_closes_nothing_once_the_app_quits() {
+        let test = Test::any_server();
+        test.launcher.play(&[1, 2], "1818").await;
+        sleep(3 * OPENING).await;
+        for user_id in [1, 2] {
+            test.roblox.say(user_id, LogEvent::Joined).await;
+        }
+        test.launcher.rejoin(&[1, 2], true);
+        sleep(OPENING / 2).await;
+
+        // Before anything else of quitting happens.
+        assert!(test.launcher.begin_to_quit());
+        sleep(3 * OPENING).await;
+
+        assert!(!test.launcher.begin_to_quit());
+        assert!(test.launcher.requests.is_closed());
+        assert!(locked(&test.roblox.0).open.contains_key(&2));
+        assert_eq!(test.starts().len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kicked_row_without_roblox_does_not_count_as_running() {
+        let test = Test::any_server();
+        test.set(|settings| settings.rejoin = true).await;
+        test.launcher.play(&[1], "1818").await;
+        assert_eq!(test.launcher.running(), 1);
+        sleep(2 * OPENING).await;
+        locked(&test.roblox.0)
+            .errors
+            .insert(1, PlayError::NoConnection);
+
+        idle_kick(&test, 1).await;
+        // It will be tried again soon.
+        assert_eq!(test.launcher.running(), 1);
+        sleep(Duration::from_secs(60)).await;
+
+        assert_eq!(test.listed(), [1]);
+        assert_eq!(test.launcher.running(), 0);
     }
 
     #[tokio::test]

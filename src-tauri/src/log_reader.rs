@@ -33,6 +33,8 @@ pub enum LogEvent {
         code: Option<u32>,
         /// Plain text for the person, without links and secrets.
         reason: Option<String>,
+        /// Whether the whole sentence speaks of idling, if there is one.
+        for_idling: Option<bool>,
     },
 }
 
@@ -42,6 +44,8 @@ const LONGEST_LINE: usize = 64 * 1024;
 /// Of the reason for the person, in characters.
 const LONGEST_REASON: usize = 120;
 const LONGEST_WORD: usize = 30;
+/// Numbers with this many digits are ids.
+const DIGITS_OF_AN_ID: usize = 6;
 
 /// How much earlier than the start a log may have been created.
 const TOLERANCE: Duration = Duration::from_secs(2);
@@ -58,6 +62,8 @@ const REASON_CODES: [&str; 2] = [
     "Disconnect reason received: ",
 ];
 const REASON_SENTENCE: &str = "Client has been disconnected with reason:";
+/// One of these is in a sentence about idling, in English or German.
+const IDLE_WORDS: [&str; 4] = ["idle", "inactiv", "inaktiv", "untätig"];
 
 /// What a line of the log says. The text of a line can come from chat and
 /// scripts, so everything counts only where Roblox itself writes it.
@@ -95,6 +101,7 @@ fn read_end(message: &str) -> Option<LogEvent> {
         return Some(LogEvent::Disconnected {
             code: None,
             reason: plain_reason(sentence),
+            for_idling: speaks_of_idling(sentence),
         });
     }
     let mut codes = REASON_CODES.iter();
@@ -103,6 +110,7 @@ fn read_end(message: &str) -> Option<LogEvent> {
     Some(LogEvent::Disconnected {
         code: digits.parse().ok(),
         reason: None,
+        for_idling: None,
     })
 }
 
@@ -115,8 +123,15 @@ fn split_line(line: &str) -> Option<(&str, &str)> {
     rest.split_once("] ")
 }
 
-/// Shortens the reason and leaves out what looks like a link, a ticket or a
-/// cookie. None if nothing is left.
+/// None without a sentence.
+fn speaks_of_idling(sentence: &str) -> Option<bool> {
+    let sentence = sentence.trim().to_lowercase();
+    let speaks = IDLE_WORDS.iter().any(|word| sentence.contains(word));
+    (!sentence.is_empty()).then_some(speaks)
+}
+
+/// Shortens the reason and leaves out what looks like a link, an id, a
+/// ticket or a cookie. None if nothing is left.
 fn plain_reason(sentence: &str) -> Option<String> {
     let words = sentence.split_whitespace().filter(|word| is_harmless(word));
     let reason = words.collect::<Vec<_>>().join(" ");
@@ -129,8 +144,8 @@ fn plain_reason(sentence: &str) -> Option<String> {
     (!reason.is_empty()).then_some(reason)
 }
 
-/// Links have a dot between letters or a colon inside, and tickets and cookies
-/// are long.
+/// Links have a slash, a dot between letters or a colon inside, and tickets and
+/// cookies are long.
 fn is_harmless(word: &str) -> bool {
     let chars: Vec<char> = word.chars().collect();
     let is_joined = |three: &[char]| {
@@ -140,7 +155,11 @@ fn is_harmless(word: &str) -> bool {
         let is_dot = *middle == '.' && before.is_alphabetic() && after.is_alphabetic();
         is_dot || *middle == ':' && !(before.is_numeric() && after.is_numeric())
     };
-    chars.len() <= LONGEST_WORD && !chars.windows(3).any(is_joined)
+    let is_id = |digits: &[char]| digits.iter().all(char::is_ascii_digit);
+    chars.len() <= LONGEST_WORD
+        && !word.contains(['/', '\\'])
+        && !chars.windows(DIGITS_OF_AN_ID).any(is_id)
+        && !chars.windows(3).any(is_joined)
 }
 
 fn read_join(message: &str) -> Option<LogEvent> {
@@ -395,7 +414,32 @@ mod tests {
         Some(LogEvent::Disconnected {
             code,
             reason: reason.map(String::from),
+            for_idling: reason.map(|_| true),
         })
+    }
+
+    #[test]
+    fn a_sentence_tells_whether_it_was_for_idling() {
+        for (sentence, expected) in [
+            (
+                "You were disconnected for being IDLE 20 minutes",
+                Some(true),
+            ),
+            ("Kicked for inactivity", Some(true)),
+            ("20 Minuten Inaktivität", Some(true)),
+            ("Du warst UNTÄTIG", Some(true)),
+            ("You were kicked by the game", Some(false)),
+            // Also if none of it is shown.
+            ("https://evil.example/x", Some(false)),
+            ("https://evil.example/idle", Some(true)),
+            ("  ", None),
+        ] {
+            let line = format!("{START} [FLog::Network] {REASON_SENTENCE} {sentence}");
+            let Some(LogEvent::Disconnected { for_idling, .. }) = read_line(&line) else {
+                panic!("{line}");
+            };
+            assert_eq!(for_idling, expected, "{sentence}");
+        }
     }
 
     #[test]
@@ -469,6 +513,9 @@ mod tests {
             (".ROBLOSECURITY=_|WARNING:-DO-NOT-SHARE-THIS.--abc", None),
             (&format!("Bad ticket {ticket}"), Some("Bad ticket")),
             ("a\u{7}b", Some("ab")),
+            ("Player 1234567 in ab123456c left", Some("Player in left")),
+            ("Error 12345 at 10:30", Some("Error 12345 at 10:30")),
+            ("Go to /games/x or C:\\Users\\me now", Some("Go to or now")),
             (" ", None),
         ] {
             assert_eq!(plain_reason(sentence).as_deref(), expected, "{sentence}");

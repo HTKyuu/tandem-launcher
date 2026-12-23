@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use tokio::time::sleep;
+use tokio::sync::MutexGuard;
+use tokio::time::{sleep, timeout};
 
-use super::{Entry, Group, Inner, Notice, Notices, Phase, PlayError, Sessions, Starter};
+use super::{Entry, Group, Inner, Notice, Notices, Phase, PlayError, Running, Sessions, Starter};
 use super::{Window, now_ms};
 use crate::link::Target;
 
@@ -18,6 +19,9 @@ const STAYED_AFTER: Duration = Duration::from_secs(10 * 60);
 /// How long nothing is tried after a failed try, because Roblox or the internet
 /// may need a moment.
 const TRY_AGAIN_AFTER: Duration = Duration::from_secs(10);
+/// How long the others wait for one that doesn't close. Roblox gets 5 seconds to
+/// do it by itself, and is ended then.
+const CLOSE_WITHIN: Duration = Duration::from_secs(15);
 
 /// The account is to start again as soon as it is its turn.
 #[derive(Clone, Copy)]
@@ -25,6 +29,8 @@ pub(super) struct Again {
     same_server: bool,
     /// The person didn't ask for it.
     pub(super) by_itself: bool,
+    /// While it is being closed its log said that it is out of the game.
+    left_game: bool,
 }
 
 /// The rejoins by itself since the account last stayed in a game.
@@ -47,6 +53,7 @@ struct Turn {
     to: Target,
     /// Its client, which has to be closed first.
     handle: Option<u64>,
+    before: Running,
 }
 
 impl Entry {
@@ -57,8 +64,29 @@ impl Entry {
         !is_starting && !is_wanted && !self.closing && self.running.place_id.is_some()
     }
 
+    /// Whether quitting the launcher would leave a Roblox open or stop a start.
+    pub(super) fn is_open_or_starts(&self) -> bool {
+        self.handle.is_some() || self.again.is_some() || self.running.phase != Phase::Kicked
+    }
+
+    fn rejoins_by_itself(&self) -> bool {
+        self.again.is_some_and(|again| again.by_itself)
+    }
+
+    /// The person took over.
+    pub(super) fn stop_rejoining(&mut self) {
+        self.tries = Tries::default();
+        self.again = self.again.filter(|again| !again.by_itself);
+    }
+
+    pub(super) fn left_while_closing(&mut self) {
+        if let Some(again) = &mut self.again {
+            again.left_game = true;
+        }
+    }
+
     /// It was opened by itself, and never got into the game.
-    fn did_not_get_in(&self) -> bool {
+    pub(super) fn did_not_get_in(&self) -> bool {
         self.tries.count > 0 && self.window.joined_at.is_none()
     }
 
@@ -92,10 +120,9 @@ impl Entry {
             }
             return self.again.is_some();
         }
-        let rejoins_by_itself =
-            self.again.is_some_and(|again| again.by_itself) || self.did_not_get_in();
         // The person can close a window by hand if it isn't hidden.
-        let stays = rejoins_by_itself && (self.running.hidden || update_failed);
+        let stays = (self.rejoins_by_itself() || self.did_not_get_in())
+            && (self.running.hidden || update_failed);
         if stays {
             self.stay_kicked();
         }
@@ -131,6 +158,7 @@ impl Entry {
         self.again = Some(Again {
             same_server: is_first,
             by_itself: true,
+            left_game: false,
         });
         let wait = if is_first {
             Duration::ZERO
@@ -157,6 +185,7 @@ impl<S: Starter + 'static> Sessions<S> {
                     entry.again = Some(Again {
                         same_server,
                         by_itself: false,
+                        left_game: false,
                     });
                     wanted.push(entry.run);
                 }
@@ -209,15 +238,67 @@ impl<S: Starter + 'static> Inner<S> {
         }
     }
 
+    /// The account's client is gone or couldn't be opened, and the account stays
+    /// listed as kicked. Tries again unless that can't help.
+    pub(super) fn try_failed(
+        self: &Arc<Self>,
+        run: u64,
+        error: Option<PlayError>,
+        notices: &Notices,
+    ) {
+        let Some(error @ (PlayError::LoginExpired | PlayError::NotInstalled)) = error else {
+            return self.rejoin_by_itself(run, notices);
+        };
+        let user_id = self.change(|entries| {
+            let mut entries = entries.iter_mut().filter(|entry| entry.run == run);
+            // One that starts again by now finds out itself.
+            let entry = entries.find(|entry| entry.running.phase == Phase::Kicked)?;
+            entry.stop_rejoining();
+            Some(entry.running.user_id)
+        });
+        if let Some(user_id) = user_id {
+            let _ = notices.send(Notice::Failed(user_id, error));
+        }
+    }
+
+    /// Waits until nothing else starts. If the account joins by itself meanwhile,
+    /// that is waited for too, without holding up the others.
+    async fn wait_for_turn(&self, run: u64) -> MutexGuard<'_, ()> {
+        let joins_by_itself = || {
+            let entries = self.entries();
+            let mut entry = entries.iter().filter(|entry| entry.run == run);
+            entry.any(|entry| {
+                // `Starting` is only possible here after an update.
+                let joins = matches!(entry.running.phase, Phase::Starting | Phase::Joining);
+                joins && entry.rejoins_by_itself()
+            })
+        };
+        let mut changes = self.changes.subscribe();
+        loop {
+            // Can't fail, the sender is in `self`.
+            let _ = changes.wait_for(|_| !joins_by_itself()).await;
+            let one_group = self.one_group.lock().await;
+            if !joins_by_itself() {
+                return one_group;
+            }
+        }
+    }
+
     /// Waits for its turn, closes the account's client and opens a new one.
     async fn start_again(self: &Arc<Self>, run: u64, notices: &Notices) {
-        let _one_group = self.one_group.lock().await;
+        let _one_group = self.wait_for_turn(run).await;
         let Some(turn) = self.take_turn(run) else {
             return;
         };
         if let Some(handle) = turn.handle {
-            self.starter.close(handle).await;
-            self.client_gone(run).await;
+            let close = async {
+                self.starter.close(handle).await;
+                self.client_gone(run).await;
+            };
+            if timeout(CLOSE_WITHIN, close).await.is_err() && self.has_client(run) {
+                self.stays_open(run, turn.before, notices);
+                return;
+            }
             if self.quits() {
                 self.remove(run);
                 return;
@@ -249,7 +330,7 @@ impl<S: Starter + 'static> Inner<S> {
                 entry.again = None;
                 entry.stay_kicked();
             });
-            self.rejoin_by_itself(run, notices);
+            self.try_failed(run, Some(error), notices);
         } else if self.remove(run).is_some() {
             let _ = notices.send(Notice::Failed(turn.user_id, error));
         }
@@ -266,11 +347,16 @@ impl<S: Starter + 'static> Inner<S> {
             let Again {
                 same_server,
                 by_itself,
+                ..
             } = entry.again?;
             if self.quits() || by_itself && !self.rejoins() {
                 entry.again = None;
                 return None;
             }
+            if by_itself {
+                entry.know_server();
+            }
+            let before = entry.running.clone();
             entry.closing = entry.handle.is_some();
             entry.sent_to = None;
             let running = &mut entry.running;
@@ -285,19 +371,46 @@ impl<S: Starter + 'static> Inner<S> {
                     game_id: running.game_id.take().filter(|_| same_server),
                 },
                 handle: entry.handle,
+                before,
             })
         })
     }
 
+    /// The account's client didn't close, so everything is as it was `before`.
+    fn stays_open(&self, run: u64, before: Running, notices: &Notices) {
+        let user_id = self.change(|entries| {
+            let entry = entries.iter_mut().find(|entry| entry.run == run)?;
+            // None if the person closed it meanwhile.
+            let again = entry.again.take()?;
+            entry.closing = false;
+            entry.tries = Tries::default();
+            let left_game = again.left_game && before.phase == Phase::InGame;
+            entry.running = Running {
+                phase: if left_game {
+                    Phase::Disconnected
+                } else {
+                    before.phase
+                },
+                hidden: entry.running.hidden,
+                ..before
+            };
+            Some(entry.running.user_id)
+        });
+        if let Some(user_id) = user_id {
+            let _ = notices.send(Notice::NotClosed(user_id));
+        }
+    }
+
+    fn has_client(&self, run: u64) -> bool {
+        let entries = self.entries();
+        let entry = entries.iter().find(|entry| entry.run == run);
+        entry.is_some_and(|entry| entry.handle.is_some())
+    }
+
     /// Returns once `follow` has noted that the account's client is gone.
     async fn client_gone(&self, run: u64) {
-        let has_client = || {
-            let entries = self.entries();
-            let entry = entries.iter().find(|entry| entry.run == run);
-            entry.is_some_and(|entry| entry.handle.is_some())
-        };
         let mut changes = self.changes.subscribe();
         // Can't fail, the sender is in `self`.
-        let _ = changes.wait_for(|_| !has_client()).await;
+        let _ = changes.wait_for(|_| !self.has_client(run)).await;
     }
 }

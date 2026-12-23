@@ -106,10 +106,10 @@ fn ask(title: PCWSTR, text: PCWSTR, style: MESSAGEBOX_STYLE) -> bool {
 /// lost and hidden Roblox windows are back on the taskbar. Nobody else could
 /// bring those back. Roblox stays open.
 fn quit(app: &AppHandle) {
-    let requests = app.state::<App>().requests.clone();
-    if !requests.close() {
+    if !app.state::<App>().launcher.begin_to_quit() {
         return;
     }
+    let requests = app.state::<App>().requests.clone();
     // Also the one for logging in.
     for window in app.webview_windows().values() {
         let _ = window.hide();
