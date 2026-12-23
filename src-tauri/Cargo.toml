@@ -1,0 +1,24 @@
+[package]
+name = "tandem-launcher"
+version = "0.1.0"
+description = "Starts several Roblox accounts side by side"
+edition = "2024"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2.13", features = [] }
+tokio = { version = "1", features = ["sync"] }
+windows = { version = "0.101", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Threading",
+] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
