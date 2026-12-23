@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 use std::{env, fs};
 
@@ -108,11 +108,11 @@ fn commands(local: &Path, link: &Secret, use_fishstrap: bool) -> Vec<Command> {
     let fishstrap = Some(local.join("Fishstrap/Fishstrap.exe"))
         .filter(|program| program.is_file())
         .map(|program| {
-            let mut command = Command::new(program);
+            let mut command = quiet(program);
             command.arg("-player");
             command
         });
-    let directly = newest_roblox(&local.join("Roblox/Versions")).map(Command::new);
+    let directly = newest_roblox(&local.join("Roblox/Versions")).map(quiet);
 
     let mut commands: Vec<Command> = [fishstrap, directly].into_iter().flatten().collect();
     if !use_fishstrap {
@@ -122,6 +122,16 @@ fn commands(local: &Path, link: &Secret, use_fishstrap: bool) -> Vec<Command> {
         command.arg(link.expose());
     }
     commands
+}
+
+/// A program that doesn't get the streams of the terminal this one runs in.
+fn quiet(program: PathBuf) -> Command {
+    let mut command = Command::new(program);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
 }
 
 fn newest_roblox(versions: &Path) -> Option<PathBuf> {
@@ -281,8 +291,8 @@ unsafe extern "system" fn close_window(window: HWND, pid: LPARAM) -> BOOL {
 mod tests {
     use super::*;
     use std::fs::File;
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::{Child, Stdio};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Child;
     use std::thread;
     use std::time::SystemTime;
 
@@ -293,6 +303,7 @@ mod tests {
 
     const SOON: Duration = Duration::from_secs(5);
     const HELPER_MODE: &str = "TANDEM_TEST_HELPER";
+    const HELPER_ARGS: [&str; 3] = ["--exact", "processes::tests::helper", "--ignored"];
     const CLOSED_ITSELF: i32 = 7;
 
     /// A program with a window that these tests may close: this test program,
@@ -302,7 +313,7 @@ mod tests {
     impl Helper {
         fn start(mode: &str) -> Helper {
             let mut child = Command::new(env::current_exe().unwrap())
-                .args(["--exact", "processes::tests::helper", "--ignored"])
+                .args(HELPER_ARGS)
                 .env(HELPER_MODE, mode)
                 .stdout(Stdio::piped())
                 .spawn()
@@ -346,6 +357,23 @@ mod tests {
             thread::sleep(Duration::from_secs(30));
             std::process::exit(1);
         });
+        match mode.as_str() {
+            "starter" => {
+                let mut program = quiet(env::current_exe().unwrap());
+                program.args(HELPER_ARGS).env(HELPER_MODE, "talker");
+                let code = program.status().unwrap().code();
+                writeln!(std::io::stdout(), "it got {code:?}").unwrap();
+                return;
+            }
+            "talker" => {
+                writeln!(std::io::stdout(), "to stdout").unwrap();
+                writeln!(std::io::stderr(), "to stderr").unwrap();
+                let mut typed = Vec::new();
+                std::io::stdin().read_to_end(&mut typed).unwrap();
+                std::process::exit(typed.len() as i32);
+            }
+            _ => {}
+        }
         // Visible to Windows, but off the screen and without taking the focus.
         unsafe {
             CreateWindowExW(
@@ -519,6 +547,27 @@ mod tests {
         let (found, after) = wait_with(&[1], |ms| Some(vec![1, 2 + (ms / 1_000) as u32])).await;
         assert_eq!(found, Err(StartError::TimedOut));
         assert!(after < START_WAITS.limit + SOON, "{after:?}");
+    }
+
+    #[test]
+    fn started_programs_dont_use_our_terminal() {
+        let mut starter = Command::new(env::current_exe().unwrap())
+            .args(HELPER_ARGS)
+            .env(HELPER_MODE, "starter")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        starter.stdin.take().unwrap().write_all(b"abc").unwrap();
+        let output = starter.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        // The exit code is the number of bytes it could read.
+        assert!(stdout.contains("it got Some(0)"), "{stdout}{stderr}");
+        assert!(!stdout.contains("to stdout"), "{stdout}");
+        assert!(!stderr.contains("to stderr"), "{stderr}");
     }
 
     fn install(local: &Path, program: &str, age: Duration) -> PathBuf {
