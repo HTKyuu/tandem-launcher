@@ -19,6 +19,10 @@ pub enum PlaceError {
     NotAPlace,
 }
 
+/// The page gets place ids as JavaScript numbers, and those are exact only up
+/// to here. Roblox's ids are far smaller.
+const LARGEST_PLACE_ID: u64 = (1 << 53) - 1;
+
 /// The place id in what a person typed: nothing, the id itself or a link to the
 /// game's page.
 pub fn parse_place(text: &str) -> Result<Option<u64>, PlaceError> {
@@ -39,7 +43,7 @@ pub(crate) fn place_id(digits: &str) -> Result<u64, PlaceError> {
         .all(|b| b.is_ascii_digit())
         .then(|| digits.parse().ok())
         .flatten()
-        .filter(|&id| id > 0)
+        .filter(|id| (1..=LARGEST_PLACE_ID).contains(id))
         .ok_or(PlaceError::NotAPlace)
 }
 
@@ -171,7 +175,9 @@ mod tests {
         assert_eq!(parse_place(""), Ok(None));
         assert_eq!(parse_place("   "), Ok(None));
         assert_eq!(parse_place("  4820173365 "), Ok(Some(4820173365)));
-        assert_eq!(parse_place("18446744073709551615"), Ok(Some(u64::MAX)));
+        // The largest one that JavaScript has exactly.
+        let largest = 9007199254740991;
+        assert_eq!(parse_place("9007199254740991"), Ok(Some(largest)));
         for (link, id) in [
             ("https://www.roblox.com/games/1818/Crossroads", 1818),
             ("https://www.roblox.com/de/games/1818", 1818),
@@ -213,7 +219,10 @@ mod tests {
             "+5",
             "12 34",
             "99999999999999999999999",
+            "18446744073709551615",
             "18446744073709551616",
+            "9007199254740992",
+            "https://www.roblox.com/games/9007199254740992",
             "https://evil.example/games/1818",
             "https://evilroblox.com/games/1818",
             "https://roblox.com.evil.example/games/1818",

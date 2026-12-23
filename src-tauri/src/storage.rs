@@ -6,7 +6,8 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::{ptr, slice};
+use std::time::Duration;
+use std::{ptr, slice, thread};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -19,6 +20,22 @@ use windows::Win32::Security::Cryptography::{
 use windows::core::PCWSTR;
 
 use crate::model::{Saved, Secret};
+
+const SAVE_TRIES: usize = 5;
+const SAVE_EVERY: Duration = Duration::from_millis(300);
+
+/// Tries it a few times if it fails, because another program may block the file
+/// for a moment. Blocks meanwhile.
+pub fn with_retries<T>(save: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    let mut tries = 1;
+    loop {
+        match save() {
+            Err(_) if tries < SAVE_TRIES => tries += 1,
+            result => return result,
+        }
+        thread::sleep(SAVE_EVERY);
+    }
+}
 
 pub struct Store {
     files: Mutex<Files>,
@@ -256,7 +273,6 @@ mod tests {
     use std::fs::{self, OpenOptions};
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::Path;
-    use std::thread;
     use tempfile::tempdir;
 
     const COOKIE: &str = "_|WARNING:-DO-NOT-SHARE-THIS.--fake-test-cookie-1234567890";

@@ -27,6 +27,7 @@ export type Settings = {
   playersOpen: boolean;
   /** User ids of the accounts chosen for the next start. */
   selected: number[];
+  /** What `play` was last asked for. `saveSettings` leaves it as it is. */
   lastPlace: number | null;
 };
 
@@ -83,7 +84,20 @@ export const addGame = (text: string) => invoke<boolean>("add_game", { text });
 
 export const removeGame = (placeId: number) => invoke<void>("remove_game", { placeId });
 
-export const saveSettings = (settings: Settings) => invoke<void>("save_settings", { settings });
+let lastSave: Promise<void> = Promise.resolve();
+
+/**
+ * Saves the whole object except `lastPlace`, which only `play` changes.
+ *
+ * The page keeps its own current settings and changes those, because a `state`
+ * that arrives during a save can still have the older ones. One save is sent at
+ * a time, in the order of the calls: Rust can't tell in which order two came.
+ */
+export function saveSettings(settings: Settings): Promise<void> {
+  const send = () => invoke<void>("save_settings", { settings });
+  lastSave = lastSave.then(send, send);
+  return lastSave;
+}
 
 export const setAutostart = (on: boolean) => invoke<void>("set_autostart", { on });
 

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
-use std::{env, fs, io, thread};
+use std::{env, fs, io};
 
 use tokio::sync::{Notify, OwnedMutexGuard, mpsc, oneshot, watch};
 use tokio::task::spawn_blocking;
@@ -19,7 +19,7 @@ use crate::link::launch_link;
 use crate::log_reader::{LogEvent, find_log, follow};
 use crate::model::Secret;
 use crate::processes::{self, Opened, StartError};
-use crate::storage::Store;
+use crate::storage::{Store, with_retries};
 use crate::web::{Web, WebError};
 
 const LOOK_EVERY: Duration = Duration::from_millis(500);
@@ -39,8 +39,6 @@ const UPDATE_WITHIN: Duration = Duration::from_secs(120);
 const APPEARS_WITHIN: Duration = Duration::from_secs(5);
 /// How long a client that appeared has to live to count.
 const STAYS_FOR: Duration = Duration::from_secs(2);
-const SAVE_TRIES: usize = 5;
-const SAVE_EVERY: Duration = Duration::from_millis(300);
 
 /// What the starter needs from Roblox and Windows, so that tests can replace it.
 pub trait System: Send + Sync {
@@ -112,10 +110,11 @@ impl Logins {
         // Before anything else, and also if the call failed: the old session
         // may no longer work.
         if let Some(renewed) = reply.new_session {
-            let new = renewed.clone();
-            let save = move |store: &Store| store.set_session(user_id, &new);
-            match self.save(user_id, Some(session.clone()), save).await {
+            let (old, new) = (session.clone(), renewed.clone());
+            let save = move |store: &Store| store.renew_session(user_id, &old, &new);
+            match self.save(save).await {
                 Ok(true) => session = renewed,
+                // The person logged in again or removed the account.
                 Ok(false) => {}
                 Err(_) => {
                     // Fails only if nobody listens.
@@ -136,40 +135,23 @@ impl Logins {
 
     async fn expired(&self, user_id: u64, session: Option<Secret>) {
         let save = move |store: &Store| {
-            store.update(|saved| {
+            store.update_if_session(user_id, session.as_ref(), |saved| {
                 for account in &mut saved.accounts {
                     account.needs_login |= account.user_id == user_id;
                 }
             })
         };
         // If it fails, the next start finds out again.
-        let _ = self.save(user_id, session, save).await;
+        let _ = self.save(save).await;
     }
 
-    /// Saves something about the account's session, with a few tries if the
-    /// file is blocked. False if that session isn't the saved one anymore:
-    /// then the person logged in again or removed the account.
+    /// False if the session isn't the saved one anymore.
     async fn save(
         &self,
-        user_id: u64,
-        session: Option<Secret>,
-        save: impl Fn(&Store) -> io::Result<()> + Send + 'static,
+        save: impl Fn(&Store) -> io::Result<bool> + Send + 'static,
     ) -> io::Result<bool> {
         let store = self.store.clone();
-        let saving = spawn_blocking(move || {
-            let mut tries = 1;
-            loop {
-                if store.session(user_id) != session {
-                    return Ok(false);
-                }
-                match save(&store) {
-                    Err(_) if tries < SAVE_TRIES => tries += 1,
-                    result => return result.map(|()| true),
-                }
-                thread::sleep(SAVE_EVERY);
-            }
-        });
-        saving.await?
+        spawn_blocking(move || with_retries(|| save(&store))).await?
     }
 }
 

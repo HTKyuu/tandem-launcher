@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::Serialize;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
@@ -17,7 +18,8 @@ use crate::log_reader::LogEvent;
 const GAME_ID_WITHIN: Duration = Duration::from_secs(60);
 const JOIN_WITHIN: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Phase {
     /// Accepted, or its Roblox is open but hasn't said yet where it goes.
     Starting,
@@ -25,8 +27,8 @@ pub enum Phase {
     InGame,
     /// Roblox is open, but in no game.
     InApp,
-    /// The window is open, but something went wrong, with the text to show.
-    Failed(String),
+    /// Roblox is open, but it couldn't join the game.
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,7 +147,7 @@ impl Entry {
                 .game_id
                 .as_ref()
                 .filter(|_| self.running.place_id == Some(place_id)),
-            Phase::InApp | Phase::Failed(_) => None,
+            Phase::InApp | Phase::Failed => None,
         }
     }
 
@@ -553,7 +555,7 @@ impl<S: Starter + 'static> Inner<S> {
                 () = sleep_until(join_until.unwrap_or_else(Instant::now)), if join_until.is_some() => {
                     join_until = None;
                     self.update(run, |entry| {
-                        entry.running.phase = Phase::Failed("Couldn't join".to_string());
+                        entry.running.phase = Phase::Failed;
                     });
                 }
             }
@@ -1137,10 +1139,7 @@ mod tests {
         sleep(JOIN_WITHIN - SECOND).await;
         assert_eq!(one(&sessions).phase, Phase::Joining);
         sleep(SECOND).await;
-        assert_eq!(
-            one(&sessions).phase,
-            Phase::Failed("Couldn't join".to_string())
-        );
+        assert_eq!(one(&sessions).phase, Phase::Failed);
 
         fake.say(1, LogEvent::Joined).await;
         assert_eq!(one(&sessions).phase, Phase::InGame);

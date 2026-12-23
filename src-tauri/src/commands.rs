@@ -125,9 +125,10 @@ fn launcher(app: &AppHandle) -> Arc<Launcher<RobloxStarter, ThisComputer>> {
 }
 
 #[tauri::command]
-pub async fn get_state(app: AppHandle) -> Snapshot {
+pub async fn get_state(app: AppHandle) -> Result<Snapshot, &'static str> {
     app.state::<App>().page_listens.notify_one();
-    launcher(&app).snapshot().await
+    let state = launcher(&app).snapshot().await;
+    state.ok_or("the state could not be read")
 }
 
 #[tauri::command]

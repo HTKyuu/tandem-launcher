@@ -265,6 +265,7 @@ mod tests {
             format!("! Joining game '{GAME_ID}' place 0 at 10.0.0.1"),
             format!("! Joining game '{GAME_ID}' place 18a at 10.0.0.1"),
             format!("! Joining game '{GAME_ID}' place 99999999999999999999 at 10.0.0.1"),
+            format!("! Joining game '{GAME_ID}' place 9007199254740992 at 10.0.0.1"),
             format!("! Joining game '{GAME_ID}'"),
         ] {
             let line = format!("{START} [FLog::Output] {message}");

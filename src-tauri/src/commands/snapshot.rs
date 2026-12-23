@@ -28,20 +28,10 @@ pub struct RunningAccount {
     pub place_id: Option<u64>,
     pub game_id: Option<String>,
     pub game_name: Option<String>,
-    pub phase: PhaseName,
+    pub phase: Phase,
     /// Only for `Failed`.
     pub message: Option<String>,
     pub since_ms: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum PhaseName {
-    Starting,
-    Joining,
-    InGame,
-    InApp,
-    Failed,
 }
 
 /// The names of games that run but aren't saved, by place id. None while a name
@@ -57,21 +47,14 @@ impl RunningAccount {
                 None => names.get(&place_id)?.clone(),
             }
         });
-        let phase = match running.phase {
-            Phase::Starting => PhaseName::Starting,
-            Phase::Joining => PhaseName::Joining,
-            Phase::InGame => PhaseName::InGame,
-            Phase::InApp => PhaseName::InApp,
-            Phase::Failed(_) => PhaseName::Failed,
-        };
-        let message = (phase == PhaseName::Failed)
+        let message = (running.phase == Phase::Failed)
             .then(|| notices::could_not_join(notices::name_of(saved, running.user_id)));
         RunningAccount {
             user_id: running.user_id,
             place_id: running.place_id,
             game_id: running.game_id,
             game_name,
-            phase,
+            phase: running.phase,
             message,
             since_ms: running.since_ms,
         }
@@ -142,12 +125,7 @@ mod tests {
         let names = Names::from([(4242, Some("Not saved".into())), (4343, None)]);
         let running = [
             running(1, Some(1818), Some(1), Phase::InGame),
-            running(
-                2,
-                Some(1818),
-                Some(1),
-                Phase::Failed("Couldn't join".into()),
-            ),
+            running(2, Some(1818), Some(1), Phase::Failed),
             running(3, Some(4242), Some(3), Phase::Joining),
             running(4, Some(4343), None, Phase::Starting),
             running(5, None, None, Phase::InApp),
