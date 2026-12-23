@@ -3,6 +3,7 @@ pub mod link;
 pub mod lock;
 pub mod log_reader;
 pub mod login;
+pub mod meter;
 pub mod model;
 pub mod processes;
 pub mod quiet;
@@ -40,6 +41,8 @@ pub fn run() {
         commands::close_running,
         commands::rejoin,
         commands::set_hidden,
+        commands::load,
+        commands::details,
     ])
     .run(tauri::generate_context!())
     .expect("error while running tauri application");

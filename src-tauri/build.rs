@@ -16,6 +16,8 @@ const COMMANDS: &[&str] = &[
     "close_running",
     "rejoin",
     "set_hidden",
+    "load",
+    "details",
 ];
 
 fn main() {

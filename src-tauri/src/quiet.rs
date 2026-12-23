@@ -4,8 +4,7 @@
 //! windows, its priority and freeing memory it isn't using. Never looks inside
 //! a client.
 
-use windows::Win32::Foundation::{HWND, LPARAM};
-use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::System::Threading::{
     IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
@@ -13,8 +12,9 @@ use windows::Win32::System::Threading::{
     ProcessPowerThrottling, SetPriorityClass, SetProcessInformation, SetProcessWorkingSetSize,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SHOW_WINDOW_CMD, SW_HIDE,
-    SW_RESTORE, SW_SHOWMINNOACTIVE, SetForegroundWindow, ShowWindowAsync,
+    EnumWindows, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, SHOW_WINDOW_CMD, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE, SetForegroundWindow,
+    ShowWindowAsync, WINDOWPLACEMENT,
 };
 use windows::core::BOOL;
 
@@ -82,6 +82,15 @@ impl Client {
         }
     }
 
+    /// The size of the front one of its windows in pixels, width first. Of a
+    /// minimized one, also if `hide` hid it, the size it has once it is restored.
+    pub fn window_size(&self) -> Option<(u32, u32)> {
+        let area = area_of(*self.windows().first()?)?;
+        let width = u32::try_from(area.right - area.left).ok()?;
+        let height = u32::try_from(area.bottom - area.top).ok()?;
+        Some((width, height))
+    }
+
     /// The windows that are visible or that `hide` hid.
     fn windows(&self) -> Vec<HWND> {
         let mut windows = windows_of(self.0.pid);
@@ -126,13 +135,7 @@ impl Client {
 
     /// How many bytes it has in RAM.
     fn in_ram(&self) -> Option<u64> {
-        let mut memory = PROCESS_MEMORY_COUNTERS::default();
-        let size = size_of_val(&memory) as u32;
-        // SAFETY: the handle has the right to query, and `memory` has the given
-        // size and outlives the call.
-        unsafe { K32GetProcessMemoryInfo(self.0.handle(), &mut memory, size) }
-            .as_bool()
-            .then_some(memory.WorkingSetSize as u64)
+        Some(self.0.memory()?.WorkingSetSize as u64)
     }
 }
 
@@ -180,6 +183,26 @@ fn minimize(windows: &[HWND]) {
 fn show_window(window: HWND, how: SHOW_WINDOW_CMD) {
     // SAFETY: a window that is gone only gives an error.
     let _ = unsafe { ShowWindowAsync(window, how) };
+}
+
+/// Where the window is, or where it goes once it is restored.
+fn area_of(window: HWND) -> Option<RECT> {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    let mut area = RECT::default();
+    // SAFETY: both outlive the calls, and `placement` has its size set. A window
+    // that is gone only gives an error.
+    unsafe {
+        if IsIconic(window).as_bool() {
+            GetWindowPlacement(window, &mut placement).ok()?;
+            area = placement.rcNormalPosition;
+        } else {
+            GetWindowRect(window, &mut area).ok()?;
+        }
+    }
+    Some(area)
 }
 
 pub(crate) fn is_visible(window: HWND) -> bool {
@@ -463,6 +486,7 @@ mod tests {
         create_window(w!(""));
         let shown = match mode.as_str() {
             "maximized" => SW_MAXIMIZE,
+            "windowless" => SW_HIDE,
             _ => SW_SHOWNA,
         };
         let _ = unsafe { ShowWindow(main, shown) };
@@ -524,6 +548,28 @@ mod tests {
         client.put_back();
         thread::sleep(SETTLED);
         soon(|| helper.main(), on_the_taskbar);
+    }
+
+    #[test]
+    fn a_hidden_window_keeps_its_size() {
+        let helper = Helper::start("normal");
+        let client = helper.client();
+        soon(|| helper.main(), SHOWN);
+        let size = client.window_size();
+        assert_eq!(size, Some((240, 80)));
+
+        client.hide();
+        soon(|| helper.main(), HIDDEN);
+        assert_eq!(client.window_size(), size);
+
+        client.put_back();
+        soon(|| helper.main().visible, true);
+        assert_eq!(client.window_size(), size);
+
+        let maximized = Helper::start("maximized");
+        soon(|| maximized.main().maximized, true);
+        assert_eq!(maximized.client().window_size(), Some((260, 90)));
+        assert_eq!(Helper::start("windowless").client().window_size(), None);
     }
 
     #[test]

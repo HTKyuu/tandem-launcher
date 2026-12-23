@@ -212,6 +212,7 @@ struct Inner<W> {
 type Turn = OwnedMutexGuard<HashSet<PathBuf>>;
 
 struct Client {
+    user_id: u64,
     /// None while an update replaces it.
     pid: Option<u32>,
     /// No other client may come, and one that does is closed.
@@ -249,7 +250,25 @@ impl RobloxStarter {
     }
 }
 
+/// Both know the same clients.
+impl<W> Clone for RobloxStarter<W> {
+    fn clone(&self) -> RobloxStarter<W> {
+        RobloxStarter {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
 impl<W> RobloxStarter<W> {
+    /// The process id of the account's client. None if none is open, also while
+    /// an update replaces it.
+    pub fn pid(&self, user_id: u64) -> Option<u32> {
+        let clients = self.inner.clients();
+        // One that is being closed can still be there while the next one opens.
+        let own = clients.iter().filter(|(_, c)| c.user_id == user_id);
+        own.max_by_key(|&(handle, _)| handle)?.1.pid
+    }
+
     fn with(system: W, folder: PathBuf, requests: Requests) -> RobloxStarter<W> {
         RobloxStarter {
             inner: Arc::new(Inner {
@@ -377,6 +396,7 @@ impl<W: System + 'static> Inner<W> {
         };
         let handle = self.handles.fetch_add(1, Ordering::Relaxed);
         let new = Client {
+            user_id,
             pid: Some(client.pid),
             closing: false,
         };
@@ -1153,6 +1173,33 @@ mod tests {
             started.ended.await.unwrap().unwrap();
             assert_eq!(fake.world().clients, [1]);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_account_has_the_process_id_of_its_client() {
+        let (starter, fake) = starter(true);
+        let known = starter.clone();
+        assert_eq!(known.pid(1), None);
+        let _first = start(&starter, 1).await.unwrap();
+        let second = start(&starter, 2).await.unwrap();
+        assert_eq!((known.pid(1), known.pid(2)), (Some(2), Some(3)));
+
+        // An update replaces the client of the second one.
+        fake.world().installer_runs = true;
+        fake.end(3);
+        sleep(3 * SECOND).await;
+        assert_eq!((known.pid(1), known.pid(2)), (Some(2), None));
+        fake.appear();
+        fake.world().installer_runs = false;
+        sleep(10 * SECOND).await;
+        assert_eq!((known.pid(1), known.pid(2)), (Some(2), Some(4)));
+
+        starter.close(second.handle).await;
+        sleep(10 * SECOND).await;
+        assert_eq!((known.pid(1), known.pid(2)), (Some(2), None));
+        // Its account starts again.
+        let _again = start(&starter, 2).await.unwrap();
+        assert_eq!((known.pid(1), known.pid(2)), (Some(2), Some(5)));
     }
 
     #[tokio::test(start_paused = true)]

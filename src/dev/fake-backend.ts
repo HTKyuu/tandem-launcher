@@ -26,7 +26,7 @@
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { placeIn } from "../place";
-import type { Account, Game, Running, Settings, Snapshot } from "../state";
+import type { Account, Details, Game, Load, Running, Settings, Snapshot, Usage } from "../state";
 
 type Phase = Running["phase"];
 
@@ -211,9 +211,47 @@ async function answer(command: string, args: unknown): Promise<unknown> {
       for (const one of state.running) if (userIds.includes(one.userId)) one.hidden = hidden;
       return send();
     }
+    case "load":
+      return load();
+    case "details":
+      return details((args as { userId: number }).userId);
     default:
       throw new Error(`The fake backend doesn't know ${command}`);
   }
+}
+
+const MB = 1024 * 1024;
+
+/** Whether its Roblox is open. */
+const isOpen = ({ phase }: Running) => phase !== "starting";
+
+/** Goes up and down a little. A hidden one needs much less, like the real one. */
+function usage({ userId, hidden }: Running): Usage {
+  const wave = 1 + 0.2 * Math.sin(Date.now() / 5000 + userId);
+  return {
+    userId,
+    cpu: (hidden ? 1.2 : 4.2) * wave,
+    ram: Math.round((hidden ? 270 : 1100) * wave * MB),
+    reserved: 1450 * MB,
+    gpu: hidden ? 0 : 13 * wave,
+    vram: (hidden ? 7 : 420) * MB,
+  };
+}
+
+/** With place for 15 accounts. */
+function load(): Load {
+  const accounts = state.running.filter(isOpen).map(usage);
+  return {
+    accounts,
+    totalCpu: accounts.reduce((sum, { cpu }) => sum + cpu, 0),
+    totalRam: accounts.reduce((sum, { ram }) => sum + ram, 0),
+    roomFor: Math.max(0, 15 - accounts.length),
+  };
+}
+
+function details(userId: number): Details | null {
+  const one = state.running.find((running) => running.userId === userId);
+  return one && isOpen(one) ? { pid: 10_000 + userId * 4, window: { width: 816, height: 638 } } : null;
 }
 
 const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));

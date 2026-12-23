@@ -9,6 +9,7 @@ mod launcher;
 mod notices;
 mod snapshot;
 mod tray;
+mod usage;
 mod window;
 
 use std::env;
@@ -24,7 +25,9 @@ use tokio::sync::{Notify, mpsc, watch};
 
 use crate::lock::{Lock, LockState};
 use crate::login;
+use crate::meter::Meter;
 use crate::model::Settings;
+use crate::quiet::Client;
 use crate::requests::Requests;
 use crate::sessions::roblox::RobloxStarter;
 use crate::storage::Store;
@@ -32,18 +35,32 @@ use crate::web::Web;
 use launcher::{Computer, Launcher};
 use snapshot::{SavedSettings, Snapshot};
 pub use tray::open;
+use usage::{Details, Load, WindowSize};
 
 /// The window with the page.
 const MAIN: &str = "main";
 
 struct App {
     launcher: Arc<Launcher<RobloxStarter, ThisComputer>>,
+    /// The one the launcher uses. Knows the process ids.
+    starter: RobloxStarter,
+    meter: Meter,
     /// The page asked for the state, so it listens to the notices by now.
     page_listens: Arc<Notify>,
     /// The page has drawn itself, so the window can be shown.
     page_ready: Arc<Notify>,
     /// Quitting waits for them.
     requests: Requests,
+}
+
+impl App {
+    /// The running accounts whose Roblox is open, with its process id.
+    fn clients(&self) -> Vec<(u64, u32)> {
+        let users = self.launcher.running_users().into_iter();
+        users
+            .filter_map(|user_id| Some((user_id, self.starter.pid(user_id)?)))
+            .collect()
+    }
 }
 
 /// The payload of the event `notice`.
@@ -96,7 +113,14 @@ pub fn start(app: &AppHandle, lock: Lock) -> Result<(), Box<dyn Error>> {
         lock,
     };
     let (sender, mut notices) = mpsc::unbounded_channel();
-    let launcher = Launcher::new(store, web, starter, computer, requests.clone(), sender);
+    let launcher = Launcher::new(
+        store,
+        web,
+        starter.clone(),
+        computer,
+        requests.clone(),
+        sender,
+    );
     let page_listens = Arc::new(Notify::new());
     let page_ready = Arc::new(Notify::new());
 
@@ -118,6 +142,8 @@ pub fn start(app: &AppHandle, lock: Lock) -> Result<(), Box<dyn Error>> {
 
     app.manage(App {
         launcher,
+        starter,
+        meter: Meter::start(),
         page_listens,
         page_ready: page_ready.clone(),
         requests: requests.clone(),
@@ -236,4 +262,26 @@ pub async fn rejoin(app: AppHandle, user_ids: Vec<u64>, same_server: bool) {
 #[tauri::command]
 pub async fn set_hidden(app: AppHandle, user_ids: Vec<u64>, hidden: bool) {
     launcher(&app).set_hidden(&user_ids, hidden);
+}
+
+#[tauri::command]
+pub async fn load(app: AppHandle) -> Result<Load, &'static str> {
+    let app = app.state::<App>();
+    let clients = app.clients();
+    let pids = clients.iter().map(|&(_, pid)| pid).collect();
+    let reading = app.meter.read(pids).await;
+    let reading = reading.ok_or("Windows didn't say what is used")?;
+    Ok(Load::new(&clients, &reading))
+}
+
+#[tauri::command]
+pub async fn details(app: AppHandle, user_id: u64) -> Option<Details> {
+    let clients = app.state::<App>().clients();
+    let (_, pid) = clients.into_iter().find(|&(user, _)| user == user_id)?;
+    let look = move || {
+        let size = Client::open(pid)?.window_size();
+        let window = size.map(|(width, height)| WindowSize { width, height });
+        Some(Details { pid, window })
+    };
+    spawn_blocking(look).await.ok()?
 }

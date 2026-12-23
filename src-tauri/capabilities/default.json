@@ -17,6 +17,8 @@
     "allow-play",
     "allow-close-running",
     "allow-rejoin",
-    "allow-set-hidden"
+    "allow-set-hidden",
+    "allow-load",
+    "allow-details"
   ]
 }

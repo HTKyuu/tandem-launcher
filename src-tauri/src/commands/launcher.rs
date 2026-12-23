@@ -505,6 +505,12 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         self.sessions.running().len()
     }
 
+    /// The accounts that start or run, in the order of starting.
+    pub fn running_users(&self) -> Vec<u64> {
+        let running = self.sessions.running().into_iter();
+        running.map(|running| running.user_id).collect()
+    }
+
     fn is_running(&self, user_id: u64) -> bool {
         let running = self.sessions.running();
         running.iter().any(|running| running.user_id == user_id)

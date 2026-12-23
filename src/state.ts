@@ -1,5 +1,6 @@
 // What the Rust side sends and accepts. The types are the same as in
-// src-tauri/src/model.rs and src-tauri/src/commands/snapshot.rs.
+// src-tauri/src/model.rs, src-tauri/src/commands/snapshot.rs and
+// src-tauri/src/commands/usage.rs.
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
@@ -65,6 +66,36 @@ export type Snapshot = {
   fishstrapInstalled: boolean;
   lock: "held" | "busy";
   running: Running[];
+};
+
+/** What an account's Roblox uses. `cpu` and `gpu` in percent of the whole computer,
+ * averages since the last reading. The rest in bytes. */
+export type Usage = {
+  userId: number;
+  cpu: number;
+  ram: number;
+  /** What Windows keeps free for it, in RAM or in the swap file. */
+  reserved: number;
+  /** null if Windows can't tell, like `vram`. */
+  gpu: number | null;
+  vram: number | null;
+};
+
+export type Load = {
+  /** The running accounts whose Roblox is open. One that was just opened can be
+   * missing for a second. */
+  accounts: Usage[];
+  totalCpu: number;
+  totalRam: number;
+  /** How many more accounts fit. */
+  roomFor: number;
+};
+
+export type Details = {
+  /** The process id of its Roblox. */
+  pid: number;
+  /** In pixels, also while it is hidden or minimized. null if it has none yet. */
+  window: { width: number; height: number } | null;
 };
 
 /** `revision` grows with everything Rust saves. States and the answers of
@@ -148,3 +179,11 @@ export const rejoin = (userIds: number[], sameServer: boolean) =>
 /** Hides the windows of running accounts or shows them again. Returns at once. */
 export const setHidden = (userIds: number[], hidden: boolean) =>
   invoke<void>("set_hidden", { userIds, hidden });
+
+/** What the running accounts use. Measures at most once per second and only when
+ * asked, so ask once per second and only while somebody sees it. The first answer
+ * can take half a second. */
+export const load = () => invoke<Load>("load");
+
+/** null if the account's Roblox isn't open. */
+export const details = (userId: number) => invoke<Details | null>("details", { userId });
