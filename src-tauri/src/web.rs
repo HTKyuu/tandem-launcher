@@ -39,8 +39,9 @@ pub enum WebError {
 /// The answer to a request made with a session cookie.
 #[derive(Debug)]
 pub struct Reply<T> {
-    pub value: T,
-    /// Set if Roblox replaced the cookie. Save it: the old one may stop working.
+    pub value: Result<T, WebError>,
+    /// Set if Roblox replaced the cookie, also when the call failed. Save it:
+    /// the old one may stop working.
     pub new_session: Option<Secret>,
 }
 
@@ -83,7 +84,13 @@ impl Web {
         }
     }
 
-    pub async fn who_am_i(&self, s: &Secret) -> Result<Reply<Account>, WebError> {
+    pub async fn who_am_i(&self, s: &Secret) -> Reply<Account> {
+        let mut session = Session::new(s);
+        let account = self.account(&mut session).await;
+        session.reply(account)
+    }
+
+    async fn account(&self, session: &mut Session) -> Result<Account, WebError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct User {
@@ -92,22 +99,26 @@ impl Web {
             display_name: String,
         }
 
-        let mut session = Session::new(s);
         let url = self.url("users", "/v1/users/authenticated");
-        let user: User = self.get(&url, Some(&mut session)).await?;
-        Ok(session.reply(Account {
+        let user: User = self.get(&url, Some(session)).await?;
+        Ok(Account {
             user_id: user.id,
             name: user.name,
             display_name: user.display_name,
             avatar_url: None,
             needs_login: false,
-        }))
+        })
     }
 
     /// A one-time ticket that starts Roblox logged in as this account.
-    pub async fn ticket(&self, s: &Secret) -> Result<Reply<Secret>, WebError> {
-        let url = self.url("auth", "/v1/authentication-ticket/");
+    pub async fn ticket(&self, s: &Secret) -> Reply<Secret> {
         let mut session = Session::new(s);
+        let ticket = self.ask_for_ticket(&mut session).await;
+        session.reply(ticket)
+    }
+
+    async fn ask_for_ticket(&self, session: &mut Session) -> Result<Secret, WebError> {
+        let url = self.url("auth", "/v1/authentication-ticket/");
         let mut retries = 0;
         let mut csrf: Option<HeaderValue> = None;
         let mut negotiate = false;
@@ -125,7 +136,9 @@ impl Web {
             if negotiate {
                 request = request.header("RBXAuthenticationNegotiation", "1");
             }
-            let response = self.send(request, Some(&mut session), &mut retries).await?;
+            let response = self
+                .send(request, Some(&mut *session), &mut retries)
+                .await?;
             let status = response.status();
 
             // The first refusal hands out the csrf token. If the token isn't
@@ -147,7 +160,7 @@ impl Web {
                 .and_then(|value| value.to_str().ok())
                 .filter(|value| status.is_success() && !value.is_empty())
                 .ok_or(unexpected(status))?;
-            return Ok(session.reply(Secret::new(ticket)));
+            return Ok(Secret::new(ticket));
         }
     }
 
@@ -334,7 +347,7 @@ impl Session {
         }
     }
 
-    fn reply<T>(self, value: T) -> Reply<T> {
+    fn reply<T>(self, value: Result<T, WebError>) -> Reply<T> {
         Reply {
             value,
             new_session: self.replaced.then_some(self.cookie),
@@ -491,10 +504,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let reply = Web::with_base(&server.uri())
-            .who_am_i(&secret())
-            .await
-            .unwrap();
+        let reply = Web::with_base(&server.uri()).who_am_i(&secret()).await;
 
         let account = Account {
             user_id: 7,
@@ -503,7 +513,7 @@ mod tests {
             avatar_url: None,
             needs_login: false,
         };
-        assert_eq!(reply.value, account);
+        assert_eq!(reply.value, Ok(account));
         assert_eq!(reply.new_session, None);
     }
 
@@ -511,12 +521,9 @@ mod tests {
     async fn ticket_repeats_with_csrf_token() {
         let server = server("POST", TICKET, vec![refused("token-1"), ticket_answer()]).await;
 
-        let reply = Web::with_base(&server.uri())
-            .ticket(&secret())
-            .await
-            .unwrap();
+        let reply = Web::with_base(&server.uri()).ticket(&secret()).await;
 
-        assert_eq!(reply.value.expose(), "fake-ticket");
+        assert_eq!(reply.value, Ok(Secret::new("fake-ticket")));
         let requests = requests(&server).await;
         assert_eq!(requests.len(), 2);
         assert_eq!(sent(&requests[0], "x-csrf-token"), None);
@@ -537,10 +544,8 @@ mod tests {
         let answers = vec![refused("token-1"), refused("token-2"), ticket_answer()];
         let server = server("POST", TICKET, answers).await;
 
-        Web::with_base(&server.uri())
-            .ticket(&secret())
-            .await
-            .unwrap();
+        let reply = Web::with_base(&server.uri()).ticket(&secret()).await;
+        assert!(reply.value.is_ok());
 
         let requests = requests(&server).await;
         assert_eq!(requests.len(), 3);
@@ -555,9 +560,10 @@ mod tests {
     async fn ticket_gives_up_when_still_refused() {
         let server = server("POST", TICKET, vec![refused("token")]).await;
 
-        let result = Web::with_base(&server.uri()).ticket(&secret()).await;
+        let reply = Web::with_base(&server.uri()).ticket(&secret()).await;
 
-        assert_eq!(result.unwrap_err(), WebError::Unexpected(403));
+        assert_eq!(reply.value.unwrap_err(), WebError::Unexpected(403));
+        assert_eq!(reply.new_session, None);
         assert_eq!(requests(&server).await.len(), 3);
     }
 
@@ -565,18 +571,20 @@ mod tests {
     async fn ticket_without_header_is_unexpected() {
         let server = server("POST", TICKET, vec![answer(200)]).await;
 
-        let result = Web::with_base(&server.uri()).ticket(&secret()).await;
+        let reply = Web::with_base(&server.uri()).ticket(&secret()).await;
 
-        assert_eq!(result.unwrap_err(), WebError::Unexpected(200));
+        assert_eq!(reply.value.unwrap_err(), WebError::Unexpected(200));
+        assert_eq!(reply.new_session, None);
     }
 
     #[tokio::test]
     async fn expired_login_is_reported() {
         let server = server("GET", WHO, vec![answer(401)]).await;
 
-        let result = Web::with_base(&server.uri()).who_am_i(&secret()).await;
+        let reply = Web::with_base(&server.uri()).who_am_i(&secret()).await;
 
-        assert_eq!(result.unwrap_err(), WebError::LoginExpired);
+        assert_eq!(reply.value.unwrap_err(), WebError::LoginExpired);
+        assert_eq!(reply.new_session, None);
     }
 
     #[tokio::test]
@@ -608,9 +616,9 @@ mod tests {
         let server = server("GET", WHO, vec![answer(429), answer(429), user()]).await;
 
         let web = hasty(&server);
-        let reply = web.who_am_i(&secret()).await.unwrap();
+        let reply = web.who_am_i(&secret()).await;
 
-        assert_eq!(reply.value.user_id, 7);
+        assert_eq!(reply.value.unwrap().user_id, 7);
         assert_eq!(requests(&server).await.len(), 3);
         assert_eq!(waits(&web), [2, 5]);
     }
@@ -620,9 +628,10 @@ mod tests {
         let server = server("GET", WHO, vec![answer(429)]).await;
 
         let web = hasty(&server);
-        let result = web.who_am_i(&secret()).await;
+        let reply = web.who_am_i(&secret()).await;
 
-        assert_eq!(result.unwrap_err(), WebError::TooManyRequests);
+        assert_eq!(reply.value.unwrap_err(), WebError::TooManyRequests);
+        assert_eq!(reply.new_session, None);
         assert_eq!(requests(&server).await.len(), 4);
         assert_eq!(waits(&web), [2, 5, 10]);
     }
@@ -649,11 +658,9 @@ mod tests {
         );
         let server = server("GET", WHO, vec![response]).await;
 
-        let reply = Web::with_base(&server.uri())
-            .who_am_i(&secret())
-            .await
-            .unwrap();
+        let reply = Web::with_base(&server.uri()).who_am_i(&secret()).await;
 
+        assert!(reply.value.is_ok());
         assert_eq!(reply.new_session, Some(Secret::new("new")));
     }
 
@@ -662,11 +669,9 @@ mod tests {
         let refusal = refused("token").append_header("set-cookie", ".ROBLOSECURITY=new");
         let server = server("POST", TICKET, vec![refusal, ticket_answer()]).await;
 
-        let reply = Web::with_base(&server.uri())
-            .ticket(&secret())
-            .await
-            .unwrap();
+        let reply = Web::with_base(&server.uri()).ticket(&secret()).await;
 
+        assert!(reply.value.is_ok());
         assert_eq!(reply.new_session, Some(Secret::new("new")));
         let requests = requests(&server).await;
         assert_eq!(sent(&requests[1], "cookie"), Some(".ROBLOSECURITY=new"));
@@ -687,12 +692,97 @@ mod tests {
         }
         let server = server("GET", WHO, vec![response]).await;
 
-        let reply = Web::with_base(&server.uri())
-            .who_am_i(&secret())
-            .await
-            .unwrap();
+        let reply = Web::with_base(&server.uri()).who_am_i(&secret()).await;
 
+        assert!(reply.value.is_ok());
         assert_eq!(reply.new_session, None);
+    }
+
+    fn new_cookie(response: ResponseTemplate, value: &str) -> ResponseTemplate {
+        response.append_header("set-cookie", format!(".ROBLOSECURITY={value}").as_str())
+    }
+
+    #[tokio::test]
+    async fn new_cookie_survives_giving_up() {
+        let answers = vec![
+            new_cookie(answer(429), "first"),
+            new_cookie(answer(429), "second"),
+            answer(429),
+        ];
+        let server = server("GET", WHO, answers).await;
+
+        let reply = hasty(&server).who_am_i(&secret()).await;
+
+        assert_eq!(reply.value, Err(WebError::TooManyRequests));
+        assert_eq!(reply.new_session, Some(Secret::new("second")));
+        let requests = requests(&server).await;
+        assert_eq!(sent(&requests[3], "cookie"), Some(".ROBLOSECURITY=second"));
+    }
+
+    #[tokio::test]
+    async fn new_cookie_survives_a_failed_answer() {
+        for (response, error) in [
+            (answer(401), WebError::LoginExpired),
+            (answer(403), WebError::Unexpected(403)),
+            (answer(500), WebError::Unexpected(500)),
+            (
+                answer(200).set_body_string("<html>"),
+                WebError::Unexpected(200),
+            ),
+        ] {
+            let server = server("GET", WHO, vec![new_cookie(response, "new")]).await;
+
+            let reply = Web::with_base(&server.uri()).who_am_i(&secret()).await;
+
+            assert_eq!(reply.value, Err(error));
+            assert_eq!(reply.new_session, Some(Secret::new("new")), "{error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn new_cookie_survives_a_failed_ticket() {
+        for (answers, error) in [
+            (
+                vec![new_cookie(answer(200), "new")],
+                WebError::Unexpected(200),
+            ),
+            (
+                vec![new_cookie(refused("token"), "new"), answer(401)],
+                WebError::LoginExpired,
+            ),
+            (
+                vec![new_cookie(refused("token"), "new"), refused("token")],
+                WebError::Unexpected(403),
+            ),
+            (
+                vec![new_cookie(answer(403), "new")],
+                WebError::Unexpected(403),
+            ),
+        ] {
+            let server = server("POST", TICKET, answers).await;
+
+            let reply = Web::with_base(&server.uri()).ticket(&secret()).await;
+
+            assert_eq!(reply.value, Err(error));
+            assert_eq!(reply.new_session, Some(Secret::new("new")), "{error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn new_cookie_survives_a_lost_connection() {
+        let slow = ticket_answer().set_delay(Duration::from_secs(1));
+        let server = server(
+            "POST",
+            TICKET,
+            vec![new_cookie(refused("token"), "new"), slow],
+        )
+        .await;
+        let web = Web::build(Some(&server.uri()), Duration::from_millis(200));
+
+        let reply = web.ticket(&secret()).await;
+
+        assert_eq!(reply.value, Err(WebError::NoConnection));
+        assert_eq!(reply.new_session, Some(Secret::new("new")));
     }
 
     #[tokio::test]
@@ -701,9 +791,10 @@ mod tests {
         let redirect = answer(302).insert_header("location", elsewhere.uri().as_str());
         let server = server("GET", WHO, vec![redirect]).await;
 
-        let result = Web::with_base(&server.uri()).who_am_i(&secret()).await;
+        let reply = Web::with_base(&server.uri()).who_am_i(&secret()).await;
 
-        assert_eq!(result.unwrap_err(), WebError::Unexpected(302));
+        assert_eq!(reply.value.unwrap_err(), WebError::Unexpected(302));
+        assert_eq!(reply.new_session, None);
         assert!(requests(&elsewhere).await.is_empty());
     }
 
@@ -711,9 +802,10 @@ mod tests {
     async fn unreadable_answer_is_unexpected() {
         let server = server("GET", WHO, vec![answer(200).set_body_string("<html>")]).await;
 
-        let result = Web::with_base(&server.uri()).who_am_i(&secret()).await;
+        let reply = Web::with_base(&server.uri()).who_am_i(&secret()).await;
 
-        assert_eq!(result.unwrap_err(), WebError::Unexpected(200));
+        assert_eq!(reply.value.unwrap_err(), WebError::Unexpected(200));
+        assert_eq!(reply.new_session, None);
     }
 
     #[tokio::test]
@@ -722,9 +814,10 @@ mod tests {
         let server = server("GET", WHO, vec![slow]).await;
         let web = Web::build(Some(&server.uri()), Duration::from_millis(100));
 
-        let result = web.who_am_i(&secret()).await;
+        let reply = web.who_am_i(&secret()).await;
 
-        assert_eq!(result.unwrap_err(), WebError::NoConnection);
+        assert_eq!(reply.value.unwrap_err(), WebError::NoConnection);
+        assert_eq!(reply.new_session, None);
     }
 
     async fn game_server(picture: Value) -> MockServer {
