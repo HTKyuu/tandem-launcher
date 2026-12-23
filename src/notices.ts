@@ -9,28 +9,42 @@ const LEAVING_MS = 150;
 /** Has to be in the page before the first notice, or that one isn't read out. */
 export const notices = h("div", { class: "notices", role: "status", "aria-live": "polite" });
 
-/** From old to new, without those that are on their way out. */
-let shown: { text: string; element: HTMLElement; timer: number }[] = [];
+type Notice = { text: string; element: HTMLElement; left: number; since: number; timer: number };
 
-/** Shows a short sentence for about 5 seconds. */
+/** From old to new, without those that are on their way out. */
+let shown: Notice[] = [];
+
+/** Shows a short sentence for about 5 seconds. They only count while the window
+ * has the focus: when a start fails, Roblox is usually in front of it. */
 export function showNotice(text: string): void {
   const same = shown.find((notice) => notice.text === text);
-  if (same) return restart(same);
+  if (same) return restart(same, SHOWN_MS);
 
   if (shown.length === AT_MOST) close(shown[0]);
   const cross = h("button", { type: "button", class: "x", "aria-label": "Close notice" }, icon("x"));
-  const notice = { text, element: h("div", { class: "notice" }, h("p", {}, text), cross), timer: 0 };
+  const element = h("div", { class: "notice" }, h("p", {}, text), cross);
+  const notice = { text, element, left: 0, since: 0, timer: 0 };
   cross.addEventListener("click", () => close(notice));
-  notices.append(notice.element);
+  notices.append(element);
   shown.push(notice);
-  restart(notice);
+  restart(notice, SHOWN_MS);
 }
 
-type Notice = (typeof shown)[number];
+window.addEventListener("focus", () => {
+  for (const notice of shown) restart(notice, notice.left);
+});
+window.addEventListener("blur", () => {
+  for (const notice of shown) {
+    clearTimeout(notice.timer);
+    notice.left -= performance.now() - notice.since;
+  }
+});
 
-function restart(notice: Notice, time = SHOWN_MS): void {
+function restart(notice: Notice, time: number): void {
   clearTimeout(notice.timer);
-  notice.timer = window.setTimeout(() => timeIsUp(notice), time);
+  notice.left = time;
+  notice.since = performance.now();
+  if (document.hasFocus()) notice.timer = window.setTimeout(() => timeIsUp(notice), time);
 }
 
 function timeIsUp(notice: Notice): void {

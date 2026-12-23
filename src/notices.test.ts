@@ -4,8 +4,15 @@ import { notices, showNotice } from "./notices";
 const texts = () =>
   [...notices.querySelectorAll(".notice:not([data-out]) p")].map((p) => p.textContent);
 
+/** The person goes to another window, or comes back. */
+function look(here: boolean): void {
+  vi.mocked(document.hasFocus).mockReturnValue(here);
+  window.dispatchEvent(new Event(here ? "focus" : "blur"));
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
   document.body.replaceChildren(notices);
 });
 
@@ -57,4 +64,28 @@ test("the cross closes it", () => {
   showNotice("b");
   notices.querySelector("button")!.click();
   expect(texts()).toEqual(["b"]);
+});
+
+test("the time only counts while the window has the focus", () => {
+  showNotice("a");
+  vi.advanceTimersByTime(3000);
+  look(false);
+  vi.advanceTimersByTime(60_000);
+  expect(texts()).toEqual(["a"]);
+  look(true);
+  vi.advanceTimersByTime(1900);
+  expect(texts()).toEqual(["a"]);
+  vi.advanceTimersByTime(200);
+  expect(texts()).toEqual([]);
+});
+
+test("a notice that comes behind another window has its 5 seconds once it is looked at", () => {
+  look(false);
+  showNotice("a");
+  vi.advanceTimersByTime(60_000);
+  look(true);
+  vi.advanceTimersByTime(4900);
+  expect(texts()).toEqual(["a"]);
+  vi.advanceTimersByTime(200);
+  expect(texts()).toEqual([]);
 });
