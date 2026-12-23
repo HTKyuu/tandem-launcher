@@ -4,6 +4,7 @@ import { detailsPanel } from "./details";
 import { h } from "./dom";
 import { gamesPage } from "./games";
 import { homePage } from "./home";
+import { watchKeys } from "./keys";
 import { notices, showNotice } from "./notices";
 import { playBar } from "./playbar";
 import { settingsPage } from "./settings";
@@ -13,6 +14,7 @@ import { showTheme, showTransparency, startTheme } from "./theme";
 import { titleBar } from "./titlebar";
 
 startTheme();
+watchKeys();
 watchSettings(({ theme, style, transparency }) => {
   showTheme(theme, style);
   showTransparency(transparency);

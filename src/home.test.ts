@@ -723,3 +723,23 @@ test("pictures are only loaded again when they change", () => {
   home.send([one(1, { gameId: X })], list);
   expect(home.element.querySelector("img")).toBe(picture);
 });
+
+test("a row knows whether its account is starting and whether its window is hidden", () => {
+  const home = mounted([one(1, { phase: "starting", hidden: true })]);
+  const row = home.element.querySelector(".m")!;
+  expect([row.hasAttribute("data-starting"), row.hasAttribute("data-hidden")]).toEqual([true, true]);
+  home.send([one(1, { phase: "joining", hidden: true })]);
+  expect(row.hasAttribute("data-starting")).toBe(true);
+  home.send([one(1, { phase: "inGame", hidden: false })]);
+  expect([row.hasAttribute("data-starting"), row.hasAttribute("data-hidden")]).toEqual([false, false]);
+});
+
+test("those that come in together follow each other, but the last one doesn't wait long", () => {
+  const home = mounted();
+  home.send(Array.from({ length: 12 }, (_, i) => one(i + 1, { gameId: null })));
+  const waits = [...home.element.querySelectorAll<HTMLElement>(".srv")].map((card) =>
+    card.style.getPropertyValue("--wait"),
+  );
+  expect(waits.slice(0, 3)).toEqual(["0ms", "40ms", "80ms"]);
+  expect(waits.slice(7)).toEqual(Array(5).fill("280ms"));
+});

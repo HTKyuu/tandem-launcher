@@ -36,6 +36,8 @@ export function tabs(opened = (_tab: Tab) => {}) {
   );
 
   function open(tab: Tab): void {
+    // The light behind the open one glides there.
+    nav.dataset.at = String(all.indexOf(tab));
     all.forEach((other, i) => {
       const isOpen = other === tab;
       buttons[i].setAttribute("aria-selected", String(isOpen));
@@ -59,7 +61,6 @@ export function tabs(opened = (_tab: Tab) => {}) {
     buttons[next].focus();
   }
 
-  open("home");
   const props = {
     class: "tabs",
     role: "tablist",
@@ -67,5 +68,7 @@ export function tabs(opened = (_tab: Tab) => {}) {
     "aria-label": "Pages",
     onkeydown,
   };
-  return { nav: h("div", props, ...buttons), panels, open };
+  const nav = h("div", props, ...buttons);
+  open("home");
+  return { nav, panels, open };
 }

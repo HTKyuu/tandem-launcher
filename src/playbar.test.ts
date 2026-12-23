@@ -889,3 +889,16 @@ test("if nobody knows how many fit, Play plays", async () => {
   await settled();
   expect(api.play).toHaveBeenCalledOnce();
 });
+
+test("Play shows a ring while accounts start, and always says Play", () => {
+  const bar = mounted();
+  const isBusy = () => bar.playButton.hasAttribute("data-busy");
+  expect(isBusy()).toBe(false);
+  bar.send({ running: [{ ...running(3), phase: "starting" }] });
+  expect(isBusy()).toBe(true);
+  expect(bar.playButton.textContent).toBe("Play");
+  // Others can be started meanwhile.
+  expect(isOff(bar.playButton)).toBe(false);
+  bar.send({ running: [{ ...running(3), phase: "joining" }] });
+  expect(isBusy()).toBe(false);
+});

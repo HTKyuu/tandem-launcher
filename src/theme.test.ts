@@ -165,3 +165,36 @@ test.each([".win .x", ".control"])("%s is high enough to be hit", (selector) => 
   expect(parseInt(height)).toBeGreaterThanOrEqual(28);
   expect(more).toEqual([]);
 });
+
+/** What is inside of the block that begins like this. */
+function blockOf(start: string): string {
+  let at = css.indexOf("{", css.indexOf(start)) + 1;
+  const from = at;
+  for (let depth = 1; depth > 0; at++) depth += { "{": 1, "}": -1 }[css[at]] ?? 0;
+  return css.slice(from, at - 1);
+}
+
+test("nothing moves on keyboard actions", () => {
+  const rule = css.match(/:root\[data-keys\] :is\(([^)]*)\),\s*:root\[data-keys\] \.tabs::before \{ transition: none; \}/)!;
+  const still = rule[1].split(",").map((selector) => selector.trim());
+  for (const moving of [".page", ".list", ".menu", ".pop", ".side", ".fold", ".ac", ".fd .i"]) {
+    expect(still).toContain(moving);
+  }
+});
+
+test("reduced motion only fades", () => {
+  const reduced = blockOf("@media (prefers-reduced-motion: reduce)");
+  // Whatever moves or grows somewhere above is taken back here.
+  for (const moving of [".page", ".list, .menu", ".side", ".item", ".fold:not([data-open]) .ac", ".tabs::before", ".notice"]) {
+    expect(reduced).toContain(moving);
+  }
+  const moves = [...reduced.matchAll(/(transform|translate|rotate|scale): ([^;]*);/g)];
+  expect(new Set(moves.map(([, , value]) => value))).toEqual(new Set(["none"]));
+  expect(reduced).not.toContain("turn");
+});
+
+test("the tab background can turn around halfway", () => {
+  // Keyframes would begin again from the start.
+  expect(valuesOf(".tabs::before", "transition")).toEqual(["transform 200ms var(--ease-out)", "none"]);
+  expect(valuesOf(".tabs::before", "animation")).toEqual([]);
+});

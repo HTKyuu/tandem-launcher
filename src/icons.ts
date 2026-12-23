@@ -25,6 +25,8 @@ const paths = {
   /** Filled, see styles.css. */
   dots: circle(5, 12, 1.9) + circle(12, 12, 1.9) + circle(19, 12, 1.9),
   play: "M7 4.6v14.8L19.4 12z",
+  /** Three quarters of a circle. */
+  ring: "M12 4a8 8 0 1 1-8 8",
 };
 
 /** 7 wide, with round corners. */

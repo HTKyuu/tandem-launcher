@@ -95,7 +95,7 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
         if (event.key === "Enter" && event.repeat) event.preventDefault();
       },
     },
-    icon("play"),
+    h("span", { class: "sw" }, icon("play"), icon("ring")),
     "Play",
   );
 
@@ -263,6 +263,8 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
     sorting.change(() => drawPlayers(accounts(), chosen));
     drawGame(games);
     playButton.setAttribute("aria-disabled", String(!canPlay()));
+    const isBusy = isStarting || state.running.some(({ phase }) => phase === "starting");
+    playButton.toggleAttribute("data-busy", isBusy);
   }
 
   function drawHead(accounts: Account[], chosen: Account[]): void {

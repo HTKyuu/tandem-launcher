@@ -16,6 +16,8 @@ import {
 /** As long as the way out takes in styles.css. */
 export const LEAVING_MS = 130;
 const LOAD_EVERY_MS = 5000;
+/** Between two that come in together, and after how many the rest comes at once. */
+const [WAIT_MS, MOST_WAITS] = [40, 7];
 /** Rust gives Roblox 5 seconds to close by itself. */
 const CLOSING_MS = 10_000;
 
@@ -383,6 +385,8 @@ function newRow(userId: number, dots: Menu, openDetails: (userId: number) => HTM
     setText(reason, reasonOf(running));
     reason.title = reason.textContent;
     element.toggleAttribute("data-warn", running.phase === "kicked");
+    element.toggleAttribute("data-starting", running.phase === "starting" || running.phase === "joining");
+    element.toggleAttribute("data-hidden", running.hidden);
     drawStatus();
   }
 
@@ -508,11 +512,14 @@ export function arrange(parent: HTMLElement, elements: HTMLElement[]): void {
   }
 }
 
-/** Fades in. Measuring makes the browser notice where the way begins, for all
+/** Fades in, one after another, but nobody waits long for the last. Measuring makes the browser notice where the way begins, for all
  * elements at once, so all have to be marked by then. After that the mark has to
  * go, or they would fade in again when the tab is opened. */
 export function enter(elements: HTMLElement[]): void {
-  for (const element of elements) element.toggleAttribute("data-new", true);
+  elements.forEach((element, i) => {
+    element.style.setProperty("--wait", `${Math.min(i, MOST_WAITS) * WAIT_MS}ms`);
+    element.toggleAttribute("data-new", true);
+  });
   elements[0]?.getBoundingClientRect();
   for (const element of elements) element.removeAttribute("data-new");
 }

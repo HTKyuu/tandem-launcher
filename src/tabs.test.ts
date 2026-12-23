@@ -57,3 +57,10 @@ test("another part can open a tab without taking the focus", () => {
   expect(selected()).toBe("Games");
   expect(document.activeElement).toBe(document.body);
 });
+
+test("the light is at the open tab", () => {
+  const { nav, open } = tabs();
+  expect(nav.dataset.at).toBe("0");
+  open("settings");
+  expect(nav.dataset.at).toBe("2");
+});
