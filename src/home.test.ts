@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { clock, groups, homePage } from "./home";
 import { notices } from "./notices";
-import { closeRunning, type Account, type Running } from "./state";
+import { closeRunning, rejoin, setHidden, type Account, type Running } from "./state";
 
-vi.mock("./state", () => ({ closeRunning: vi.fn() }));
+vi.mock("./state", () => ({ closeRunning: vi.fn(), rejoin: vi.fn(), setHidden: vi.fn() }));
 
 const NOW = 1_766_500_000_000;
 const [X, Y] = ["0a1b2c3d-x", "0a1b2c3d-y"];
@@ -55,7 +55,12 @@ const users = (list: ReturnType<typeof groups>) =>
 
 beforeEach(() => {
   vi.useFakeTimers({ now: NOW });
-  vi.mocked(closeRunning).mockReset().mockResolvedValue();
+  for (const command of [closeRunning, rejoin, setHidden]) {
+    vi.mocked(command).mockReset().mockResolvedValue();
+  }
+  // jsdom has no layout.
+  Element.prototype.scrollTo = vi.fn();
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
 });
 
 afterEach(() => {
@@ -66,7 +71,8 @@ afterEach(() => {
 
 /** Home in a page, with something outside of it. */
 function mounted(running: Running[] = []) {
-  const home = homePage();
+  const openDetails = vi.fn();
+  const home = homePage(openDetails);
   const outside = document.createElement("button");
   document.body.replaceChildren(home.element, outside, notices);
   const accounts = [1, 2, 3, 4, 5].map((userId) => account(userId));
@@ -82,9 +88,34 @@ function mounted(running: Running[] = []) {
     [...home.element.querySelectorAll<HTMLElement>(".srv:not([data-out]) li:not([data-out])")].find(
       (row) => row.querySelector(".name")!.textContent === `Tester${userId}`,
     )!;
+  const list = home.element.querySelector<HTMLElement>("[role=menu]")!;
+  const items = () => [...list.querySelectorAll<HTMLElement>("[role=menuitem]")];
+  const open = async (button: HTMLElement) => {
+    button.focus();
+    // A second click would close it.
+    if (button.getAttribute("aria-expanded") !== "true") button.click();
+    await settled();
+  };
+  const dots = (userId: number) => row(userId).querySelector<HTMLElement>("[aria-haspopup=menu]")!;
+  const cardDots = (card = 0) => cards()[card].querySelector<HTMLElement>(".h [aria-haspopup=menu]")!;
   return {
     ...home,
+    openDetails,
     outside,
+    list,
+    dots,
+    cardDots,
+    open,
+    isOpen: () => !list.hidden,
+    entries: () => items().map((item) => item.textContent),
+    /** The entries of the menu that can be chosen. */
+    on: () => items().filter((item) => !isOff(item)).map((item) => item.textContent),
+    /** Opens the menu of this button and clicks this entry. */
+    choose: async (button: HTMLElement, label: string) => {
+      await open(button);
+      items().find((item) => item.textContent === label)!.click();
+      await settled();
+    },
     send,
     cards,
     row,
@@ -92,16 +123,17 @@ function mounted(running: Running[] = []) {
     /** The heading and the line below it. */
     heads: () => cards().map((card) => texts(".h .name", card)),
     copies: (card = 0) => [...cards()[card].querySelectorAll<HTMLElement>(".cp")],
-    cross: (userId: number) => row(userId).querySelector<HTMLElement>(".x")!,
     status: (userId: number) => row(userId).querySelector("small")!.textContent,
+    /** The line under the name. */
+    reason: (userId: number) => row(userId).querySelector<HTMLElement>("p")!,
     empty: () => home.element.querySelector<HTMLElement>(".empty")!,
     said: () => home.element.querySelector("[role=status]")!.textContent,
   };
 }
 
 const isOff = (button: HTMLElement) => button.getAttribute("aria-disabled") === "true";
-/** Lets what waits for an answer go on, without the clock. */
-const settled = () => vi.advanceTimersByTimeAsync(0);
+/** Lets what waits for an answer or for the next frames go on. */
+const settled = () => vi.advanceTimersByTimeAsync(50);
 
 test("same game ID is one group", () => {
   const running = [one(1, { gameId: X }), one(2, { gameId: Y }), one(3, { gameId: X })];
@@ -201,12 +233,42 @@ test("a row says the time, or what is going on", () => {
   expect(home.status(1)).toBe("Not joined yet");
   home.send([one(1, { phase: "joining", gameId: X })]);
   expect(home.status(1)).toBe("Joining");
-  home.send([kicked(1, { message: "A reason" }), disconnected(2)]);
-  expect([1, 2].map(home.status)).toEqual(["Kicked for idling", "Disconnected"]);
+});
+
+test("a hidden row says so in front of the time", () => {
+  const home = mounted([one(1, { hidden: true }), one(2), starting(3, { hidden: true })]);
+  expect([1, 2, 3].map(home.status)).toEqual(["Hidden · 0:01", "0:02", "Starting"]);
+  vi.advanceTimersByTime(1000);
+  expect(home.status(1)).toBe("Hidden · 0:02");
+  home.send([one(1)]);
+  expect(home.status(1)).toBe("0:02");
+});
+
+test("under the name stands why an account is out, and only a kick for idling is marked", () => {
+  const home = mounted([
+    kicked(1, { message: "A reason" }),
+    disconnected(2),
+    disconnected(3, { message: "The server has shut down" }),
+    one(4),
+  ]);
+  const reasons = [1, 2, 3, 4].map((userId) => home.reason(userId).textContent);
+  expect(reasons).toEqual([
+    "Kicked for idling",
+    "Disconnected",
+    "Disconnected: The server has shut down",
+    "",
+  ]);
+  expect([1, 2, 3].map(home.status)).toEqual(["", "", ""]);
+  // It may be cut off.
+  expect(home.reason(3).title).toBe("Disconnected: The server has shut down");
+  const isMarked = (userId: number) => home.row(userId).hasAttribute("data-warn");
+  expect([1, 2, 3, 4].map(isMarked)).toEqual([true, false, false, false]);
+  home.send([one(1)]);
+  expect([home.reason(1).textContent, isMarked(1)]).toEqual(["", false]);
 });
 
 test("without Roblox windows it says so, but not before the first state", () => {
-  const { element } = homePage();
+  const { element } = homePage(vi.fn());
   expect(element.querySelector<HTMLElement>(".empty")!.hidden).toBe(true);
   const home = mounted();
   expect(home.empty().hidden).toBe(false);
@@ -318,56 +380,196 @@ test("one timer, only while Home is visible, and only the time changes", async (
   expect(vi.getTimerCount()).toBe(0);
 });
 
-test("the cross closes that account, once, and works again after 10 seconds", async () => {
-  const home = mounted([one(1), one(2)]);
-  const cross = home.cross(1);
-  expect(cross.getAttribute("aria-label")).toBe("Close Tester1");
-  cross.click();
-  expect(home.row(1).hasAttribute("data-closing")).toBe(true);
-  expect(isOff(cross)).toBe(true);
-  expect(home.row(2).hasAttribute("data-closing")).toBe(false);
-  cross.click();
-  await settled();
-  home.send([one(1), one(2)]);
-  cross.click();
-  expect(vi.mocked(closeRunning).mock.calls).toEqual([[1]]);
-  vi.advanceTimersByTime(9900);
-  expect(isOff(cross)).toBe(true);
-  vi.advanceTimersByTime(200);
-  expect(isOff(cross)).toBe(false);
-  expect(home.row(1).hasAttribute("data-closing")).toBe(false);
-  cross.click();
-  expect(closeRunning).toHaveBeenCalledTimes(2);
+const all = ["Details", "Hide window", "Rejoin server", "Restart", "Close Roblox"];
+
+test("the menu of a row has everything, and no cross is left", async () => {
+  const home = mounted([one(1, { gameId: X }), one(2, { gameId: X, hidden: true })]);
+  expect(home.element.querySelector(".x")).toBeNull();
+  expect(home.dots(1).getAttribute("aria-label")).toBe("Actions for Tester1");
+  await home.open(home.dots(1));
+  expect(home.entries()).toEqual(all);
+  expect(home.on()).toEqual(all);
+  expect(home.list.querySelectorAll("[role=separator]")).toHaveLength(2);
+  await home.open(home.dots(2));
+  expect(home.entries()[1]).toBe("Show window");
 });
 
-test("the second click of a double-click doesn't close the next account", () => {
-  const home = mounted([one(1), one(2)]);
-  home.cross(2).dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 2 }));
+test("each entry of a row does it for that account", async () => {
+  const home = mounted([one(1, { gameId: X }), one(2, { gameId: X, hidden: true })]);
+  await home.choose(home.dots(1), "Details");
+  expect(home.openDetails.mock.calls).toEqual([[1]]);
+  await home.choose(home.dots(1), "Hide window");
+  await home.choose(home.dots(2), "Show window");
+  expect(vi.mocked(setHidden).mock.calls).toEqual([[[1], true], [[2], false]]);
+  await home.choose(home.dots(1), "Rejoin server");
+  await home.choose(home.dots(2), "Restart");
+  expect(vi.mocked(rejoin).mock.calls).toEqual([[[1], true], [[2], false]]);
   expect(closeRunning).not.toHaveBeenCalled();
+  await home.choose(home.dots(2), "Close Roblox");
+  expect(vi.mocked(closeRunning).mock.calls).toEqual([[2]]);
 });
 
-test("if closing couldn't be asked for, the cross works again at once", async () => {
+test("a right click on a row opens its menu", async () => {
+  const home = mounted([one(1), one(2)]);
+  const event = new MouseEvent("contextmenu", { button: 2, bubbles: true, cancelable: true });
+  home.row(2).querySelector(".name")!.dispatchEvent(event);
+  await settled();
+  expect(event.defaultPrevented).toBe(true);
+  expect(home.isOpen()).toBe(true);
+  expect(home.dots(2).getAttribute("aria-expanded")).toBe("true");
+});
+
+test("what isn't possible now is off", async () => {
+  const on = async (running: Running) => {
+    const home = mounted([running]);
+    await home.open(home.dots(1));
+    expect(home.entries()).toHaveLength(5);
+    return home.on();
+  };
+  expect(await on(starting(1))).toEqual(["Close Roblox"]);
+  expect(await on(starting(1, { gameId: X }))).toEqual(["Close Roblox"]);
+  // Rust leaves one that joins alone, but its window is there.
+  expect(await on(one(1, { phase: "joining", gameId: X }))).toEqual([
+    "Details",
+    "Hide window",
+    "Close Roblox",
+  ]);
+  const noServer = ["Details", "Hide window", "Restart", "Close Roblox"];
+  expect(await on(one(1))).toEqual(noServer);
+  expect(await on(unheard(1))).toEqual(noServer);
+  for (const running of [failed(1), kicked(1), disconnected(1)]) {
+    expect(await on(running)).toEqual(all);
+  }
+  // Without a place nobody knows where to.
+  expect(await on(one(1, { phase: "inApp", placeId: null }))).toEqual([
+    "Details",
+    "Hide window",
+    "Close Roblox",
+  ]);
+});
+
+test("while an account closes only that is on, for 10 seconds", async () => {
+  const home = mounted([one(1, { gameId: X }), one(2)]);
+  await home.choose(home.dots(1), "Close Roblox");
+  expect(home.row(1).hasAttribute("data-closing")).toBe(true);
+  expect(home.row(2).hasAttribute("data-closing")).toBe(false);
+  await home.open(home.dots(1));
+  expect(home.on()).toEqual(["Close Roblox"]);
+  // Asking again does no harm, and the 10 seconds begin again.
+  vi.advanceTimersByTime(5000);
+  home.list.querySelector<HTMLElement>("[role=menuitem]:last-child")!.click();
+  await settled();
+  expect(vi.mocked(closeRunning).mock.calls).toEqual([[1], [1]]);
+  home.send([one(1, { gameId: X }), one(2)]);
+  vi.advanceTimersByTime(9900);
+  expect(home.row(1).hasAttribute("data-closing")).toBe(true);
+  // An open menu notices that it didn't work.
+  await home.open(home.dots(1));
+  await vi.advanceTimersByTimeAsync(200);
+  expect(home.row(1).hasAttribute("data-closing")).toBe(false);
+  expect(home.on()).toEqual(all);
+});
+
+test("if closing couldn't be asked for, everything is on again at once", async () => {
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.mocked(closeRunning).mockRejectedValue("no answer");
-  const home = mounted([one(1)]);
-  home.cross(1).click();
-  await settled();
-  expect(isOff(home.cross(1))).toBe(false);
+  const home = mounted([one(1, { gameId: X })]);
+  await home.choose(home.dots(1), "Close Roblox");
+  expect(home.row(1).hasAttribute("data-closing")).toBe(false);
 });
 
-test("an account that comes back can be closed", () => {
+test("an account that comes back isn't closing", async () => {
   const home = mounted([one(1)]);
-  home.cross(1).click();
+  await home.choose(home.dots(1), "Close Roblox");
   home.send([]);
   home.send([starting(1)]);
-  expect(isOff(home.cross(1))).toBe(false);
+  expect(home.row(1).hasAttribute("data-closing")).toBe(false);
+});
+
+test("the menu of a card does it for all of its accounts that can", async () => {
+  const home = mounted([
+    one(4, { gameId: X }),
+    one(3, { gameId: X, hidden: true }),
+    one(2, { gameId: X, phase: "joining" }),
+    one(1, { gameId: Y }),
+  ]);
+  const card = home.cardDots();
+  expect(card.getAttribute("aria-label")).toBe("Actions for all in Crossroads");
+  await home.open(card);
+  expect(home.entries()).toEqual(["Show all", "Hide all", "Rejoin all", "Close all"]);
+  expect(home.on()).toHaveLength(4);
+  // Closing them all is a big step.
+  const roles = [...home.list.children].map((child) => child.getAttribute("role"));
+  expect(roles).toEqual(["menuitem", "menuitem", "menuitem", "separator", "menuitem"]);
+  await home.choose(card, "Show all");
+  await home.choose(card, "Hide all");
+  expect(vi.mocked(setHidden).mock.calls).toEqual([[[3], false], [[4, 2], true]]);
+  await home.choose(card, "Rejoin all");
+  expect(vi.mocked(rejoin).mock.calls).toEqual([[[4, 3], true]]);
+  await home.choose(card, "Close all");
+  expect(vi.mocked(closeRunning).mock.calls).toEqual([[4], [3], [2]]);
+  expect(home.row(3).hasAttribute("data-closing")).toBe(true);
+  expect(home.row(1).hasAttribute("data-closing")).toBe(false);
+  await home.open(card);
+  expect(home.on()).toEqual(["Close all"]);
+});
+
+test("the menu of a card only has on what changes something", async () => {
+  const on = async (...running: Running[]) => {
+    const home = mounted(running);
+    await home.open(home.cardDots());
+    return home.on();
+  };
+  expect(await on(one(1, { gameId: X }))).toEqual(["Hide all", "Rejoin all", "Close all"]);
+  expect(await on(one(1, { hidden: true }))).toEqual(["Show all", "Close all"]);
+  expect(await on(starting(1))).toEqual(["Close all"]);
+});
+
+test("the menu stays open when a state comes", async () => {
+  const home = mounted([one(2), one(1)]);
+  await home.open(home.dots(2));
+  expect(home.on()).not.toContain("Rejoin server");
+  const [first] = home.list.children;
+  // Another one goes, and this one gets its server and is hidden.
+  home.send([one(2, { gameId: X, hidden: true }), starting(3)]);
+  await settled();
+  expect(home.isOpen()).toBe(true);
+  expect(home.on()).toEqual(["Details", "Show window", "Rejoin server", "Restart", "Close Roblox"]);
+  expect(home.list.children[0]).toBe(first);
+  expect(document.activeElement).toBe(home.list);
+  // Also when its row moves to another card.
+  home.send([one(4, { gameId: Y }), one(2, { gameId: Y })]);
+  await settled();
+  expect(home.isOpen()).toBe(true);
+  expect(document.activeElement).toBe(home.list);
+});
+
+test("a menu whose account is gone closes", async () => {
+  const home = mounted([one(3), one(2), one(1)]);
+  await home.open(home.dots(2));
+  home.send([one(3), one(1)]);
+  await settled();
+  expect(home.isOpen()).toBe(false);
+  // The row, not its button: a second Enter would open another menu.
+  expect(document.activeElement).toBe(home.row(1));
+
+  await home.open(home.cardDots(1));
+  home.send([one(3)]);
+  await settled();
+  expect(home.isOpen()).toBe(false);
+  expect(document.activeElement).toBe(home.row(3));
+  await home.open(home.dots(3));
+  home.send([]);
+  await settled();
+  expect(home.isOpen()).toBe(false);
+  expect(document.activeElement).toBe(home.element.querySelector("h2"));
 });
 
 test("a state keeps the elements and the focus", () => {
   // The oldest comes first.
   const home = mounted([starting(3), starting(2)]);
-  const [card, place, cross] = [home.cards()[0], home.copies()[0], home.cross(3)];
-  for (const element of [place, cross]) {
+  const [card, place, dots] = [home.cards()[0], home.copies()[0], home.dots(3)];
+  for (const element of [place, dots]) {
     element.focus();
     home.send([one(3, { phase: "joining", gameId: X }), starting(2)]);
     expect(document.activeElement).toBe(element);
@@ -377,17 +579,17 @@ test("a state keeps the elements and the focus", () => {
     expect(document.activeElement).toBe(element);
   }
   expect(home.cards()[0]).toBe(card);
-  expect(home.cross(3)).toBe(cross);
+  expect(home.dots(3)).toBe(dots);
 });
 
 test("the focus stays on a row that moves to another group", () => {
   const home = mounted([one(1, { gameId: X }), starting(2)]);
-  const cross = home.cross(2);
-  cross.focus();
+  const dots = home.dots(2);
+  dots.focus();
   home.send([one(1, { gameId: X }), one(2, { gameId: X })]);
   expect(home.cards()).toHaveLength(1);
-  expect(home.cross(2)).toBe(cross);
-  expect(document.activeElement).toBe(cross);
+  expect(home.dots(2)).toBe(dots);
+  expect(document.activeElement).toBe(dots);
   // What fades out still looks as before, but is only a picture.
   const leaving = home.element.querySelector(".srv[data-out]")!;
   expect(home.texts("li .name", leaving)).toEqual(["Tester2"]);
@@ -400,9 +602,8 @@ test("if the focused row disappears, the focus goes to the next one, never to th
   // The oldest comes first: 5, 4 in a server with 3, then 1.
   const [a, b, c, d] = [one(5), one(4, { gameId: X }), one(3, { gameId: X }), one(1)];
   const home = mounted([a, b, c, d]);
-  home.cross(4).focus();
+  home.dots(4).focus();
   home.send([a, c, d]);
-  // The row, not its cross: a second Enter would close another account.
   expect(document.activeElement).toBe(home.row(3));
   home.send([a, d]);
   expect(document.activeElement).toBe(home.row(1));

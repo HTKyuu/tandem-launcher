@@ -15,8 +15,8 @@
 /* The four color sets. applyTheme in theme.ts chooses one.
    fg text, mute quiet text, line and edge borders, soft a quiet area, sel a
    chosen item, act the main button (acth: under the pointer), over what lies
-   above the page. Rules use the names without "solid", which follow the
-   transparency. */
+   above the page, warn only for "Kicked for idling". Rules use the names
+   without "solid", which follow the transparency. */
 :root {
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
 }
@@ -24,27 +24,27 @@
 :root[data-colors="graphite"] {
   color-scheme: dark;
   --bg: #141414; --fg: #f2f2f2; --solid-mute: #a8a8a8; --solid-line: #2a2a2a; --solid-edge: #464646;
-  --solid-soft: #1e1e1e; --solid-sel: #363636; --solid-hover: #282828; --solid-act: #464646; --solid-acth: #525252; --over: #262626;
+  --solid-soft: #1e1e1e; --solid-sel: #363636; --solid-hover: #282828; --solid-act: #464646; --solid-acth: #525252; --over: #262626; --warn: #f2c94c;
 }
 :root[data-colors="black"] {
   color-scheme: dark;
   --bg: #000; --fg: #fff; --solid-mute: #a3a3a3; --solid-line: #262626; --solid-edge: #404040;
-  --solid-soft: #141414; --solid-sel: #303030; --solid-hover: #1c1c1c; --solid-act: #3d3d3d; --solid-acth: #4b4b4b; --over: #1a1a1a;
+  --solid-soft: #141414; --solid-sel: #303030; --solid-hover: #1c1c1c; --solid-act: #3d3d3d; --solid-acth: #4b4b4b; --over: #1a1a1a; --warn: #f2c94c;
 }
 :root[data-colors="white"] {
   color-scheme: light;
   --bg: #fff; --fg: #000; --solid-mute: #616161; --solid-line: #e4e4e4; --solid-edge: #bdbdbd;
-  --solid-soft: #f5f5f5; --solid-sel: #dcdcdc; --solid-hover: #ededed; --solid-act: #c9c9c9; --solid-acth: #bababa; --over: #fff;
+  --solid-soft: #f5f5f5; --solid-sel: #dcdcdc; --solid-hover: #ededed; --solid-act: #c9c9c9; --solid-acth: #bababa; --over: #fff; --warn: #7a5b00;
 }
 :root[data-colors="silver"] {
   color-scheme: light;
   --bg: #dcdcdc; --fg: #141414; --solid-mute: #474747; --solid-line: #c4c4c4; --solid-edge: #9e9e9e;
-  --solid-soft: #d0d0d0; --solid-sel: #bcbcbc; --solid-hover: #c7c7c7; --solid-act: #a9a9a9; --solid-acth: #9b9b9b; --over: #e4e4e4;
+  --solid-soft: #d0d0d0; --solid-sel: #bcbcbc; --solid-hover: #c7c7c7; --solid-act: #a9a9a9; --solid-acth: #9b9b9b; --over: #e4e4e4; --warn: #7a5b00;
 }
 
 /* The same colors on solid ground: the page at 0 % transparency, and at every
-   value whatever lies above it. */
-:root, .pop, .list, .notice {
+   value whatever lies above it, and a row with a warning. */
+:root, .pop, .list, .menu, .notice, .m[data-warn] {
   --float: color-mix(in srgb, var(--over) 97%, transparent);
   --glass: var(--bg);
   --mute: var(--solid-mute); --faint: var(--solid-mute);
@@ -129,7 +129,7 @@ button {
 button:active:where(:not(:focus-visible)) { transform: scale(0.97); }
 :focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
 /* Fields, lists and rows have a frame of their own. */
-:root[data-glass] :focus-visible:not(.fld, .list, .li) { box-shadow: 0 0 0 5px var(--halo); }
+:root[data-glass] :focus-visible:not(.fld, .list, .menu, .li) { box-shadow: 0 0 0 5px var(--halo); }
 ul { list-style: none; padding: 0; }
 .i {
   width: 15px;
@@ -145,7 +145,7 @@ ul { list-style: none; padding: 0; }
 }
 .num { font-variant-numeric: tabular-nums; }
 /* Cut off, but not the glow around it. */
-.name { min-width: 0; overflow: clip; overflow-clip-margin: 8px; text-overflow: ellipsis; white-space: nowrap; }
+.name, .m p { min-width: 0; overflow: clip; overflow-clip-margin: 8px; text-overflow: ellipsis; white-space: nowrap; }
 /* Only for screen readers. */
 .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .add {
@@ -220,19 +220,29 @@ h2, h3 { font-size: 14px; font-weight: 600; }
 .srv .h { display: flex; align-items: center; gap: 4px; }
 .srv .h div { flex: 1; min-width: 0; }
 .srv .h p { color: var(--mute); }
+/* Right above those of the rows. */
+.srv .h .more { margin-right: 5px; }
 .mem { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-top: 10px; }
 .m {
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 6px 5px 6px 8px;
+  /* The same with one line and with two. */
+  height: 40px;
+  padding: 0 5px 0 8px;
   border-radius: 9px;
   background: var(--soft);
   box-shadow: var(--rim);
 }
-.m .name { flex: 1; font-weight: 500; }
+.m > div { flex: 1; min-width: 0; }
+.m .name { display: block; font-weight: 500; line-height: 17px; }
+.m p { font-size: 12px; line-height: 15px; color: var(--mute); }
 .m small { flex: none; color: var(--mute); }
-.m .x { margin-left: -1px; }
+.m :is(p, small):empty { display: none; }
+.m .more { margin-left: -1px; }
+/* Its color can't be read over everything, so it takes its ground along. */
+.m[data-warn] { background: var(--float); box-shadow: inset 0 0 0 1px var(--line); text-shadow: none; }
+.m[data-warn] p { color: var(--warn); }
 .m[data-closing] { color: var(--mute); }
 .m[data-closing] .av img { opacity: 0.5; }
 @media (max-width: 800px) {
@@ -523,12 +533,8 @@ button.fld:active { transform: none; }
 .fld[data-state="open"] { position: relative; z-index: 7; }
 /* It would look out from under the round corner of the list. */
 .drop:has(> [data-state="open"]) > label { opacity: 0; }
-.list {
+.list, .menu {
   z-index: 6;
-  /* 6 rows, then they scroll. */
-  max-height: 216px;
-  overflow: auto;
-  scroll-padding: 5px;
   padding: 5px;
   border: 1px solid color-mix(in srgb, var(--fg) 11%, transparent);
   border-radius: 12px;
@@ -538,15 +544,17 @@ button.fld:active { transform: none; }
   color: var(--fg);
   font-size: 13px;
   font-weight: 500;
-  /* The middle of the edge at the field. Zag sets it. */
+  /* The place at the field, the button or the pointer. Zag sets it. */
   transform-origin: var(--transform-origin);
 }
+/* 6 rows, then they scroll. */
+.list { max-height: 216px; overflow: auto; scroll-padding: 5px; }
 /* The scrollbar takes the place of the space on the right. */
 .list:has(> :nth-child(7)) { padding-right: 0; }
 .list::-webkit-scrollbar-track { margin: 5px 0; }
 /* The row that is lit shows where the keys are. */
-.list:focus-visible { outline: none; }
-.list > div {
+:is(.list, .menu):focus-visible { outline: none; }
+.list > div, .menu > [role="menuitem"] {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -556,9 +564,9 @@ button.fld:active { transform: none; }
   cursor: pointer;
   user-select: none;
 }
-.list > [data-highlighted] { background: color-mix(in srgb, var(--fg) 10%, transparent); }
-.list .name { flex: 1; }
-.list .i { color: var(--mute); }
+:is(.list, .menu) > [data-highlighted] { background: color-mix(in srgb, var(--fg) 10%, transparent); }
+:is(.list, .menu) .name { flex: 1; }
+:is(.list, .menu) .i { color: var(--mute); }
 .list > [data-state="unchecked"] .i { visibility: hidden; }
 .list .th {
   flex: none;
@@ -569,6 +577,11 @@ button.fld:active { transform: none; }
   background: color-mix(in srgb, var(--fg) 16%, transparent);
   font-size: 11px;
 }
+/* The menu of the 3-dot buttons. menu.ts puts it below the button or at the pointer. */
+.menu { width: 196px; }
+.menu > [role="separator"] { height: 1px; margin: 5px 9px; background: color-mix(in srgb, var(--fg) 11%, transparent); }
+.menu > [aria-disabled="true"] { color: var(--faint); cursor: default; }
+.menu > [aria-disabled="true"] .i { opacity: 0.5; }
 .play {
   flex: none;
   display: flex;
@@ -662,7 +675,7 @@ button.fld:active { transform: none; }
   .notice { opacity: 0; transform: translateY(8px); }
 }
 .notice[data-out] { opacity: 0; transform: translateY(8px); transition-duration: 150ms; pointer-events: none; }
-.x {
+.x, .more {
   width: 28px;
   height: 28px;
   flex: none;
@@ -672,8 +685,9 @@ button.fld:active { transform: none; }
   border-radius: 7px;
   color: var(--mute);
 }
-.x:hover { background: var(--hover); color: var(--fg); }
-.x[aria-disabled="true"] { background: none; color: var(--faint); opacity: 0.5; cursor: default; transform: none; }
+:is(.x, .more):hover { background: var(--hover); color: var(--fg); }
+.more[aria-expanded="true"] { background: var(--sel); color: var(--fg); }
+.more .i { fill: currentColor; stroke: none; }
 
 /* Only fades. After everything else, so nothing above overrides it. */
 @media (prefers-reduced-motion: reduce) {

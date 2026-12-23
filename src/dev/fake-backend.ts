@@ -9,7 +9,8 @@
 //   expired        the second account has to log in again
 //   sel=1,2        the selected accounts, the third and fourth without it
 //   running=1,2    accounts that are running
-//   home=…         what Home shows: usual, states, unheard, out, many or long
+//   home=…         what Home shows: usual, states, unheard, out, mixed, many or long.
+//                  With n= above 12, many has as many as that
 //   stuck          a Roblox that is closed stays open
 //   broken         the state can't be read
 //   windows=…      which Roblox windows are hidden: hideAll, onlyMain or showAll
@@ -113,9 +114,17 @@ const scenes: Record<string, () => Running[]> = {
     since(5, 1290, SKY, "disconnected", server(2)),
   ],
   many: () =>
-    Array.from({ length: 12 }, (_, i) =>
-      since(i + 1, 4000 - i * 290, [HARBOR, SKY, DUNGEON, HARBOR][i % 4], "inGame", server(i % 4)),
+    Array.from({ length: Math.max(12, state.accounts.length) }, (_, i) =>
+      since(i + 1, 4000 - i * 73, [HARBOR, SKY, DUNGEON, HARBOR][i % 4], "inGame", server(i % 4)),
     ),
+  mixed: () => [
+    { ...since(1, 1450, HARBOR, "inGame", server(1)), hidden: false },
+    { ...since(2, 1442, HARBOR, "inGame", server(1)), hidden: true },
+    since(3, 1430, HARBOR, "kicked", server(1)),
+    { ...since(4, 1425, HARBOR, "disconnected", server(1)), message: "You were kicked by the game" },
+    since(5, 8, HARBOR, "joining", server(1)),
+    since(6, 2, SKY, "starting"),
+  ],
   long: () => [
     since(1, 43_200, HARBOR, "inGame", server(1)),
     since(2, 718, HARBOR, "joining", server(1)),

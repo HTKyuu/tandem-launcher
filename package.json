@@ -20,6 +20,7 @@
   },
   "dependencies": {
     "@tauri-apps/api": "~2.13",
+    "@zag-js/menu": "1.49.5",
     "@zag-js/select": "1.49.5",
     "@zag-js/slider": "1.49.5",
     "@zag-js/vanilla": "1.49.5"

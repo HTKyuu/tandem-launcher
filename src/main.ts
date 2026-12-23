@@ -17,7 +17,8 @@ watchSettings(({ theme, style, transparency }) => {
   showTransparency(transparency);
 });
 
-const home = homePage();
+// The details come later.
+const home = homePage(() => {});
 const { nav, panels, open } = tabs((tab) => home.setVisible(tab === "home"));
 const games = gamesPage((placeId) => bar.choosePlace(placeId));
 const settings = settingsPage();

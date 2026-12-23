@@ -81,22 +81,34 @@ test("above 0 % the page turns to glass, at 0 % it is as solid as ever", () => {
 const brightness = (gray: number) =>
   gray / 255 <= 0.04045 ? gray / 255 / 12.92 : ((gray / 255 + 0.055) / 1.055) ** 2.4;
 
+/** Of two such brightnesses. */
 function contrast(one: number, other: number): number {
-  const [dark, light] = [brightness(one), brightness(other)].sort((a, b) => a - b);
+  const [dark, light] = [one, other].sort((a, b) => a - b);
   return (light + 0.05) / (dark + 0.05);
 }
 
-test.each(["graphite", "black", "white", "silver"])("menus can be read over anything in %s", (set) => {
+/** Red, green and blue of a color of this set. */
+function colorOf(set: string, name: string): number[] {
   const colors = css.split(`:root[data-colors="${set}"]`)[1].split("}")[0];
-  const gray = (name: string) => {
-    const [, digits] = colors.match(new RegExp(`${name}: #([0-9a-f]+);`))!;
-    return parseInt(digits.slice(0, digits.length / 3).repeat(2).slice(0, 2), 16);
-  };
+  const [, digits] = colors.match(new RegExp(`${name}: #([0-9a-f]+);`))!;
+  const size = digits.length / 3;
+  return [0, 1, 2].map((i) => parseInt(digits.slice(i * size, (i + 1) * size).repeat(2).slice(0, 2), 16));
+}
+
+const sets = ["graphite", "black", "white", "silver"];
+
+test.each(sets)("menus and the warning can be read over anything in %s", (set) => {
   const [, solid] = css.match(/--float: color-mix\(in srgb, var\(--over\) (\d+)%, transparent\)/)!;
   expect(solid).toBe("97");
   for (const behind of [0, 255]) {
-    const menu = gray("--over") * 0.97 + behind * 0.03;
-    expect(contrast(gray("--fg"), menu)).toBeGreaterThanOrEqual(4.5);
-    expect(contrast(gray("--solid-mute"), menu)).toBeGreaterThanOrEqual(4.5);
+    const [over] = colorOf(set, "--over");
+    const ground = brightness(over * 0.97 + behind * 0.03);
+    for (const name of ["--fg", "--solid-mute", "--warn"]) {
+      const [red, green, blue] = colorOf(set, name).map(brightness);
+      const text = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+      expect(contrast(text, ground)).toBeGreaterThanOrEqual(4.5);
+    }
   }
+  // The row with the warning has the same ground.
+  expect(css).toMatch(/\.m\[data-warn\] \{ background: var\(--float\);/);
 });
