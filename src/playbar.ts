@@ -60,7 +60,19 @@ export function playBar() {
   const playText = h("span");
   const playButton = h(
     "button",
-    { type: "button", class: "play", "aria-describedby": "busy", onclick: () => void start() },
+    {
+      type: "button",
+      class: "play",
+      "aria-describedby": "busy",
+      onclick: (event: MouseEvent) => {
+        // The second click of a double-click can come after `play` has returned.
+        if (event.detail <= 1) void start();
+      },
+      onkeydown: (event: KeyboardEvent) => {
+        // Otherwise a held Enter clicks again and again.
+        if (event.key === "Enter" && event.repeat) event.preventDefault();
+      },
+    },
     icon("play"),
     playText,
   );
@@ -116,20 +128,22 @@ export function playBar() {
     draw();
   }
 
-  const canPlay = () => state?.lock === "held" && selected().length > 0;
+  const canPlay = () => !isStarting && state?.lock === "held" && selected().length > 0;
 
   async function start(): Promise<void> {
-    if (isStarting || !canPlay()) return;
+    if (!canPlay()) return;
     const placeText = field.value;
     isStarting = true;
+    draw();
     try {
       const accepted = await play(selected().map((account) => account.userId), placeText);
       // A notice says why.
-      if (!accepted) field.focus();
+      if (!accepted && document.activeElement === playButton) field.focus();
     } catch (error) {
       console.error(error);
     } finally {
       isStarting = false;
+      draw();
     }
   }
 

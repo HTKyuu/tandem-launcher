@@ -139,7 +139,8 @@ main { grid-area: main; min-width: 0; min-height: 0; }
 .dock { grid-area: dock; min-width: 0; margin: 0 12px 12px; padding: 12px; border-radius: 12px; background: var(--soft); }
 .dock:empty { display: none; }
 .busy { margin-bottom: 10px; font-weight: 500; }
-.busy:empty { display: none; }
+/* Still there, or the sentence isn't read out when it comes. */
+.busy:empty { margin: 0; }
 .ah { display: flex; align-items: center; justify-content: space-between; min-height: 30px; }
 .fd {
   display: flex;
@@ -147,12 +148,14 @@ main { grid-area: main; min-width: 0; min-height: 0; }
   gap: 9px;
   min-width: 0;
   max-width: 320px;
+  /* Also without pictures. */
+  min-height: 30px;
   margin-left: -4px;
   padding: 3px 9px 3px 4px;
   border-radius: 8px;
   font-weight: 500;
 }
-.fd:hover, .dock .all:hover, .dock .add:hover { background: var(--hover); }
+.fd:hover, .dock .all:hover, .dock .add:not([aria-disabled="true"]):hover { background: var(--hover); }
 .faces { flex: none; display: flex; }
 .faces .av { width: 24px; height: 24px; font-size: 11px; box-shadow: 0 0 0 2px var(--soft); }
 .faces .av + .av { margin-left: -8px; }
@@ -193,7 +196,7 @@ main { grid-area: main; min-width: 0; min-height: 0; }
   color: var(--mute);
   font-weight: 500;
 }
-.ac:hover { --under: var(--hover); }
+.ac:not([aria-disabled="true"]):hover { --under: var(--hover); }
 .ac[aria-pressed="true"] { --under: var(--sel); color: var(--fg); }
 /* The list cuts off what is outside of it. */
 .ac:focus-visible { outline-offset: -2px; }

@@ -1,4 +1,4 @@
-import { beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { Account, Game, Running, Settings, Snapshot } from "./state";
 
 vi.mock("./state", () => ({ addAccount: vi.fn(), play: vi.fn(), saveSettings: vi.fn() }));
@@ -60,6 +60,10 @@ beforeEach(async () => {
     lock: "held",
     running: [],
   };
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
 /** The bar in a page, and what a person sees and does there. */
@@ -335,21 +339,45 @@ test("Play starts the selected accounts, and only once until it has returned", a
   const bar = mounted();
   vi.mocked(api.play).mockReturnValue(new Promise((done) => (returned = done)));
   bar.playButton.click();
+  expect(isOff(bar.playButton)).toBe(true);
   bar.playButton.click();
   bar.enter();
   expect(vi.mocked(api.play).mock.calls).toEqual([[[1, 2], "1818"]]);
   returned(true);
   await settled();
+  expect(isOff(bar.playButton)).toBe(false);
   bar.playButton.click();
   expect(api.play).toHaveBeenCalledTimes(2);
 });
 
+test("a double-click or a held Enter on Play starts only once", async () => {
+  const bar = mounted();
+  const click = (detail: number) =>
+    bar.playButton.dispatchEvent(new MouseEvent("click", { bubbles: true, detail }));
+  click(1);
+  await settled();
+  click(2);
+  await settled();
+  expect(api.play).toHaveBeenCalledOnce();
+
+  // A held Enter clicks again and again, unless its keydown is prevented.
+  const key = (init: KeyboardEventInit) => {
+    const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+    bar.playButton.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  expect(key({ key: "Enter" })).toBe(false);
+  expect(key({ key: "Enter", repeat: true })).toBe(true);
+  expect(key({ key: "Tab", repeat: true })).toBe(false);
+});
+
 test("Play works again after an error", async () => {
-  vi.spyOn(console, "error").mockImplementation(() => {});
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
   const bar = mounted();
   vi.mocked(api.play).mockRejectedValueOnce("no answer");
   bar.playButton.click();
   await settled();
+  expect(error).toHaveBeenCalledWith("no answer");
   bar.playButton.click();
   expect(api.play).toHaveBeenCalledTimes(2);
 });
@@ -392,6 +420,38 @@ test("a text that Rust refuses stays and gets the focus", async () => {
   bar.playButton.click();
   await settled();
   expect(document.activeElement).toBe(bar.playButton);
+});
+
+test("a refused text doesn't take the focus from something else", async () => {
+  const bar = mounted();
+  vi.mocked(api.play).mockResolvedValue(false);
+  bar.type("hello");
+  bar.playButton.focus();
+  bar.playButton.click();
+  bar.picker.focus();
+  await settled();
+  expect(document.activeElement).toBe(bar.picker);
+
+  bar.field.focus();
+  bar.enter();
+  await settled();
+  expect(document.activeElement).toBe(bar.field);
+});
+
+test("a logged out player is off while the login window is open", async () => {
+  let closed = () => {};
+  const bar = mounted({ accounts: [account(1), expired(2)] });
+  vi.mocked(api.addAccount).mockReturnValue(new Promise((done) => (closed = done)));
+  const second = bar.player("Tester2");
+  expect(isOff(second)).toBe(false);
+  second.click();
+  expect(isOff(second)).toBe(true);
+  expect(isOff(bar.player("Tester1"))).toBe(false);
+  second.click();
+  expect(api.addAccount).toHaveBeenCalledOnce();
+  closed();
+  await settled();
+  expect(isOff(second)).toBe(false);
 });
 
 test("while the lock is busy the bar says so and Play is off", () => {
