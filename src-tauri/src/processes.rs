@@ -3,7 +3,6 @@
 //! Never opens a client with rights to its memory: only to wait for its end,
 //! read its program name or end it.
 
-use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -64,11 +63,6 @@ struct Waits {
     /// How long a new process has to live to count. Some end right away.
     alive: Duration,
     limit: Duration,
-}
-
-/// The process ids of all Roblox clients. Empty if Windows can't tell.
-pub fn roblox_pids() -> HashSet<u32> {
-    list(ROBLOX).unwrap_or_default().into_iter().collect()
 }
 
 /// The process ids of all Roblox clients, oldest first. None if Windows can't
@@ -490,7 +484,7 @@ mod tests {
         assert!(list(&name.to_uppercase()).unwrap().contains(&own));
         assert!(!list(&name[1..]).unwrap().contains(&own));
         assert!(!list(&name[..name.len() - 1]).unwrap().contains(&own));
-        assert!(!roblox_pids().contains(&own));
+        assert!(!list(ROBLOX).unwrap().contains(&own));
     }
 
     #[tokio::test]

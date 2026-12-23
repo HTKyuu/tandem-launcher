@@ -62,10 +62,6 @@ impl Lock {
         Lock { state }
     }
 
-    pub fn state(&self) -> LockState {
-        *self.state.borrow()
-    }
-
     pub fn changes(&self) -> watch::Receiver<LockState> {
         self.state.clone()
     }
@@ -125,7 +121,7 @@ mod tests {
 
     fn wait_for(lock: &Lock, wanted: LockState, limit: Duration) -> bool {
         let start = Instant::now();
-        while lock.state() != wanted {
+        while *lock.state.borrow() != wanted {
             if start.elapsed() > limit {
                 return false;
             }
@@ -153,7 +149,7 @@ mod tests {
         let (close, owner) = own_elsewhere(&name);
 
         let lock = Lock::spawn(&name);
-        assert_eq!(lock.state(), LockState::Busy);
+        assert_eq!(*lock.state.borrow(), LockState::Busy);
 
         close.send(()).unwrap();
         owner.join().unwrap();
@@ -165,7 +161,7 @@ mod tests {
         let (close, owner) = own_elsewhere(&name);
         let lock = Lock::spawn(&name);
         let changes = lock.changes();
-        assert_eq!(lock.state(), LockState::Busy);
+        assert_eq!(*lock.state.borrow(), LockState::Busy);
 
         close.send(()).unwrap();
         owner.join().unwrap();

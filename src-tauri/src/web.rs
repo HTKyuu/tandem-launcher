@@ -64,7 +64,8 @@ impl Web {
         Web::build(None, TIMEOUT).with_requests(requests)
     }
 
-    /// Sends the requests for every host to `url`, cookies included. For tests.
+    /// Sends the requests for every host to `url`, cookies included.
+    #[cfg(test)]
     pub fn with_base(url: &str) -> Web {
         Web::build(Some(url), TIMEOUT)
     }

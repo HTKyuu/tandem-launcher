@@ -8,7 +8,7 @@
 //   expired        the second account has to log in again
 //   sel=1,2        the selected accounts, the third and fourth without it
 //   running=1,2    accounts that are running
-//   home=…         what Home shows: mockup, states, unheard, many or long
+//   home=…         what Home shows: usual, states, unheard, many or long
 //   stuck          a Roblox that is closed stays open
 //   broken         the state can't be read
 //   place=…        the last place ID, that of the first game without it
@@ -77,7 +77,7 @@ function since(userId: number, seconds: number, placeId: number | null, phase: P
 }
 
 const scenes: Record<string, () => Running[]> = {
-  mockup: () => [
+  usual: () => [
     since(1, 724, HARBOR, "inGame", server(1)),
     since(2, 718, HARBOR, "inGame", server(1)),
     since(5, 6, SKY, "joining", server(2)),

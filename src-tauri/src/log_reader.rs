@@ -15,7 +15,6 @@ use crate::link::{is_game_id, place_id};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LogEvent {
     Joining { game_id: String, place_id: u64 },
-    Player { user_id: u64 },
     Joined,
     Left,
 }
@@ -33,7 +32,6 @@ pub fn read_line(line: &str) -> Option<LogEvent> {
     let (tag, message) = split_line(line)?;
     match tag {
         "FLog::Output" => read_join(message),
-        "FLog::GameJoinLoadTime" => read_player(message),
         "FLog::Network" if message.starts_with("serverId:") => Some(LogEvent::Joined),
         "FLog::Network" if message.starts_with("Time to disconnect replication data:") => {
             Some(LogEvent::Left)
@@ -63,16 +61,6 @@ fn read_join(message: &str) -> Option<LogEvent> {
         game_id: game_id.into(),
         place_id,
     })
-}
-
-fn read_player(message: &str) -> Option<LogEvent> {
-    let user_id = message
-        .strip_prefix("Report game_join_loadtime:")?
-        .split(',')
-        .find_map(|field| field.trim().strip_prefix("userid:"))?
-        .parse()
-        .ok()?;
-    Some(LogEvent::Player { user_id })
 }
 
 /// The newest player log created since `started` that isn't `taken` yet.
@@ -279,29 +267,11 @@ mod tests {
             events_in("teleport.log"),
             [
                 joining(GAME_ID, 4820173365),
-                LogEvent::Player { user_id: 1000001 },
                 LogEvent::Joined,
                 LogEvent::Left,
                 joining(OTHER_GAME_ID, 1818),
                 LogEvent::Joined,
             ]
-        );
-    }
-
-    #[test]
-    fn reads_user_id() {
-        let line = format!(
-            "{START} [FLog::GameJoinLoadTime] Report game_join_loadtime: placeid:4820173365, \
-             universeid:1234567890, referral_page:RequestGame"
-        );
-        assert_eq!(read_line(&line), None);
-        assert_eq!(
-            read_line(&format!("{line}, userid:1000001, ")),
-            Some(LogEvent::Player { user_id: 1000001 })
-        );
-        assert_eq!(
-            read_line(&format!("{line}, userid:1000001")),
-            Some(LogEvent::Player { user_id: 1000001 })
         );
     }
 
@@ -368,10 +338,6 @@ mod tests {
     async fn follows_a_log_from_the_start() {
         let (mut events, _) = follow_fast(&sample("join_and_leave.log"));
 
-        assert_eq!(
-            next(&mut events).await,
-            LogEvent::Player { user_id: 1000001 }
-        );
         assert_eq!(next(&mut events).await, joining(GAME_ID, 4820173365));
         assert_eq!(next(&mut events).await, LogEvent::Joined);
         assert_eq!(next(&mut events).await, LogEvent::Left);

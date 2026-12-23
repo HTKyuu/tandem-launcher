@@ -557,7 +557,6 @@ impl<S: Starter + 'static> Inner<S> {
                 ended = &mut ended => break ended,
                 Some(event) = events.recv() => {
                     match &event {
-                        LogEvent::Player { .. } => continue,
                         LogEvent::Joining { .. } => join_until = Some(Instant::now() + JOIN_WITHIN),
                         LogEvent::Joined | LogEvent::Left => join_until = None,
                     }
@@ -636,7 +635,6 @@ fn hear(running: &mut Running, server: &mut Option<(u64, String)>, event: LogEve
             running.phase = Phase::InApp;
             running.game_id = None;
         }
-        LogEvent::Player { .. } => {}
     }
 }
 
@@ -1119,7 +1117,6 @@ mod tests {
     async fn teleport_updates_ids() {
         let (sessions, fake) = sessions(None);
         sessions.play_through(&[1], Some(PLACE), true).await;
-        fake.say(1, LogEvent::Player { user_id: 1 }).await;
         assert_eq!(one(&sessions).phase, Phase::Starting);
 
         fake.say(1, joining(&server_of(1), PLACE)).await;
