@@ -43,6 +43,9 @@ beforeEach(async () => {
     .mockReset()
     .mockImplementation(async (settings) => settings);
   current.watchSettings((settings) => (chosen = settings));
+  // jsdom has no layout.
+  Element.prototype.scrollTo = vi.fn();
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   state = {
     accounts: [account(1), account(2), account(3)],
     games: [game(1818, "Crossroads"), game(1819, "Sky Obby")],
@@ -80,7 +83,7 @@ function mounted(change: Change = {}, played?: () => void, placed?: (placeId: nu
 
   const $ = <T extends HTMLElement>(selector: string) => bar.element.querySelector<T>(selector)!;
   const field = $<HTMLInputElement>("input");
-  const picker = $<HTMLSelectElement>("select");
+  const picker = $("[role=combobox]");
   return {
     ...bar,
     send,
@@ -100,15 +103,20 @@ function mounted(change: Change = {}, played?: () => void, placed?: (placeId: nu
       [...bar.element.querySelectorAll("#players [aria-pressed=true] .name")].map(
         (name) => name.textContent,
       ),
-    picked: () => picker.selectedOptions[0]?.textContent,
+    picked: () => picker.textContent,
+    games: () => [...bar.element.querySelectorAll("[role=option] .name")].map((name) => name.textContent),
     type: (text: string) => {
       field.focus();
       field.value = text;
       field.dispatchEvent(new Event("input", { bubbles: true }));
     },
-    pick: (name: string) => {
-      picker.value = [...picker.options].find((option) => option.textContent === name)!.value;
-      picker.dispatchEvent(new Event("change", { bubbles: true }));
+    pick: async (name: string) => {
+      picker.click();
+      await settled();
+      [...bar.element.querySelectorAll<HTMLElement>("[role=option]")]
+        .find((option) => option.querySelector(".name")!.textContent === name)!
+        .click();
+      await settled();
     },
     enter: (init: KeyboardEventInit = {}) =>
       field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, ...init })),
@@ -119,18 +127,6 @@ const selectedNow = () => chosen.selected;
 const isOff = (button: HTMLElement) => button.getAttribute("aria-disabled") === "true";
 /** Until everything that waits for an answer has gone on. */
 const settled = () => new Promise((done) => setTimeout(done));
-
-test("playLabel says what Play does", () => {
-  const { playLabel } = playbar;
-  expect(playLabel(2, "1818")).toBe("Play with 2");
-  expect(playLabel(1, "1818")).toBe("Play");
-  expect(playLabel(2, "")).toBe("Open Roblox with 2");
-  expect(playLabel(1, "")).toBe("Open Roblox");
-  expect(playLabel(0, "1818")).toBe("Play");
-  expect(playLabel(0, "")).toBe("Open Roblox");
-  // Rust takes spaces for nothing.
-  expect(playLabel(1, "  ")).toBe("Open Roblox");
-});
 
 test("playersLabel says who is selected", () => {
   const { playersLabel } = playbar;
@@ -150,13 +146,28 @@ test("the last game and players are there at the start", () => {
   expect(bar.arrow.textContent).toContain("2 players selected");
   expect(bar.field.value).toBe("1818");
   expect(bar.picked()).toBe("Crossroads");
-  expect(bar.playButton.textContent).toBe("Play with 2");
 });
 
 test("without a last game the field is empty", () => {
   const bar = mounted({ settings: { lastPlace: null } });
   expect(bar.field.value).toBe("");
-  expect(bar.picked()).toBe("No game");
+  expect(bar.field.placeholder).toBe("Paste a place ID or link");
+  expect(bar.picked()).toBe("Select a game");
+});
+
+test("the button always says Play", () => {
+  const bar = mounted();
+  const says = () => bar.playButton.textContent;
+  expect(says()).toBe("Play");
+  bar.all.click();
+  expect(bar.pressed()).toHaveLength(3);
+  expect(says()).toBe("Play");
+  bar.all.click();
+  expect(says()).toBe("Play");
+  bar.type("");
+  expect(says()).toBe("Play");
+  bar.send({ accounts: [], games: [] });
+  expect(says()).toBe("Play");
 });
 
 test("players fold in and out, and it is saved", async () => {
@@ -208,7 +219,6 @@ test("an account that vanishes leaves the selection", () => {
   const bar = mounted();
   bar.send({ accounts: [account(2), account(3)] });
   expect(bar.pressed()).toEqual(["Tester2"]);
-  expect(bar.playButton.textContent).toBe("Play");
   bar.player("Tester3").click();
   expect(selectedNow()).toEqual([2, 3]);
 });
@@ -216,7 +226,6 @@ test("an account that vanishes leaves the selection", () => {
 test("an account that has to log in again doesn't count, and a click opens the login", async () => {
   const bar = mounted({ accounts: [account(1), expired(2), account(3)] });
   expect(bar.pressed()).toEqual(["Tester1"]);
-  expect(bar.playButton.textContent).toBe("Play");
   const second = bar.player("Tester2");
   expect(second.textContent).toContain("Log in again");
   expect(second.hasAttribute("aria-pressed")).toBe(false);
@@ -257,35 +266,37 @@ test("running accounts are marked and can still be selected", () => {
   expect(third.textContent).not.toContain("Running");
 });
 
-test("choosing a game fills in its place ID", () => {
-  const bar = mounted();
-  bar.pick("Sky Obby");
+test("picking a game fills the field", async () => {
+  const bar = mounted({ settings: { lastPlace: null } });
+  expect(bar.games()).toEqual(["Crossroads", "Sky Obby"]);
+  await bar.pick("Sky Obby");
   expect(bar.field.value).toBe("1819");
-  bar.pick("No game");
-  expect(bar.field.value).toBe("");
-  expect(bar.playButton.textContent).toBe("Open Roblox with 2");
+  expect(bar.picked()).toBe("Sky Obby");
+  expect(isOff(bar.playButton)).toBe(false);
 });
 
-test("the picker follows what is typed", () => {
+test("a link counts as a place", () => {
   const bar = mounted();
-  bar.type("1819");
+  bar.type("https://www.roblox.com/games/1819/Sky-Obby");
   expect(bar.picked()).toBe("Sky Obby");
-  bar.type("https://www.roblox.com/games/1818/Crossroads");
-  expect(bar.picked()).toBe("Crossroads");
-  expect(bar.field.value).toBe("https://www.roblox.com/games/1818/Crossroads");
+  expect(bar.field.value).toBe("https://www.roblox.com/games/1819/Sky-Obby");
+  expect(isOff(bar.playButton)).toBe(false);
+  bar.enter();
+  expect(api.play).toHaveBeenCalledWith([1, 2], "https://www.roblox.com/games/1819/Sky-Obby");
+});
+
+test("an unsaved place shows Other game", async () => {
+  const bar = mounted();
   bar.type("18");
   expect(bar.picked()).toBe("Other game");
+  expect(isOff(bar.playButton)).toBe(false);
+  // Not a place at all.
   bar.type("hello");
-  expect(bar.picked()).toBe("Other game");
-  expect(bar.playButton.textContent).toBe("Play with 2");
+  expect(bar.picked()).toBe("Select a game");
   bar.type(" ");
-  expect(bar.picked()).toBe("No game");
-  expect(bar.playButton.textContent).toBe("Open Roblox with 2");
-});
-
-test("Other game is only shown, never chosen", () => {
-  const other = [...mounted().picker.options].find((option) => option.textContent === "Other game")!;
-  expect(other.hidden && other.disabled).toBe(true);
+  expect(bar.picked()).toBe("Select a game");
+  // It is only shown, never offered.
+  expect(bar.games()).toEqual(["Crossroads", "Sky Obby"]);
 });
 
 test("the picker follows the saved games", () => {
@@ -295,7 +306,9 @@ test("the picker follows the saved games", () => {
   expect(bar.picked()).toBe("<b>New</b>");
   expect(bar.field.value).toBe("5");
   bar.send({ games: [] });
-  expect(bar.picked()).toBe("Other game");
+  expect(bar.picked()).toBe("No saved games");
+  expect(isOff(bar.picker)).toBe(true);
+  expect(isOff(bar.playButton)).toBe(false);
 });
 
 test("a state doesn't overwrite what is typed", () => {
@@ -384,18 +397,31 @@ test("Play works again after an error", async () => {
 
 test("Enter in the place ID field plays, holding it doesn't repeat", async () => {
   const bar = mounted();
-  bar.type("");
   bar.enter();
   await settled();
-  expect(vi.mocked(api.play).mock.calls).toEqual([[[1, 2], ""]]);
+  expect(vi.mocked(api.play).mock.calls).toEqual([[[1, 2], "1818"]]);
   bar.enter({ repeat: true });
   expect(api.play).toHaveBeenCalledOnce();
 });
 
-test("with nobody selected Play is off", () => {
+test("Play is off without a place", () => {
+  const bar = mounted({ settings: { lastPlace: null } });
+  // The last one is a private server, which Rust refuses too.
+  const none = ["", "  ", "hello", "0", "https://www.roblox.com/games/1818?privateServerLinkCode=1"];
+  for (const text of none) {
+    bar.type(text);
+    expect(isOff(bar.playButton), text).toBe(true);
+    bar.playButton.click();
+    bar.enter();
+  }
+  expect(api.play).not.toHaveBeenCalled();
+  bar.type("18");
+  expect(isOff(bar.playButton)).toBe(false);
+});
+
+test("Play is off without a player", () => {
   const bar = mounted({ settings: { selected: [] } });
   expect(isOff(bar.playButton)).toBe(true);
-  expect(bar.playButton.textContent).toBe("Play");
   bar.playButton.click();
   bar.enter();
   expect(api.play).not.toHaveBeenCalled();
@@ -438,7 +464,6 @@ test("only an accepted play is passed on", async () => {
 test("a refused text doesn't take the focus from something else", async () => {
   const bar = mounted();
   vi.mocked(api.play).mockResolvedValue(false);
-  bar.type("hello");
   bar.playButton.focus();
   bar.playButton.click();
   bar.picker.focus();
@@ -516,13 +541,26 @@ test("pictures are only loaded again when they change", () => {
   expect(pictures().map((picture) => picture.src)).toEqual(Array(2).fill("https://tr.rbxcdn.com/b"));
 });
 
-test("whoever asks is told which place is in the bar, but only when it changes", () => {
+test("whoever asks is told which place is in the bar, but only when it changes", async () => {
   const places: (number | null)[] = [];
   const bar = mounted({}, undefined, (placeId) => places.push(placeId));
   bar.send({ running: [running(1)] });
   bar.choosePlace(1819);
   bar.type("https://www.roblox.com/games/1819");
   bar.type("hello");
-  bar.pick("Crossroads");
+  await bar.pick("Crossroads");
   expect(places).toEqual([1818, 1819, null, 1818]);
+});
+
+test("the picture of a game is only loaded again when it changes", () => {
+  const iconUrl = "https://tr.rbxcdn.com/a";
+  const bar = mounted({ games: [{ ...game(1818, "Crossroads"), iconUrl }] });
+  const picture = () => bar.element.querySelector<HTMLImageElement>("[role=option] img")!;
+  const before = picture();
+  expect(before.src).toBe(iconUrl);
+  bar.type("18");
+  bar.send({ running: [running(1)] });
+  expect(picture()).toBe(before);
+  bar.send({ games: [{ ...game(1818, "Crossroads"), iconUrl: "https://tr.rbxcdn.com/b" }] });
+  expect(picture().src).toBe("https://tr.rbxcdn.com/b");
 });

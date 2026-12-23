@@ -1,5 +1,6 @@
 import { changeSettings, watchSettings } from "./current-settings";
-import { avatar, h } from "./dom";
+import { avatar, gamePicture, h } from "./dom";
+import { dropdown, type Choice } from "./dropdown";
 import { icon } from "./icons";
 import { addAccountButton, openLogin, watchLogin } from "./login";
 import { placeIn } from "./place";
@@ -7,14 +8,6 @@ import { play, type Account, type Game, type Settings, type Snapshot } from "./s
 
 const MOST_FACES = 5;
 const CLOSE_ROBLOX_ONCE = "Close Roblox once so several windows can work.";
-/** The value of the entry `Other game`. The others have their place id, `No
- * game` has nothing, just like the field. */
-const OTHER = "other";
-
-export function playLabel(selected: number, placeText: string): string {
-  const action = placeText.trim() === "" ? "Open Roblox" : "Play";
-  return selected > 1 ? `${action} with ${selected}` : action;
-}
 
 export function playersLabel(selected: Account[]): string {
   if (selected.length === 0) return "Choose players";
@@ -48,10 +41,10 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
   const players = h("div", { class: "players", id: "players", role: "group", "aria-label": "Players" });
   const folding = h("div", { class: "fold" }, h("div", {}, players));
 
-  const picker = h("select", { class: "fld", onchange: pick });
+  const picker = dropdown("Game", pick);
   const field = h("input", {
     class: "fld num",
-    placeholder: "Empty: just open Roblox",
+    placeholder: "Paste a place ID or link",
     autocomplete: "off",
     spellcheck: "false",
     oninput: draw,
@@ -59,7 +52,6 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
       if (event.key === "Enter" && !event.repeat) void start();
     },
   });
-  const playText = h("span");
   const playButton = h(
     "button",
     {
@@ -76,7 +68,7 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
       },
     },
     icon("play"),
-    playText,
+    "Play",
   );
 
   const element = h("footer", { class: "dock" });
@@ -84,12 +76,13 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
     busy,
     h("div", { class: "ah" }, arrow, add, all),
     folding,
-    h("div", { class: "go" }, h("label", {}, "Game", picker), h("label", {}, "Place ID", field), playButton),
+    h("div", { class: "go" }, picker.element, h("label", {}, "Place ID", field), playButton),
   ];
 
   const buttons = new Map<number, ReturnType<typeof playerButton>>();
   let drawnFaces = "";
   let drawnGames = "";
+  let choices: Choice[] = [];
   let lastPlaced: number | null = null;
 
   const canSelect = () => state?.accounts.filter((account) => !account.needsLogin) ?? [];
@@ -120,18 +113,19 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
     );
   }
 
-  function pick(): void {
-    field.value = picker.value;
+  function pick(placeId: string): void {
+    field.value = placeId;
     draw();
   }
 
   /** Puts a game into the bar. */
-  function choosePlace(placeId: number): void {
-    field.value = String(placeId);
-    draw();
-  }
+  const choosePlace = (placeId: number) => pick(String(placeId));
 
-  const canPlay = () => !isStarting && state?.lock === "held" && selected().length > 0;
+  const canPlay = () =>
+    !isStarting &&
+    state?.lock === "held" &&
+    selected().length > 0 &&
+    placeIn(field.value) !== null;
 
   async function start(): Promise<void> {
     if (!canPlay()) return;
@@ -160,7 +154,6 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
     drawHead(accounts, chosen);
     drawPlayers(accounts, chosen, settings.playersOpen);
     drawGame(games);
-    playText.textContent = playLabel(chosen.length, field.value);
     playButton.setAttribute("aria-disabled", String(!canPlay()));
   }
 
@@ -207,21 +200,19 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
   }
 
   function drawGame(games: Game[]): void {
-    const now = JSON.stringify(games.map(({ placeId, name }) => [placeId, name]));
+    const now = JSON.stringify(games.map(({ placeId, name, iconUrl }) => [placeId, name, iconUrl]));
     if (now !== drawnGames) {
-      picker.replaceChildren(
-        ...games.map(({ placeId, name }) => h("option", { value: placeId }, name)),
-        // Typing an "o" in the picker would still find it if it were only hidden.
-        h("option", { value: OTHER, hidden: true, disabled: true }, "Other game"),
-        h("option", { value: "" }, "No game"),
-      );
+      choices = games.map((game) => ({
+        value: String(game.placeId),
+        label: game.name,
+        picture: () => gamePicture(game),
+      }));
     }
     drawnGames = now;
 
     const placeId = placeIn(field.value);
     const isSaved = games.some((game) => game.placeId === placeId);
-    const value = field.value.trim() === "" ? "" : isSaved ? String(placeId) : OTHER;
-    if (picker.value !== value) picker.value = value;
+    picker.show(choices, isSaved ? String(placeId) : null, placeholder(games, placeId));
     if (placeId !== lastPlaced) placed(placeId);
     lastPlaced = placeId;
   }
@@ -245,6 +236,12 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
   }
 
   return { element, show, choosePlace };
+}
+
+/** What the picker says while no saved game is chosen. */
+function placeholder(games: Game[], placeId: number | null): string {
+  if (games.length === 0) return "No saved games";
+  return placeId === null ? "Select a game" : "Other game";
 }
 
 /** What of an account its picture depends on. */

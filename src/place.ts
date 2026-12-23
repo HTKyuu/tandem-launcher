@@ -1,7 +1,7 @@
 /**
  * The place id in what a person typed, or null. The same rules as `parse_place`
- * in link.rs. Only to find the saved game that belongs to it: whether a text is
- * accepted is up to Rust: `play` and `add_game` return it.
+ * in link.rs. Finds the saved game that belongs to it, and Play is off without
+ * one. Whether a text is accepted is up to Rust: `play` and `add_game` return it.
  */
 export function placeIn(text: string): number | null {
   const typed = text.trim();

@@ -11,6 +11,7 @@ const paths = {
   check: "m5 12.5 4.5 4.5L19 7.5",
   x: "M7 7l10 10M17 7 7 17",
   up: "m6 15 6-6 6 6",
+  down: "m6 9 6 6 6-6",
   /** Filled, see styles.css. */
   play: "M7 4.6v14.8L19.4 12z",
 };
