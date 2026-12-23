@@ -129,10 +129,6 @@ impl Logins {
         if reply.value == Err(WebError::LoginExpired) {
             self.expired(user_id, Some(session)).await;
         }
-        if self.requests.is_closed() {
-            // Without the launcher a new Roblox window closes the others.
-            return Err(PlayError::Other);
-        }
         reply.value.map_err(|error| match error {
             WebError::LoginExpired => PlayError::LoginExpired,
             WebError::TooManyRequests => PlayError::TooManyRequests,
@@ -171,6 +167,7 @@ struct Inner<W> {
     system: W,
     /// Roblox's own folder, with its logs and versions.
     folder: PathBuf,
+    requests: Requests,
     /// See `Turn`.
     turn: Arc<tokio::sync::Mutex<HashSet<PathBuf>>>,
     /// Counts the clients that didn't come in time.
@@ -216,18 +213,20 @@ impl RobloxStarter {
         let logins = Logins {
             store: store.clone(),
             web,
-            requests,
+            requests: requests.clone(),
         };
-        RobloxStarter::with(Windows { store, logins }, Path::new(&local).join("Roblox"))
+        let folder = Path::new(&local).join("Roblox");
+        RobloxStarter::with(Windows { store, logins }, folder, requests)
     }
 }
 
 impl<W> RobloxStarter<W> {
-    fn with(system: W, folder: PathBuf) -> RobloxStarter<W> {
+    fn with(system: W, folder: PathBuf, requests: Requests) -> RobloxStarter<W> {
         RobloxStarter {
             inner: Arc::new(Inner {
                 system,
                 folder,
+                requests,
                 turn: Arc::default(),
                 timeouts: AtomicU64::new(0),
                 clients: Mutex::default(),
@@ -454,6 +453,11 @@ impl<W: System + 'static> Inner<W> {
         };
         let link = launch_link(&ticket, &target, tracker(), now_ms());
         let (since, began) = (SystemTime::now(), Instant::now());
+        // As late as possible: without the launcher a new Roblox window closes
+        // the others.
+        if self.requests.is_closed() {
+            return Err(PlayError::Other);
+        }
         let opened = self.system.open(&link).await.map_err(|error| match error {
             StartError::NotInstalled => PlayError::NotInstalled,
             StartError::TimedOut => self.timed_out(),
@@ -819,7 +823,10 @@ mod tests {
             closed: Vec::new(),
         };
         let fake = Fake(Arc::new((Mutex::new(world), dir)));
-        (RobloxStarter::with(fake.clone(), folder), fake)
+        (
+            RobloxStarter::with(fake.clone(), folder, Requests::default()),
+            fake,
+        )
     }
 
     /// For notices that don't matter.
@@ -902,6 +909,23 @@ mod tests {
         assert!(first.await.is_err());
         sleep(60 * SECOND).await;
 
+        assert_eq!(fake.world().tickets, 1);
+        assert!(fake.world().opened.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_opens_if_the_app_quits_at_the_last_moment() {
+        let (starter, fake) = starter(false);
+        let requests = starter.inner.requests.clone();
+        // The last thing before Roblox is opened.
+        let route: Route = Arc::new(move || {
+            requests.close();
+            place()()
+        });
+
+        let refused = starter.start(1, route, &nobody()).await;
+
+        assert_eq!(refused.unwrap_err(), PlayError::Other);
         assert_eq!(fake.world().tickets, 1);
         assert!(fake.world().opened.is_empty());
     }
@@ -1416,11 +1440,17 @@ mod tests {
                     .into();
             })
             .unwrap();
+        let requests = Requests::default();
         Logins {
             store: Arc::new(store),
-            web: Arc::new(Web::with_base(&server.uri())),
-            requests: Requests::default(),
+            web: Arc::new(Web::with_base(&server.uri()).with_requests(requests.clone())),
+            requests,
         }
+    }
+
+    fn starter_for(logins: Logins, dir: &TempDir) -> RobloxStarter<Logins> {
+        let requests = logins.requests.clone();
+        RobloxStarter::with(logins, dir.path().into(), requests)
     }
 
     /// Answers every request like this, with a renewed session cookie.
@@ -1505,7 +1535,7 @@ mod tests {
         Mock::given(any()).respond_with(answer).mount(&server).await;
         let logins = logins(dir.path(), &server);
         let (store, requests) = (logins.store.clone(), logins.requests.clone());
-        let sessions = Sessions::new(RobloxStarter::with(logins, dir.path().into()));
+        let sessions = Sessions::new(starter_for(logins, &dir));
 
         let quit = async {
             while server.received_requests().await.unwrap().is_empty() {
@@ -1526,6 +1556,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quitting_ends_a_wait_and_saves_the_renewed_session() {
+        let dir = tempdir().unwrap();
+        let server = MockServer::start().await;
+        let answer = ResponseTemplate::new(429)
+            .insert_header("retry-after", "30")
+            .insert_header("set-cookie", ".ROBLOSECURITY=renewed; domain=.roblox.com");
+        Mock::given(any()).respond_with(answer).mount(&server).await;
+        let logins = logins(dir.path(), &server);
+        let (store, requests) = (logins.store.clone(), logins.requests.clone());
+
+        let quit = async {
+            while server.received_requests().await.unwrap().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+            // Until the answer is here and the wait has begun. Only then, or the
+            // paused time runs out the request.
+            sleep(Duration::from_millis(300)).await;
+            tokio::time::pause();
+            let began = Instant::now();
+            requests.close();
+            requests.finished().await;
+            (began.elapsed(), store.session(USER))
+        };
+        let sender = nobody();
+        let (ticket, (took, saved)) = tokio::join!(logins.ticket(USER, &sender), quit);
+
+        assert_eq!(saved, Some(Secret::new("renewed")));
+        assert!(took < SECOND, "{took:?}");
+        assert_eq!(ticket, Err(PlayError::TooManyRequests));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_renewed_session_that_cannot_be_saved_is_told() {
         let dir = tempdir().unwrap();
         let server = server(500).await;
@@ -1533,7 +1596,7 @@ mod tests {
         // A folder where the temporary file should go makes the write fail.
         fs::create_dir(dir.path().join("sessions.json.tmp")).unwrap();
         let store = logins.store.clone();
-        let sessions = Sessions::new(RobloxStarter::with(logins, dir.path().into()));
+        let sessions = Sessions::new(starter_for(logins, &dir));
 
         let notices = sessions.play_through(&[USER], None, false).await;
 
@@ -1591,7 +1654,7 @@ mod tests {
         let server = server(500).await;
         let logins = logins(dir.path(), &server);
         let store = logins.store.clone();
-        let starter = RobloxStarter::with(logins, dir.path().into());
+        let starter = starter_for(logins, &dir);
 
         let nobody = nobody();
         let start = starter.start(USER, place(), &nobody);

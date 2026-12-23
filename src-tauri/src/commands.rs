@@ -87,9 +87,9 @@ impl Computer for ThisComputer {
 /// Loads what is saved, starts what runs in the background and opens the window.
 pub fn start(app: &AppHandle, lock: Lock) -> Result<(), Box<dyn Error>> {
     let store = Arc::new(Store::open(&app.path().app_data_dir()?));
-    let web = Arc::new(Web::new());
-    let settings = store.saved().settings;
     let requests = Requests::default();
+    let web = Arc::new(Web::new(requests.clone()));
+    let settings = store.saved().settings;
     let starter = RobloxStarter::new(store.clone(), web.clone(), requests.clone());
     let computer = ThisComputer {
         app: app.clone(),

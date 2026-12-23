@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::model::{Account, Game, Secret};
+use crate::requests::Requests;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// The waits before the three repeats of a request Roblox had too many of.
@@ -49,6 +50,8 @@ pub struct Web {
     client: Client,
     /// The test server that stands in for every host.
     base: Option<String>,
+    /// Tells when the app is quitting.
+    requests: Requests,
     /// Tests set this to note the waits instead of sitting them out. Tokio's
     /// paused time can't do that: it also runs out the request timeout while an
     /// answer is on its way.
@@ -57,13 +60,18 @@ pub struct Web {
 }
 
 impl Web {
-    pub fn new() -> Web {
-        Web::build(None, TIMEOUT)
+    pub fn new(requests: Requests) -> Web {
+        Web::build(None, TIMEOUT).with_requests(requests)
     }
 
     /// Sends the requests for every host to `url`, cookies included. For tests.
     pub fn with_base(url: &str) -> Web {
         Web::build(Some(url), TIMEOUT)
+    }
+
+    /// Quitting ends the waits of these.
+    pub(crate) fn with_requests(self, requests: Requests) -> Web {
+        Web { requests, ..self }
     }
 
     fn build(base: Option<&str>, timeout: Duration) -> Web {
@@ -79,6 +87,7 @@ impl Web {
         Web {
             client: client.build().expect("Windows provides TLS"),
             base: base.map(|url| url.trim_end_matches('/').to_string()),
+            requests: Requests::default(),
             #[cfg(test)]
             waited: None,
         }
@@ -148,6 +157,10 @@ impl Web {
                 if csrf.is_some() {
                     negotiate = true;
                 } else if newer.is_none() {
+                    return Err(unexpected(status));
+                }
+                if self.requests.is_closed() {
+                    // Nobody needs the ticket anymore, but the cookie may be new.
                     return Err(unexpected(status));
                 }
                 csrf = newer.or(csrf);
@@ -265,6 +278,7 @@ impl Web {
 
     /// Sends a request, with the cookie if there is a session, and repeats it
     /// while Roblox says there were too many. `retries` counts those repeats.
+    /// Quitting ends the wait for one, so that a new cookie gets saved in time.
     async fn send(
         &self,
         request: RequestBuilder,
@@ -293,7 +307,11 @@ impl Web {
                         .and_then(|value| value.to_str().ok());
                     let wait = wait_time(*retries, retry_after).ok_or(WebError::TooManyRequests)?;
                     *retries += 1;
-                    self.wait(wait).await;
+                    tokio::select! {
+                        biased;
+                        () = self.requests.closed() => return Err(WebError::TooManyRequests),
+                        () = self.wait(wait) => {}
+                    }
                 }
                 _ => return Ok(response),
             }
@@ -307,12 +325,6 @@ impl Web {
             return;
         }
         tokio::time::sleep(time).await;
-    }
-}
-
-impl Default for Web {
-    fn default() -> Web {
-        Web::new()
     }
 }
 
@@ -474,7 +486,7 @@ mod tests {
 
     #[test]
     fn real_requests_go_to_roblox_over_https() {
-        let url = Web::new().url("auth", TICKET);
+        let url = Web::new(Requests::default()).url("auth", TICKET);
 
         assert_eq!(url, "https://auth.roblox.com/v1/authentication-ticket/");
     }
@@ -796,6 +808,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quitting_asks_for_no_ticket_again_and_keeps_the_new_cookie() {
+        let answers = vec![new_cookie(refused("token"), "new"), ticket_answer()];
+        let server = server("POST", TICKET, answers).await;
+        let web = Web::with_base(&server.uri());
+        web.requests.close();
+
+        let reply = web.ticket(&secret()).await;
+
+        assert_eq!(reply.value, Err(WebError::Unexpected(403)));
+        assert_eq!(reply.new_session, Some(Secret::new("new")));
+        assert_eq!(requests(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
     async fn new_cookie_survives_a_lost_connection() {
         let slow = ticket_answer().set_delay(Duration::from_secs(3));
         let server = server(
@@ -939,7 +965,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "asks the real Roblox, needs a network"]
     async fn real_public_game() {
-        let game = Web::new().game(1818).await.unwrap();
+        let game = Web::new(Requests::default()).game(1818).await.unwrap();
 
         assert_eq!(game.name, "Crossroads");
         assert!(game.icon_url.is_some());

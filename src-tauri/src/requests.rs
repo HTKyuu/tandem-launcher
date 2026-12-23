@@ -46,6 +46,12 @@ impl Requests {
         self.0.borrow().closed
     }
 
+    /// Returns once the app is quitting.
+    pub async fn closed(&self) {
+        // Can't fail, the sender is in `self`.
+        let _ = self.0.subscribe().wait_for(|state| state.closed).await;
+    }
+
     /// Returns once nothing is under way anymore, or after 5 seconds.
     pub async fn finished(&self) {
         let mut state = self.0.subscribe();
