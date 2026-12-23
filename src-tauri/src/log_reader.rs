@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -147,6 +147,9 @@ impl Log {
             self.file = File::open(&self.path).ok();
         }
         if let Some(file) = &mut self.file {
+            if is_shorter(file).unwrap_or(false) && file.rewind().is_ok() {
+                self.lines = Lines::default();
+            }
             let mut chunk = vec![0; LONGEST_LINE];
             while let Ok(length @ 1..) = file.read(&mut chunk) {
                 self.lines.add(&chunk[..length], &mut events);
@@ -154,6 +157,11 @@ impl Log {
         }
         events
     }
+}
+
+/// Whether the file ends before the position up to which it was read.
+fn is_shorter(file: &mut File) -> io::Result<bool> {
+    Ok(file.metadata()?.len() < file.stream_position()?)
 }
 
 /// Puts lines together from pieces of any size.
@@ -429,6 +437,22 @@ mod tests {
         .unwrap();
         assert_eq!(next(&mut events).await, LogEvent::Left);
         fs::remove_file(&renamed).unwrap();
+    }
+
+    #[tokio::test]
+    async fn starts_again_when_the_log_gets_shorter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        // The unfinished line at the end is gone too.
+        fs::write(&path, format!("{SERVER_LINE}{SERVER_LINE}unfinished")).unwrap();
+        let (mut events, _) = follow_fast(&path);
+        for _ in 0..2 {
+            assert_eq!(next(&mut events).await, LogEvent::Joined);
+        }
+
+        fs::write(&path, format!("{}\r\n", join_line("FLog::Output"))).unwrap();
+
+        assert_eq!(next(&mut events).await, joining(GAME_ID, 4820173365));
     }
 
     #[tokio::test]

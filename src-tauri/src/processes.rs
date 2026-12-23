@@ -35,6 +35,8 @@ const ROBLOX: &str = "RobloxPlayerBeta.exe";
 const INSTALLER: &str = "RobloxPlayerInstaller.exe";
 /// How long a client has to close its windows before it is ended.
 const CLOSE_WITHIN: Duration = Duration::from_secs(5);
+/// How long Windows may take to end a client.
+const END_WITHIN: Duration = Duration::from_secs(1);
 const CHECK_EVERY: Duration = Duration::from_millis(100);
 const START_WAITS: Waits = Waits {
     every: Duration::from_millis(250),
@@ -114,14 +116,38 @@ fn list(name: &str) -> Option<Vec<u32>> {
 pub async fn start(link: &Secret, use_fishstrap: bool) -> Result<Opened, StartError> {
     let local = env::var_os("LOCALAPPDATA").ok_or(StartError::NotInstalled)?;
     // Without this list an open client would be taken for the new one.
-    let old = list(ROBLOX).ok_or(StartError::TimedOut)?;
+    let old = first_list(|| list(ROBLOX), START_WAITS).await?;
 
-    let directly = commands(Path::new(&local), link, use_fishstrap)
-        .iter_mut()
-        .find_map(|command| command.spawn().ok().map(|_| is_roblox(command)))
+    let link = link.clone();
+    let spawning = spawn_blocking(move || {
+        commands(Path::new(&local), &link, use_fishstrap)
+            .iter_mut()
+            .find_map(|command| command.spawn().ok().map(|_| is_roblox(command)))
+    });
+    let directly = spawning
+        .await
+        .ok()
+        .flatten()
         .ok_or(StartError::NotInstalled)?;
     let pid = wait_for_new(old, || list(ROBLOX), START_WAITS).await?;
     Ok(Opened { pid, directly })
+}
+
+/// The processes there are before the start.
+async fn first_list(
+    list: impl Fn() -> Option<Vec<u32>>,
+    waits: Waits,
+) -> Result<Vec<u32>, StartError> {
+    let started = Instant::now();
+    loop {
+        if let Some(old) = list() {
+            return Ok(old);
+        }
+        if started.elapsed() >= waits.limit {
+            return Err(StartError::TimedOut);
+        }
+        sleep(waits.every).await;
+    }
 }
 
 fn is_roblox(command: &Command) -> bool {
@@ -198,8 +224,10 @@ async fn wait_for_new(
                 return Ok(*pid);
             }
         }
-        // One that came just in time still gets the chance to stay alive.
-        if !in_time && new.is_empty() {
+        // One that came just in time still gets the chance to stay alive, but
+        // the list may fail from now on.
+        let hard_end = waits.limit + 2 * waits.alive;
+        if !in_time && new.is_empty() || started.elapsed() >= hard_end {
             return Err(StartError::TimedOut);
         }
         sleep(waits.every).await;
@@ -219,6 +247,7 @@ async fn close_program(pid: u32, name: &str, within: Duration) {
     process.close_windows();
     if timeout(within, process.ended()).await.is_err() {
         process.end();
+        let _ = timeout(END_WITHIN, process.ended()).await;
     }
 }
 
@@ -475,6 +504,7 @@ mod tests {
 
         close_program(helper.pid(), &own_name(), within).await;
 
+        assert!(!helper.is_running());
         assert!(started.elapsed() >= within);
         assert_ne!(helper.exit_code(), Some(CLOSED_ITSELF));
     }
@@ -569,6 +599,40 @@ mod tests {
         .await;
 
         assert_eq!(found, Ok(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gives_up_when_the_list_keeps_failing() {
+        // Also if there was a new process before, even one just in time.
+        for fails_from in [0, 1_000, START_WAITS.limit.as_millis() - 100] {
+            let (found, after) = wait_with(&[1], |ms| {
+                let new = if ms + 1_000 < fails_from {
+                    vec![1]
+                } else {
+                    vec![1, 2]
+                };
+                (ms < fails_from).then_some(new)
+            })
+            .await;
+
+            assert_eq!(found, Err(StartError::TimedOut));
+            assert!(after >= START_WAITS.limit, "{after:?}");
+            assert!(after < START_WAITS.limit + SOON, "{after:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_first_list_is_tried_again() {
+        let started = Instant::now();
+        let list =
+            |works_after: Duration| move || (started.elapsed() >= works_after).then(|| vec![1]);
+
+        let old = first_list(list(Duration::from_secs(1)), START_WAITS).await;
+        assert_eq!(old, Ok(vec![1]));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let old = first_list(list(Duration::MAX), START_WAITS).await;
+        assert_eq!(old, Err(StartError::TimedOut));
     }
 
     #[tokio::test(start_paused = true)]
