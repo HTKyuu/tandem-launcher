@@ -42,8 +42,19 @@
 
 /* Basics */
 * { box-sizing: border-box; margin: 0; }
-/* The scrollbar of Windows is white in Silver. */
-html { background: var(--bg); scrollbar-color: var(--mute) transparent; }
+html { background: var(--bg); }
+/* A thin line without a track. `scrollbar-width` and `scrollbar-color` would
+   switch this off; they give arrows and nothing under the pointer. */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb {
+  min-height: 32px;
+  border: 3px solid transparent;
+  border-radius: 5px;
+  background: var(--edge) padding-box;
+}
+::-webkit-scrollbar-thumb:hover, ::-webkit-scrollbar-thumb:active {
+  background-color: color-mix(in srgb, var(--edge), var(--mute));
+}
 body {
   height: 100vh;
   overflow: hidden;
@@ -133,7 +144,8 @@ ul { list-style: none; padding: 0; }
 .tabs button:hover { color: var(--fg); }
 .tabs button[aria-selected="true"] { background: var(--sel); color: var(--fg); }
 main { grid-area: main; min-width: 0; min-height: 0; }
-.page { height: 100%; overflow: auto; padding: 4px 18px 14px 12px; scrollbar-width: thin; }
+/* The scrollbar has its place in the space on the right, also while there is none. */
+.page { height: 100%; overflow: auto; scrollbar-gutter: stable; padding: 4px 8px 14px 12px; }
 .page[hidden] { display: none; }
 
 /* Home: a card for each server, with a row for each account */
@@ -231,13 +243,15 @@ h2, h3 { font-size: 14px; font-weight: 600; }
   opacity: 0;
   visibility: hidden;
   overflow: hidden;
+  /* Room for the scrollbar of the players. */
+  margin-right: -10px;
   transition: grid-template-rows 200ms var(--ease-out), opacity 150ms var(--ease-out), visibility 0s 200ms;
 }
 .fold[data-open] { grid-template-rows: 1fr; opacity: 1; visibility: visible; transition-delay: 0s; }
 .dock[data-instant] .fold, .dock[data-instant] .fd .i { transition: none; }
 .fold > div { min-height: 0; overflow: hidden; }
 /* Up to three rows, then they scroll. */
-.players { display: flex; flex-wrap: wrap; gap: 6px; max-height: 108px; margin-top: 10px; overflow: auto; scrollbar-width: thin; }
+.players { display: flex; flex-wrap: wrap; gap: 6px; max-height: 108px; margin-top: 10px; overflow: auto; scrollbar-gutter: stable; }
 
 .ac {
   --under: var(--soft);
