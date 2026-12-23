@@ -1,7 +1,9 @@
 pub mod link;
 pub mod lock;
+pub mod log_reader;
 pub mod login;
 pub mod model;
+pub mod processes;
 pub mod storage;
 pub mod web;
 

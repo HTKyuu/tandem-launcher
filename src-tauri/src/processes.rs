@@ -1,0 +1,576 @@
+//! Starts, finds and closes Roblox clients.
+//!
+//! Never opens a client with rights to its memory: only to wait for its end,
+//! read its program name or end it.
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+use std::{env, fs};
+
+use tokio::time::{Instant, sleep, timeout};
+use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, HANDLE, HWND, LPARAM, WAIT_TIMEOUT, WPARAM};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+    WaitForSingleObject,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
+};
+use windows::core::{BOOL, PWSTR};
+
+use crate::model::Secret;
+
+const ROBLOX: &str = "RobloxPlayerBeta.exe";
+/// How long a client has to close its windows before it is ended.
+const CLOSE_WITHIN: Duration = Duration::from_secs(5);
+const CHECK_EVERY: Duration = Duration::from_millis(100);
+const START_WAITS: Waits = Waits {
+    every: Duration::from_millis(250),
+    alive: Duration::from_secs(2),
+    // Fishstrap may update Roblox first.
+    limit: Duration::from_secs(120),
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartError {
+    NotInstalled,
+    TimedOut,
+}
+
+struct Waits {
+    every: Duration,
+    /// How long a new process has to live to count. Some end right away.
+    alive: Duration,
+    limit: Duration,
+}
+
+/// The process ids of all Roblox clients. Empty if Windows can't tell.
+pub fn roblox_pids() -> HashSet<u32> {
+    list(ROBLOX).unwrap_or_default().into_iter().collect()
+}
+
+/// The process ids of all programs with this file name, in the order Windows
+/// has them, which is oldest first. `None` if the list isn't complete.
+fn list(name: &str) -> Option<Vec<u32>> {
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut pids = Vec::new();
+    // SAFETY: the snapshot is a new handle that only `snapshot` owns, and
+    // `entry` has its size set and outlives the calls.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let snapshot = OwnedHandle::from_raw_handle(snapshot.0);
+        let snapshot = HANDLE(snapshot.as_raw_handle());
+        let mut found = Process32FirstW(snapshot, &mut entry);
+        while found.is_ok() {
+            let file = entry.szExeFile.split(|&unit| unit == 0).next()?;
+            if String::from_utf16_lossy(file).eq_ignore_ascii_case(name) {
+                pids.push(entry.th32ProcessID);
+            }
+            found = Process32NextW(snapshot, &mut entry);
+        }
+        let end = found.err()?.code();
+        (end == ERROR_NO_MORE_FILES.to_hresult()).then_some(pids)
+    }
+}
+
+/// Opens the link and returns the process id of the new Roblox client.
+///
+/// Start one at a time: two at once could both get the same process id.
+pub async fn start(link: &Secret, use_fishstrap: bool) -> Result<u32, StartError> {
+    let local = env::var_os("LOCALAPPDATA").ok_or(StartError::NotInstalled)?;
+    // Without this list an open client would be taken for the new one.
+    let old = list(ROBLOX).ok_or(StartError::TimedOut)?;
+
+    let opened = commands(Path::new(&local), link, use_fishstrap)
+        .iter_mut()
+        .any(|command| command.spawn().is_ok());
+    if !opened {
+        return Err(StartError::NotInstalled);
+    }
+    wait_for_new(old, || list(ROBLOX), START_WAITS).await
+}
+
+/// The installed ways to open the link, the chosen one first. They contain the
+/// link, so never print them.
+fn commands(local: &Path, link: &Secret, use_fishstrap: bool) -> Vec<Command> {
+    let fishstrap = Some(local.join("Fishstrap/Fishstrap.exe"))
+        .filter(|program| program.is_file())
+        .map(|program| {
+            let mut command = Command::new(program);
+            command.arg("-player");
+            command
+        });
+    let directly = newest_roblox(&local.join("Roblox/Versions")).map(Command::new);
+
+    let mut commands: Vec<Command> = [fishstrap, directly].into_iter().flatten().collect();
+    if !use_fishstrap {
+        commands.reverse();
+    }
+    for command in &mut commands {
+        command.arg(link.expose());
+    }
+    commands
+}
+
+fn newest_roblox(versions: &Path) -> Option<PathBuf> {
+    fs::read_dir(versions)
+        .ok()?
+        .flatten()
+        .map(|version| version.path().join(ROBLOX))
+        .filter_map(|program| Some((program.metadata().ok()?.modified().ok()?, program)))
+        .max()
+        .map(|(_, program)| program)
+}
+
+/// Waits for a process that isn't in `old`. Of several it takes the newest one
+/// that stays alive.
+async fn wait_for_new(
+    mut old: Vec<u32>,
+    list: impl Fn() -> Option<Vec<u32>>,
+    waits: Waits,
+) -> Result<u32, StartError> {
+    let started = Instant::now();
+    // The newest one is last.
+    let mut new: Vec<(u32, Instant)> = Vec::new();
+    loop {
+        let in_time = started.elapsed() < waits.limit;
+        if let Some(running) = list() {
+            // Windows may give the id of an ended process to a new one.
+            old.retain(|pid| running.contains(pid));
+            new.retain(|(pid, _)| running.contains(pid));
+            for pid in running {
+                let known = old.contains(&pid) || new.iter().any(|(other, _)| *other == pid);
+                if in_time && !known {
+                    new.push((pid, Instant::now()));
+                }
+            }
+            if let Some((pid, seen)) = new.last()
+                && seen.elapsed() >= waits.alive
+            {
+                return Ok(*pid);
+            }
+        }
+        // One that came just in time still gets the chance to stay alive.
+        if !in_time && new.is_empty() {
+            return Err(StartError::TimedOut);
+        }
+        sleep(waits.every).await;
+    }
+}
+
+/// Closes a Roblox client: first through its windows, and if that takes too
+/// long by ending it. Does nothing if the process isn't a Roblox client.
+pub async fn close(pid: u32) {
+    close_program(pid, ROBLOX, CLOSE_WITHIN).await;
+}
+
+async fn close_program(pid: u32, name: &str, within: Duration) {
+    let Some(process) = Process::open(pid, name, PROCESS_TERMINATE) else {
+        return;
+    };
+    process.close_windows();
+    if timeout(within, process.ended()).await.is_err() {
+        process.end();
+    }
+}
+
+/// Returns when this Roblox client is gone, at once if there is none.
+pub async fn ended(pid: u32) {
+    program_ended(pid, ROBLOX).await;
+}
+
+async fn program_ended(pid: u32, name: &str) {
+    if let Some(process) = Process::open(pid, name, PROCESS_ACCESS_RIGHTS(0)) {
+        process.ended().await;
+    }
+}
+
+/// An open process. Windows doesn't reuse its id while this exists.
+struct Process {
+    pid: u32,
+    handle: OwnedHandle,
+}
+
+impl Process {
+    /// Opens it if its program has this file name, with the rights to wait for
+    /// its end and read that name, and with the `extra` ones.
+    fn open(pid: u32, name: &str, extra: PROCESS_ACCESS_RIGHTS) -> Option<Process> {
+        let rights = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | extra;
+        // SAFETY: it is a new handle that only the `OwnedHandle` owns.
+        let handle = unsafe {
+            let handle = OpenProcess(rights, false, pid).ok()?;
+            OwnedHandle::from_raw_handle(handle.0)
+        };
+        let process = Process { pid, handle };
+        let program = process.program()?;
+        let same = program.file_name()?.eq_ignore_ascii_case(name);
+        same.then_some(process)
+    }
+
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.handle.as_raw_handle())
+    }
+
+    fn program(&self) -> Option<PathBuf> {
+        // The longest path Windows allows.
+        let mut path = vec![0; 32_768];
+        let mut length = path.len() as u32;
+        // SAFETY: `length` is the size of `path`, and both outlive the call.
+        unsafe {
+            QueryFullProcessImageNameW(
+                self.handle(),
+                PROCESS_NAME_WIN32,
+                PWSTR(path.as_mut_ptr()),
+                &mut length,
+            )
+        }
+        .ok()?;
+        Some(OsString::from_wide(&path[..length as usize]).into())
+    }
+
+    fn is_running(&self) -> bool {
+        // SAFETY: the handle is open and has the right to wait.
+        unsafe { WaitForSingleObject(self.handle(), 0) == WAIT_TIMEOUT }
+    }
+
+    async fn ended(&self) {
+        while self.is_running() {
+            sleep(CHECK_EVERY).await;
+        }
+    }
+
+    /// Asks its visible windows to close, as the X in their corner does.
+    fn close_windows(&self) {
+        // SAFETY: `close_window` has the needed signature and gets a process id.
+        let _ = unsafe { EnumWindows(Some(close_window), LPARAM(self.pid as isize)) };
+    }
+
+    fn end(&self) {
+        // Fails only if it just ended by itself.
+        // SAFETY: the handle is open and has the right to end the process.
+        let _ = unsafe { TerminateProcess(self.handle(), 1) };
+    }
+}
+
+/// Called for every window on the top level, with a process id in `pid`.
+unsafe extern "system" fn close_window(window: HWND, pid: LPARAM) -> BOOL {
+    let mut owner = 0;
+    // SAFETY: `owner` outlives the call. A window that is gone only gives errors.
+    unsafe {
+        GetWindowThreadProcessId(window, Some(&mut owner));
+        if owner as isize == pid.0 && IsWindowVisible(window).as_bool() {
+            let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+    true.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Child, Stdio};
+    use std::thread;
+    use std::time::SystemTime;
+
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, GetMessageW, MSG, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    };
+    use windows::core::w;
+
+    const SOON: Duration = Duration::from_secs(5);
+    const HELPER_MODE: &str = "TANDEM_TEST_HELPER";
+    const CLOSED_ITSELF: i32 = 7;
+
+    /// A program with a window that these tests may close: this test program,
+    /// started again with only `helper` to run.
+    struct Helper(Child);
+
+    impl Helper {
+        fn start(mode: &str) -> Helper {
+            let mut child = Command::new(env::current_exe().unwrap())
+                .args(["--exact", "processes::tests::helper", "--ignored"])
+                .env(HELPER_MODE, mode)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let output = BufReader::new(child.stdout.take().unwrap());
+            let helper = Helper(child);
+            assert!(
+                output.lines().any(|line| line.unwrap().contains("ready")),
+                "the helper didn't start"
+            );
+            helper
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+
+        fn is_running(&mut self) -> bool {
+            self.0.try_wait().unwrap().is_none()
+        }
+
+        fn exit_code(&mut self) -> Option<i32> {
+            self.0.wait().unwrap().code()
+        }
+    }
+
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    #[ignore = "not a test, other tests start it as a program"]
+    fn helper() {
+        let Ok(mode) = env::var(HELPER_MODE) else {
+            return;
+        };
+        thread::spawn(|| {
+            thread::sleep(Duration::from_secs(30));
+            std::process::exit(1);
+        });
+        // Visible to Windows, but off the screen and without taking the focus.
+        unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("Tandem test"),
+                WS_POPUP | WS_VISIBLE,
+                -32000,
+                -32000,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        // Not `println!`, whose output the test runner holds back.
+        writeln!(std::io::stdout(), "ready").unwrap();
+
+        let mut message = MSG::default();
+        while unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
+            if message.message == WM_CLOSE && mode == "polite" {
+                std::process::exit(CLOSED_ITSELF);
+            }
+        }
+    }
+
+    /// The file name of this program and so of every `Helper`.
+    fn own_name() -> String {
+        let path = env::current_exe().unwrap();
+        path.file_name().unwrap().to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn lists_processes_by_exact_name() {
+        let own = std::process::id();
+        let name = own_name();
+
+        assert!(list(&name).unwrap().contains(&own));
+        assert!(list(&name.to_uppercase()).unwrap().contains(&own));
+        assert!(!list(&name[1..]).unwrap().contains(&own));
+        assert!(!list(&name[..name.len() - 1]).unwrap().contains(&own));
+        assert!(!roblox_pids().contains(&own));
+    }
+
+    #[tokio::test]
+    async fn closes_a_program_through_its_window() {
+        let mut helper = Helper::start("polite");
+        let started = Instant::now();
+
+        close_program(helper.pid(), &own_name(), Duration::from_secs(20)).await;
+
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(helper.exit_code(), Some(CLOSED_ITSELF));
+    }
+
+    #[tokio::test]
+    async fn ends_a_program_that_does_not_close() {
+        let mut helper = Helper::start("stubborn");
+        let within = Duration::from_millis(400);
+        let started = Instant::now();
+
+        close_program(helper.pid(), &own_name(), within).await;
+
+        assert!(started.elapsed() >= within);
+        assert_ne!(helper.exit_code(), Some(CLOSED_ITSELF));
+    }
+
+    #[tokio::test]
+    async fn leaves_a_program_with_another_name_alone() {
+        let mut helper = Helper::start("polite");
+
+        timeout(Duration::from_secs(2), close(helper.pid()))
+            .await
+            .expect("it waited for a program that isn't Roblox");
+
+        // Time enough to react if it had been told to close.
+        sleep(Duration::from_millis(300)).await;
+        assert!(helper.is_running());
+    }
+
+    #[tokio::test]
+    async fn tells_when_a_program_ended() {
+        let mut helper = Helper::start("stubborn");
+        let pid = helper.pid();
+        let name = own_name();
+        let waiting = tokio::spawn(async move { program_ended(pid, &name).await });
+        sleep(Duration::from_millis(300)).await;
+        assert!(!waiting.is_finished());
+
+        helper.0.kill().unwrap();
+        timeout(SOON, waiting).await.unwrap().unwrap();
+
+        // The helper still holds its handle, so this process id isn't reused.
+        timeout(SOON, program_ended(pid, &own_name()))
+            .await
+            .expect("it waited for a process that is already gone");
+    }
+
+    #[tokio::test]
+    async fn another_program_counts_as_ended() {
+        let helper = Helper::start("stubborn");
+
+        timeout(SOON, ended(helper.pid()))
+            .await
+            .expect("it waited for a program that isn't Roblox");
+    }
+
+    /// Waits for a new process while time is only simulated. `running` gives
+    /// the process ids after that many milliseconds.
+    async fn wait_with(
+        old: &[u32],
+        running: impl Fn(u128) -> Option<Vec<u32>>,
+    ) -> (Result<u32, StartError>, Duration) {
+        let started = Instant::now();
+        let list = || running(started.elapsed().as_millis());
+        let found = wait_for_new(old.to_vec(), list, START_WAITS).await;
+        (found, started.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn takes_a_new_process_that_stays() {
+        let (found, after) = wait_with(&[1, 2], |ms| match ms {
+            0..60_000 => Some(vec![1, 2]),
+            _ => Some(vec![1, 2, 3]),
+        })
+        .await;
+
+        assert_eq!(found, Ok(3));
+        assert!(after >= Duration::from_secs(62), "{after:?}");
+        assert!(after < Duration::from_secs(63), "{after:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn takes_the_newest_process_that_stays() {
+        // 3 ends early, 5 is newer than 4 and 6 ends early.
+        let (found, _) = wait_with(&[9], |ms| match ms {
+            0..1_000 => Some(vec![9, 3]),
+            1_000..2_000 => Some(vec![9, 4]),
+            2_000..3_500 => Some(vec![9, 4, 5]),
+            3_500..5_000 => Some(vec![9, 4, 5, 6]),
+            _ => Some(vec![9, 4, 5]),
+        })
+        .await;
+
+        assert_eq!(found, Ok(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_list_does_not_make_processes_new() {
+        let (found, _) = wait_with(&[1], |ms| match ms {
+            0..1_000 => Some(vec![1]),
+            1_000..2_000 => None,
+            _ => Some(vec![1, 2]),
+        })
+        .await;
+
+        assert_eq!(found, Ok(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gives_up_when_nothing_new_stays() {
+        let (found, after) = wait_with(&[1], |_| Some(vec![1])).await;
+        assert_eq!(found, Err(StartError::TimedOut));
+        assert!(after >= START_WAITS.limit, "{after:?}");
+        assert!(after < START_WAITS.limit + SOON, "{after:?}");
+
+        // Every process ends after a second and the next one starts.
+        let (found, after) = wait_with(&[1], |ms| Some(vec![1, 2 + (ms / 1_000) as u32])).await;
+        assert_eq!(found, Err(StartError::TimedOut));
+        assert!(after < START_WAITS.limit + SOON, "{after:?}");
+    }
+
+    fn install(local: &Path, program: &str, age: Duration) -> PathBuf {
+        let path = local.join(program);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = File::create(&path).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+        path
+    }
+
+    /// The program and arguments of each command.
+    fn ways(local: &Path, use_fishstrap: bool) -> Vec<(PathBuf, Vec<String>)> {
+        commands(local, &Secret::new("roblox-player:1+a&b"), use_fishstrap)
+            .iter()
+            .map(|command| {
+                let args = command.get_args().map(|arg| arg.to_str().unwrap().into());
+                (command.get_program().into(), args.collect())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn opens_the_link_the_chosen_way_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path();
+        assert_eq!(ways(local, true), []);
+
+        let day = Duration::from_secs(24 * 60 * 60);
+        install(
+            local,
+            "Roblox/Versions/version-c/RobloxPlayerBeta.exe",
+            day * 2,
+        );
+        install(
+            local,
+            "Roblox/Versions/version-a/RobloxStudioBeta.exe",
+            day / 2,
+        );
+        let newest = install(local, "Roblox/Versions/version-b/RobloxPlayerBeta.exe", day);
+        let link = "roblox-player:1+a&b".to_string();
+        let directly = (newest, vec![link.clone()]);
+        assert_eq!(ways(local, true), std::slice::from_ref(&directly));
+
+        let fishstrap = install(local, "Fishstrap/Fishstrap.exe", day);
+        let with_fishstrap = (fishstrap, vec!["-player".to_string(), link]);
+        assert_eq!(
+            ways(local, true),
+            [with_fishstrap.clone(), directly.clone()]
+        );
+        assert_eq!(ways(local, false), [directly, with_fishstrap.clone()]);
+
+        fs::remove_dir_all(local.join("Roblox")).unwrap();
+        assert_eq!(ways(local, false), [with_fishstrap]);
+    }
+}

@@ -32,7 +32,7 @@ pub fn parse_place(text: &str) -> Result<Option<u64>, PlaceError> {
     }
 }
 
-fn place_id(digits: &str) -> Result<u64, PlaceError> {
+pub(crate) fn place_id(digits: &str) -> Result<u64, PlaceError> {
     // `parse` alone would also take a plus sign.
     digits
         .bytes()
@@ -119,7 +119,7 @@ fn place_launcher(place_id: u64, game_id: Option<&str>, tracker: u64) -> String 
 
 /// Whether it is 8-4-4-4-12 hex digits. It comes from a log file, so nothing
 /// else may get into a link.
-fn is_game_id(id: &str) -> bool {
+pub(crate) fn is_game_id(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(index, b)| match index {
             8 | 13 | 18 | 23 => b == b'-',

@@ -1,0 +1,8 @@
+2026-12-23T12:11:24.102Z,0.002511,4a10,6,Info [DFLog::NetworkClient] Sample line without meaning
+2026-12-23T12:11:24.310Z,0.210442,4a10,6 [FLog::Output] Sample output, größer
+2026-12-23T12:11:25.367Z,1.267578,6c34,6 [FLog::GameJoinLoadTime] Report game_join_loadtime: placeid:4820173365, join_time:0.512, universeid:1234567890, referral_page:RequestGame, sid:c3f1a7e2-91d4-4c1b-9a55-0123456789ab, clienttime:1766491885.367, userid:1000001, 
+2026-12-23T12:11:25.367Z,1.267578,6c34,6 [FLog::Output] ! Joining game 'c3f1a7e2-91d4-4c1b-9a55-0123456789ab' place 4820173365 at 10.0.0.1
+2026-12-23T12:11:25.451Z,1.351578,2020,7 [FLog::Network] serverId: 10.0.0.1|51536
+2026-12-23T12:11:40.000Z,15.900000,6c34,6 [FLog::CreatorOutput] ! Joining game '0a1b2c3d-4e5f-6789-abcd-ef0123456789' place 1818 at 10.0.0.2
+2026-12-23T12:11:41.000Z,16.900000,6c34,6 [FLog::Output] Player1: ! Joining game '0a1b2c3d-4e5f-6789-abcd-ef0123456789' place 1818 at 10.0.0.2
+2026-12-23T12:15:02.120Z,218.020000,2020,7 [FLog::SingleSurfaceApp] leaveUGCGameInternal
