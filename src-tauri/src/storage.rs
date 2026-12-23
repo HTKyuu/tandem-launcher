@@ -1,0 +1,474 @@
+//! Keeps `state.json` (accounts, games, settings) and `sessions.json` (the
+//! session cookies, encrypted for this Windows user) in one folder.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::{ptr, slice};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use windows::Win32::Foundation::{HLOCAL, LocalFree};
+use windows::Win32::Security::Cryptography::{
+    CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+};
+use windows::core::PCWSTR;
+
+use crate::model::{Saved, Secret};
+
+pub struct Store {
+    files: Mutex<Files>,
+}
+
+struct Files {
+    state: DataFile<Saved>,
+    /// User id to the base64 of the encrypted cookie.
+    sessions: DataFile<BTreeMap<u64, String>>,
+}
+
+impl Store {
+    /// Loads what is in `dir`. Never fails: what can't be loaded starts empty.
+    pub fn open(dir: &Path) -> Store {
+        // If this fails, so does every later write, and that one is reported.
+        let _ = fs::create_dir_all(dir);
+        Store {
+            files: Mutex::new(Files {
+                state: DataFile::load(dir.join("state.json")),
+                sessions: DataFile::load(dir.join("sessions.json")),
+            }),
+        }
+    }
+
+    pub fn saved(&self) -> Saved {
+        self.files().state.value.clone()
+    }
+
+    /// Changes the saved data. `f` must not call back into the store.
+    pub fn update(&self, f: impl FnOnce(&mut Saved)) -> io::Result<()> {
+        self.files().state.update(f)
+    }
+
+    pub fn set_session(&self, user_id: u64, secret: &Secret) -> io::Result<()> {
+        let encrypted = BASE64.encode(protect(secret.expose().as_bytes())?);
+        self.files().sessions.update(|sessions| {
+            sessions.insert(user_id, encrypted);
+        })
+    }
+
+    /// None if there is no session or it can't be decrypted.
+    pub fn session(&self, user_id: u64) -> Option<Secret> {
+        let encrypted = BASE64
+            .decode(self.files().sessions.value.get(&user_id)?)
+            .ok()?;
+        // The errors are dropped on purpose: they could carry the plain text.
+        let plain = unprotect(&encrypted).ok()?;
+        String::from_utf8(plain).ok().map(Secret::new)
+    }
+
+    /// Removes the account and its session.
+    pub fn forget(&self, user_id: u64) -> io::Result<()> {
+        let mut files = self.files();
+        // The session goes first: if the second write fails, the account is
+        // still listed and can be removed again, and no cookie is left behind.
+        files.sessions.update(|sessions| {
+            sessions.remove(&user_id);
+        })?;
+        files.state.update(|saved| {
+            saved.accounts.retain(|account| account.user_id != user_id);
+            saved.settings.selected.retain(|&id| id != user_id);
+        })
+    }
+
+    fn files(&self) -> MutexGuard<'_, Files> {
+        // A panic can't leave a half-made change behind, see `DataFile::update`.
+        self.files.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One JSON file and its content in memory.
+struct DataFile<T> {
+    path: PathBuf,
+    value: T,
+    /// False if the file holds something that a write would destroy.
+    writable: bool,
+}
+
+impl<T: Clone + Default + Serialize + DeserializeOwned> DataFile<T> {
+    fn load(path: PathBuf) -> DataFile<T> {
+        let (value, writable) = match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(value) => (value, true),
+                Err(_) => (T::default(), set_aside(&path).is_ok()),
+            },
+            Err(error) => (T::default(), error.kind() == io::ErrorKind::NotFound),
+        };
+        DataFile {
+            path,
+            value,
+            writable,
+        }
+    }
+
+    /// Writes the changed content and keeps it only if that worked.
+    fn update(&mut self, f: impl FnOnce(&mut T)) -> io::Result<()> {
+        if !self.writable {
+            return Err(io::Error::other(format!(
+                "{} could not be loaded, so it is not overwritten",
+                self.path.display()
+            )));
+        }
+        let mut next = self.value.clone();
+        f(&mut next);
+        write_replacing(&self.path, &serde_json::to_vec_pretty(&next)?)?;
+        self.value = next;
+        Ok(())
+    }
+}
+
+/// Renames a damaged file to `name.bad.json`, or `name.bad.2.json` and so on, so
+/// that no earlier copy is lost.
+fn set_aside(path: &Path) -> io::Result<()> {
+    let mut target = path.with_extension("bad.json");
+    let mut number = 1;
+    while target.try_exists()? {
+        number += 1;
+        target = path.with_extension(format!("bad.{number}.json"));
+    }
+    fs::rename(path, target)
+}
+
+/// Writes a temporary file and then puts it in the old one's place, so a crash
+/// leaves either the old content or the new one.
+fn write_replacing(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let temporary = path.with_extension("json.tmp");
+    let mut file = File::create(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temporary, path)
+}
+
+/// Encrypts with DPAPI: only this Windows user can decrypt the result.
+fn protect(plain: &[u8]) -> io::Result<Vec<u8>> {
+    let input = blob(plain)?;
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: `input` points into `plain`, which outlives the call, and DPAPI
+    // only reads it. `output` is taken only after success.
+    unsafe {
+        CryptProtectData(
+            &input,
+            PCWSTR::null(),
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+        .map_err(io::Error::other)?;
+        Ok(take(output))
+    }
+}
+
+fn unprotect(encrypted: &[u8]) -> io::Result<Vec<u8>> {
+    let input = blob(encrypted)?;
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: as in `protect`.
+    unsafe {
+        CryptUnprotectData(
+            &input,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+        .map_err(io::Error::other)?;
+        Ok(take(output))
+    }
+}
+
+fn blob(bytes: &[u8]) -> io::Result<CRYPT_INTEGER_BLOB> {
+    Ok(CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(bytes.len()).map_err(io::Error::other)?,
+        pbData: bytes.as_ptr().cast_mut(),
+    })
+}
+
+/// Copies what DPAPI returned, wipes its buffer and frees it.
+///
+/// # Safety
+/// `output` must come from a successful DPAPI call and not be used afterwards.
+unsafe fn take(output: CRYPT_INTEGER_BLOB) -> Vec<u8> {
+    let length = output.cbData as usize;
+    // SAFETY: DPAPI allocated `length` bytes at `pbData` with LocalAlloc.
+    unsafe {
+        let bytes = slice::from_raw_parts(output.pbData, length).to_vec();
+        ptr::write_bytes(output.pbData, 0, length);
+        LocalFree(Some(HLOCAL(output.pbData.cast())));
+        bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Account, Game, Saved, Secret, Settings, Style, Theme};
+    use std::fs::{self, OpenOptions};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::Path;
+    use std::thread;
+    use tempfile::tempdir;
+
+    const COOKIE: &str = "_|WARNING:-DO-NOT-SHARE-THIS.--fake-test-cookie-1234567890";
+
+    fn account(user_id: u64) -> Account {
+        Account {
+            user_id,
+            name: format!("user{user_id}"),
+            display_name: format!("User {user_id}"),
+            avatar_url: None,
+            needs_login: false,
+        }
+    }
+
+    /// True if any file in the folder holds `needle` somewhere in its bytes.
+    fn folder_contains(dir: &Path, needle: &str) -> bool {
+        fs::read_dir(dir).unwrap().any(|entry| {
+            let bytes = fs::read(entry.unwrap().path()).unwrap();
+            bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+        })
+    }
+
+    #[test]
+    fn settings_survive_reopen() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path());
+        store
+            .update(|saved| {
+                saved.accounts.push(account(1));
+                saved.games.push(Game {
+                    place_id: 10,
+                    universe_id: 20,
+                    name: "Game".into(),
+                    icon_url: Some("https://example.invalid/i.png".into()),
+                });
+                saved.settings = Settings {
+                    theme: Theme::Light,
+                    style: Style::Plain,
+                    same_server: false,
+                    use_fishstrap: false,
+                    players_open: false,
+                    selected: vec![1],
+                    last_place: Some(10),
+                };
+            })
+            .unwrap();
+
+        assert_eq!(Store::open(dir.path()).saved(), store.saved());
+        assert_eq!(store.saved().settings.last_place, Some(10));
+    }
+
+    #[test]
+    fn defaults_when_nothing_saved() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("not").join("there yet");
+        let saved = Store::open(&folder).saved();
+
+        assert!(folder.is_dir());
+        assert!(saved.accounts.is_empty());
+        assert!(saved.games.is_empty());
+        assert_eq!(
+            saved.settings,
+            Settings {
+                theme: Theme::System,
+                style: Style::Tone,
+                same_server: true,
+                use_fishstrap: true,
+                players_open: true,
+                selected: vec![],
+                last_place: None,
+            }
+        );
+    }
+
+    #[test]
+    fn saved_file_uses_camel_case_and_fills_in_missing_fields() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("state.json"),
+            r#"{"accounts":[{"userId":7,"needsLogin":true}],"settings":{"theme":"dark","playersOpen":false}}"#,
+        )
+        .unwrap();
+        let store = Store::open(dir.path());
+
+        let saved = store.saved();
+        assert_eq!(saved.accounts[0].user_id, 7);
+        assert!(saved.accounts[0].needs_login);
+        assert_eq!(saved.settings.theme, Theme::Dark);
+        assert!(!saved.settings.players_open);
+        assert_eq!(saved.settings.style, Style::Tone);
+        assert!(saved.settings.same_server);
+
+        store.update(|_| {}).unwrap();
+        let text = fs::read_to_string(dir.path().join("state.json")).unwrap();
+        for wanted in [
+            "\"userId\": 7",
+            "\"theme\": \"dark\"",
+            "\"style\": \"tone\"",
+        ] {
+            assert!(text.contains(wanted), "{wanted} missing in {text}");
+        }
+    }
+
+    #[test]
+    fn damaged_file_is_kept_and_defaults_load() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("state.json"), "{oops").unwrap();
+
+        let store = Store::open(dir.path());
+
+        assert_eq!(store.saved(), Saved::default());
+        let kept = fs::read_to_string(dir.path().join("state.bad.json")).unwrap();
+        assert_eq!(kept, "{oops");
+    }
+
+    #[test]
+    fn damaged_sessions_are_kept_and_earlier_copies_stay() {
+        let dir = tempdir().unwrap();
+        for content in ["first", "second"] {
+            fs::write(dir.path().join("sessions.json"), content).unwrap();
+            let store = Store::open(dir.path());
+            assert!(store.session(1).is_none());
+            store.set_session(1, &Secret::new(COOKIE)).unwrap();
+        }
+
+        let read = |name: &str| fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(read("sessions.bad.json"), "first");
+        assert_eq!(read("sessions.bad.2.json"), "second");
+    }
+
+    #[test]
+    fn unreadable_file_is_never_overwritten() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let content = r#"{"accounts":[{"userId":7}]}"#;
+        fs::write(&path, content).unwrap();
+
+        // Nobody else may read the file while this handle is open.
+        let blocker = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let store = Store::open(dir.path());
+        drop(blocker);
+
+        assert!(store.update(|s| s.accounts.push(account(1))).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), content);
+    }
+
+    #[test]
+    fn failed_write_leaves_the_state_unchanged() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path());
+        // A folder where the temporary file should go makes the write fail.
+        fs::create_dir(dir.path().join("state.json.tmp")).unwrap();
+
+        assert!(store.update(|s| s.accounts.push(account(1))).is_err());
+        assert!(store.saved().accounts.is_empty());
+    }
+
+    #[test]
+    fn simultaneous_updates_are_all_kept() {
+        fn shared_between_threads<T: Send + Sync>() {}
+        shared_between_threads::<Store>();
+
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path());
+        thread::scope(|scope| {
+            for user_id in 0..8 {
+                let store = &store;
+                scope.spawn(move || store.update(|s| s.accounts.push(account(user_id))));
+            }
+        });
+
+        assert_eq!(store.saved().accounts.len(), 8);
+        assert_eq!(Store::open(dir.path()).saved().accounts.len(), 8);
+    }
+
+    #[test]
+    fn session_round_trip() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path());
+        assert!(store.session(1).is_none());
+
+        store.set_session(1, &Secret::new(COOKIE)).unwrap();
+
+        assert_eq!(store.session(1), Some(Secret::new(COOKIE)));
+        assert_eq!(
+            Store::open(dir.path()).session(1),
+            Some(Secret::new(COOKIE))
+        );
+    }
+
+    #[test]
+    fn session_file_never_contains_the_cookie() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path());
+
+        store.set_session(1, &Secret::new(COOKIE)).unwrap();
+
+        assert!(dir.path().join("sessions.json").is_file());
+        assert!(!folder_contains(dir.path(), COOKIE));
+        // Encrypted, not only encoded.
+        assert!(!folder_contains(dir.path(), &BASE64.encode(COOKIE)));
+    }
+
+    #[test]
+    fn undecryptable_session_is_none() {
+        let dir = tempdir().unwrap();
+        // Valid base64 that DPAPI never produced, and something that is no base64.
+        fs::write(
+            dir.path().join("sessions.json"),
+            r#"{"1":"bm90IGVuY3J5cHRlZA==","2":"%%%"}"#,
+        )
+        .unwrap();
+        let store = Store::open(dir.path());
+
+        assert!(store.session(1).is_none());
+        assert!(store.session(2).is_none());
+    }
+
+    #[test]
+    fn forget_removes_account_and_session() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path());
+        store
+            .update(|s| {
+                s.accounts = vec![account(1), account(2)];
+                s.settings.selected = vec![1, 2];
+            })
+            .unwrap();
+        store.set_session(1, &Secret::new(COOKIE)).unwrap();
+        store.set_session(2, &Secret::new("other")).unwrap();
+
+        store.forget(1).unwrap();
+
+        for store in [&store, &Store::open(dir.path())] {
+            assert_eq!(store.saved().accounts, vec![account(2)]);
+            assert_eq!(store.saved().settings.selected, vec![2]);
+            assert!(store.session(1).is_none());
+            assert_eq!(store.session(2), Some(Secret::new("other")));
+        }
+    }
+
+    #[test]
+    fn secret_debug_is_hidden() {
+        assert_eq!(format!("{:?}", Secret::new(COOKIE)), "***");
+    }
+}

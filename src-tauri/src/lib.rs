@@ -1,4 +1,6 @@
 pub mod lock;
+pub mod model;
+pub mod storage;
 
 use lock::{Lock, ROBLOX_LOCK};
 

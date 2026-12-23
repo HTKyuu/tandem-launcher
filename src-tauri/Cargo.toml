@@ -8,11 +8,15 @@ edition = "2024"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+base64 = "0.23"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 tauri = { version = "2.13", features = [] }
 tokio = { version = "1", features = ["sync"] }
 windows = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Security",
+  "Win32_Security_Cryptography",
   "Win32_System_Threading",
 ] }
 
@@ -22,3 +26,6 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
