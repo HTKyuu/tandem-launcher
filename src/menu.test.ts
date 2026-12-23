@@ -1,6 +1,6 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import { h } from "./dom";
-import { menu, type Entry } from "./menu";
+import { LISTENERS, menu, type Entry } from "./menu";
 
 const entry = (label: string, over: Partial<Entry> = {}): Entry => ({
   icon: "check",
@@ -55,6 +55,8 @@ async function mounted(
     isOpen: () => !list.hidden,
     labels: () => labels("[role=menuitem]"),
     lit: () => labels("[data-highlighted]"),
+    /** How far from the left the menu stands. */
+    left: () => list.parentElement!.style.getPropertyValue("--x"),
     click: async (element: HTMLElement) => {
       element.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "mouse" }));
       element.focus();
@@ -176,10 +178,27 @@ test("a right click opens it at the pointer, and closes it for another button", 
   expect(page.lit()).toEqual([]);
   expect(page.second.element.getAttribute("aria-expanded")).toBe("true");
   expect(document.activeElement).toBe(page.list);
-  // The next click on a button is for that one.
+  expect(page.left()).toBe("40px");
+  // The next click on a button is for that one, and at that one.
   await page.click(page.first.element);
+  expect(page.left()).not.toBe("40px");
   expect(page.labels()).toEqual(["Copy", "Move", "Delete"]);
   expect(page.isOpen()).toBe(true);
+});
+
+test("nothing is lit in the menu of another row", async () => {
+  const page = await mounted();
+  await page.click(page.first.element);
+  await page.key("ArrowDown");
+  expect(page.lit()).toEqual(["Copy"]);
+  await page.contextMenu(page.area);
+  expect(page.labels()).toEqual(["Print"]);
+  expect(page.lit()).toEqual([]);
+});
+
+test("an open menu stays where it is when its button moves", () => {
+  // jsdom can't show it: it would slide, and a click would hit another entry.
+  expect(LISTENERS).toMatchObject({ layoutShift: false, elementResize: false });
 });
 
 test("the menu key lights the first entry", async () => {
@@ -207,6 +226,61 @@ test("an open menu follows what changes, with the same elements", async () => {
   // What it does now, not what it did when it was opened.
   await page.key("Enter");
   expect(page.entries[0][0][0].act).toHaveBeenCalledOnce();
+});
+
+test("a click does what the entry said when it was pressed", async () => {
+  const page = await mounted();
+  const press = (label: string) =>
+    page.item(label).dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "mouse" }));
+  const changeTo = async (entries: Entry[][]) => {
+    page.entries[0] = entries;
+    page.dots.refresh();
+    await settled();
+  };
+  const [show, hide] = [entry("Show"), entry("Hide")];
+  await changeTo([[show]]);
+  await page.click(page.first.element);
+  press("Show");
+  await changeTo([[hide]]);
+  page.item("Hide").click();
+  await settled();
+  expect(show.act).toHaveBeenCalledOnce();
+  expect(hide.act).not.toHaveBeenCalled();
+
+  // But not if it can't be done anymore.
+  await changeTo([[show]]);
+  await page.click(page.first.element);
+  press("Show");
+  await changeTo([[entry("Show", { isOff: true })]]);
+  page.item("Show").click();
+  await settled();
+  expect(show.act).toHaveBeenCalledOnce();
+
+  // A press somewhere else before doesn't count.
+  await changeTo([[show]]);
+  press("Show");
+  await changeTo([[hide]]);
+  await page.key("ArrowDown");
+  await page.key("Enter");
+  expect(hide.act).toHaveBeenCalledOnce();
+});
+
+test("the second click of a double-click hits nothing below the menu", async () => {
+  const page = await mounted();
+  const clicked = vi.fn();
+  page.outside.addEventListener("click", clicked);
+  const click = (element: HTMLElement, detail: number) =>
+    element.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail }));
+  await page.click(page.first.element);
+  click(page.item("Copy"), 1);
+  await settled();
+  expect(page.isOpen()).toBe(false);
+  click(page.outside, 2);
+  expect(clicked).not.toHaveBeenCalled();
+  // The next one is meant, and so is a double-click of its own.
+  click(page.outside, 1);
+  click(page.outside, 2);
+  expect(clicked).toHaveBeenCalledTimes(2);
 });
 
 test("when the lit entry goes off or away, none is lit and the arrow keys go on", async () => {

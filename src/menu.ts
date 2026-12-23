@@ -15,6 +15,15 @@ export type Entry = {
  * them. An entry is recognized by its place. */
 type Entries = () => Entry[][];
 
+/** When Zag places an open menu again. Not when its button moves, as it does when
+ * accounts come and go: another entry would slide under the pointer. */
+export const LISTENERS = {
+  ancestorScroll: true,
+  ancestorResize: true,
+  elementResize: false,
+  layoutShift: false,
+};
+
 type Owner = { element: HTMLElement; entries: Entries };
 
 /** One menu for all of the 3-dot buttons it makes. It is filled when it opens, so
@@ -33,10 +42,15 @@ export function menu() {
   /** Where the focus goes when the menu closes, null for its button. */
   let after: HTMLElement | null = null;
   let drawnFor = "";
+  /** What was pressed. An entry can become another one before it is let go. */
+  let pressed: { value: string; entry: Entry } | null = null;
+  /** From a choice to the next click that isn't part of a double-click. */
+  let noClick = false;
 
   const list = h("div", {
     class: "menu",
-    onkeydown: closeOnTab,
+    onkeydown,
+    onpointerdown,
     // The browser has a menu of its own.
     oncontextmenu: (event: Event) => event.preventDefault(),
   });
@@ -47,6 +61,7 @@ export function menu() {
     {
       positioning: {
         strategy: "fixed",
+        listeners: LISTENERS,
         getAnchorElement: () => pointer,
         // Zag asks for these when the menu opens.
         get placement() {
@@ -68,8 +83,11 @@ export function menu() {
         } else pointer = null;
       },
       onSelect: ({ value }) => {
-        const chosen = owner?.entries().flat()[Number(value)];
-        if (chosen && !chosen.isOff) chosen.act();
+        const now = owner?.entries().flat()[Number(value)];
+        const chosen = pressed?.value === value ? pressed.entry : now;
+        pressed = null;
+        noClick = true;
+        if (now && !now.isOff) chosen?.act();
       },
     },
     draw,
@@ -137,8 +155,25 @@ export function menu() {
     if (rows[Number(highlightedValue)]?.isOff() ?? true) setHighlightedValue("");
   }
 
-  /** Back to the button, as in a dropdown. */
-  function closeOnTab(event: KeyboardEvent): void {
+  function onpointerdown({ target }: PointerEvent): void {
+    const at = rows.findIndex(({ element }) => element.contains(target as Node));
+    const entry = rows[at]?.entry();
+    pressed = entry ? { value: String(at), entry } : null;
+  }
+
+  /** The menu is gone after the first click of a double-click, and the second one
+   * would hit whatever is below it, like Play. */
+  function onclick(event: MouseEvent): void {
+    if (event.detail === 1) noClick = false;
+    if (!noClick || event.detail < 2) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }
+  document.addEventListener("click", onclick, { capture: true });
+
+  /** Tab goes back to the button, as in a dropdown. */
+  function onkeydown(event: KeyboardEvent): void {
+    pressed = null;
     if (event.key !== "Tab") return;
     event.preventDefault();
     zag.api().setOpen(false);
@@ -226,5 +261,5 @@ function newRow() {
     shown = entry;
   }
 
-  return { element, show, isOff: () => shown?.isOff ?? true };
+  return { element, show, entry: () => shown, isOff: () => shown?.isOff ?? true };
 }

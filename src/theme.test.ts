@@ -97,20 +97,25 @@ function colorOf(set: string, name: string): number[] {
 
 const sets = ["graphite", "black", "white", "silver"];
 
+/** How well a color of this set can be read on this gray. */
+function readable(set: string, name: string, ground: number): number {
+  const [red, green, blue] = colorOf(set, name).map(brightness);
+  return contrast(0.2126 * red + 0.7152 * green + 0.0722 * blue, brightness(ground));
+}
+
 test.each(sets)("menus and the warning can be read over anything in %s", (set) => {
   const [, solid] = css.match(/--float: color-mix\(in srgb, var\(--over\) (\d+)%, transparent\)/)!;
   expect(solid).toBe("97");
   for (const behind of [0, 255]) {
-    const [over] = colorOf(set, "--over");
-    const ground = brightness(over * 0.97 + behind * 0.03);
+    const ground = colorOf(set, "--over")[0] * 0.97 + behind * 0.03;
     for (const name of ["--fg", "--solid-mute", "--warn"]) {
-      const [red, green, blue] = colorOf(set, name).map(brightness);
-      const text = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
-      expect(contrast(text, ground)).toBeGreaterThanOrEqual(4.5);
+      expect(readable(set, name, ground)).toBeGreaterThanOrEqual(4.5);
     }
   }
-  // The row with the warning has the same ground.
-  expect(css).toMatch(/\.m\[data-warn\] \{ background: var\(--float\);/);
+});
+
+test.each(sets)("at 0 % the warning can be read on a row like any other in %s", (set) => {
+  expect(readable(set, "--warn", colorOf(set, "--solid-soft")[0])).toBeGreaterThanOrEqual(4.5);
 });
 
 /** Every value the rules in styles.css give `name` for exactly this selector. */
@@ -142,6 +147,12 @@ test.each([".pop", ".list", ".menu", ".notice"])("%s stays almost solid at every
   expect(valuesOf(floating, "--mute")).toEqual(["var(--solid-mute)"]);
   // For all of them, and nowhere another one.
   expect(css.match(/--float:/g)).toHaveLength(1);
+});
+
+test("a row with a warning has solid ground of its own only over glass", () => {
+  expect(valuesOf(".m[data-warn]", "background")).toEqual([]);
+  expect(valuesOf(":root[data-glass] .m[data-warn]", "background")).toEqual(["var(--float)"]);
+  expect(valuesOf(":root[data-glass] .m[data-warn]", "--mute")).toEqual(["var(--solid-mute)"]);
 });
 
 test.each([".win .x", ".control"])("%s is high enough to be hit", (selector) => {

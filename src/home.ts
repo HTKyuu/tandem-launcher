@@ -174,7 +174,7 @@ export function homePage(openDetails: (userId: number) => void) {
       // Its account may go on in another card. A copy fades out in its place.
       for (const { userId } of running) {
         const row = rows.get(userId)?.element;
-        if (row && card.element.contains(row)) row.replaceWith(row.cloneNode(true));
+        if (row && card.element.contains(row)) row.replaceWith(copyOf(row));
       }
       card.release(next);
       leave(card.element);
@@ -491,6 +491,13 @@ const unknown = (userId: number): Account => ({
   avatarUrl: null,
   needsLogin: false,
 });
+
+/** To look at only. Without ids, or it would be found in place of the element. */
+function copyOf(element: HTMLElement): Node {
+  const copy = element.cloneNode(true) as HTMLElement;
+  for (const inside of copy.querySelectorAll("[id]")) inside.removeAttribute("id");
+  return copy;
+}
 
 /** The same text again would be a change for a screen reader. */
 export function setText(element: HTMLElement, text: string): void {

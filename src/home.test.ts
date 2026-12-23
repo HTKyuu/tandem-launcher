@@ -593,6 +593,8 @@ test("the focus stays on a row that moves to another group", () => {
   // What fades out still looks as before, but is only a picture.
   const leaving = home.element.querySelector(".srv[data-out]")!;
   expect(home.texts("li .name", leaving)).toEqual(["Tester2"]);
+  // Zag would find it there and give it the focus.
+  expect(document.querySelectorAll(`[id="${dots.id}"]`)).toHaveLength(1);
   expect(leaving.hasAttribute("inert")).toBe(true);
   vi.advanceTimersByTime(250);
   expect(home.element.querySelector("[data-out]")).toBeNull();
