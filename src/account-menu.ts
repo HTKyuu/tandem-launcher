@@ -4,7 +4,7 @@ import { addAccountButton } from "./login";
 import type { Account } from "./state";
 
 const MOST_LISTED = 9;
-const MOST_ACCOUNTS = 50;
+export const MOST_ACCOUNTS = 50;
 
 type MenuView = { kind: "list"; accounts: Account[] } | { kind: "counter"; text: string };
 

@@ -14,7 +14,11 @@
 //   place=…        the last place ID, that of the first game without it
 //   closed         the players are folded in
 //   busy, busy=ms  Roblox was open before, with a number only that long
-//   long           the first account has a long name
+//   long           the first account and the first game have a long name
+//   games=…        number of saved games, 3 without it
+//   nofishstrap    Fishstrap isn't installed
+//   nostart        Start with Windows can't be switched
+//   ask            opens the question of the third account in Settings
 //   notice=…       shows this notice, also several times
 //   login          the login window stays open
 // Only main.ts loads it, and only in development.
@@ -33,7 +37,7 @@ const names = [
 
 const account = (i: number): Account => ({
   userId: i + 1,
-  name: names[i % names.length].toLowerCase(),
+  name: i === 0 && query.has("long") ? "nova_builds_twice_01" : names[i % names.length].toLowerCase(),
   displayName: i === 0 && query.has("long") ? "Nova Builds Everything Twice" : names[i % names.length],
   avatarUrl: null,
   needsLogin: i === 1 && query.has("expired"),
@@ -116,10 +120,16 @@ const state: Snapshot & { revision: number } = {
     lastPlace: lastPlace === "" ? null : Number(lastPlace),
   },
   autostart: false,
-  fishstrapInstalled: true,
+  fishstrapInstalled: !query.has("nofishstrap"),
   lock: query.has("busy") ? "busy" : "held",
   running: ids("running", "").map((userId) => running(userId, HARBOR)),
 };
+while (state.games.length < Number(query.get("games") ?? 3)) {
+  const number = state.games.length;
+  state.games.push(game(1000000000 + number * 7654321, `${state.games[number % 3].name} ${number}`));
+}
+if (query.has("games")) state.games.splice(Number(query.get("games")));
+if (query.has("long") && state.games.length > 0) state.games[0].name = LONG;
 if (query.get("home") === "long") gameNames.set(HARBOR, LONG);
 state.running.push(...(scenes[query.get("home") ?? ""]?.() ?? []));
 
@@ -147,6 +157,18 @@ async function answer(command: string, args: unknown): Promise<unknown> {
       state.revision += 1;
       await send();
       return { settings: state.settings, revision: state.revision };
+    case "remove_account":
+      return removeAccount((args as { userId: number }).userId);
+    case "add_game":
+      return addGame((args as { text: string }).text);
+    case "remove_game":
+      state.games = state.games.filter(({ placeId }) => placeId !== (args as { placeId: number }).placeId);
+      state.revision += 1;
+      return send();
+    case "set_autostart":
+      if (query.has("nostart")) await emit("notice", { text: "Couldn't save your changes." });
+      else state.autostart = (args as { on: boolean }).on;
+      return send();
     case "play":
       return play(args as { userIds: number[]; placeText: string });
     case "close_running":
@@ -160,6 +182,37 @@ async function answer(command: string, args: unknown): Promise<unknown> {
 }
 
 const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+async function removeAccount(userId: number): Promise<void> {
+  if (state.running.some((running) => running.userId === userId)) {
+    const { displayName } = state.accounts.find((account) => account.userId === userId)!;
+    return emit("notice", { text: `Close ${displayName} first.` });
+  }
+  state.accounts = state.accounts.filter((account) => account.userId !== userId);
+  state.settings.selected = state.settings.selected.filter((id) => id !== userId);
+  state.revision += 1;
+  return send();
+}
+
+/** Finds every game but 404. */
+async function addGame(text: string): Promise<boolean> {
+  const placeId = placeIn(text);
+  if (placeId === null) {
+    await emit("notice", { text: "That's not a place ID or game link." });
+    return false;
+  }
+  await pause(900);
+  if (placeId === 404) {
+    await emit("notice", { text: "This game doesn't exist." });
+    return false;
+  }
+  if (!state.games.some((game) => game.placeId === placeId)) {
+    state.games.push(game(placeId, gameNames.get(placeId) ?? `Game ${placeId}`));
+  }
+  state.revision += 1;
+  await send();
+  return true;
+}
 
 /** One after another, like Rust. */
 async function open(started: Running[]): Promise<void> {
@@ -210,6 +263,9 @@ function followAddress(): void {
   document.querySelector<HTMLElement>(`#tab-${query.get("tab") ?? "home"}`)?.click();
   if (query.has("menu") || query.has("login")) document.querySelector<HTMLElement>(".me")?.click();
   if (query.has("login")) document.querySelector<HTMLElement>(".add")?.click();
+  if (query.has("ask")) {
+    document.querySelector<HTMLElement>("#page-settings li:nth-child(3) .quiet")?.click();
+  }
   if (query.get("busy")) {
     setTimeout(() => {
       state.lock = "held";

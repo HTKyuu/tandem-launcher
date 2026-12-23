@@ -6,12 +6,24 @@ type Style = Settings["style"];
 let theme: Theme = "system";
 let style: Style = "tone";
 
+let lightIsShown = false;
+const watchers: ((isLight: boolean) => void)[] = [];
+
 /** Chooses one of the four color sets in styles.css. */
 export function applyTheme(theme: Theme, style: Style, systemIsLight: boolean): void {
   const isLight = theme === "system" ? systemIsLight : theme === "light";
   const dark = style === "tone" ? "graphite" : "black";
   const light = style === "tone" ? "silver" : "white";
   document.documentElement.dataset.colors = isLight ? light : dark;
+  if (isLight === lightIsShown) return;
+  lightIsShown = isLight;
+  for (const show of watchers) show(isLight);
+}
+
+/** Calls `show` now and whenever the page changes between dark and light. */
+export function watchLight(show: (isLight: boolean) => void): void {
+  watchers.push(show);
+  show(lightIsShown);
 }
 
 /** Shows the default colors until the state is there. From then on follows

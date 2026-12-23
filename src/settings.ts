@@ -1,0 +1,331 @@
+import { MOST_ACCOUNTS } from "./account-menu";
+import { changeSettings, watchSettings } from "./current-settings";
+import { avatar, h } from "./dom";
+import { setText } from "./home";
+import { addAccountButton, openLogin, watchLogin } from "./login";
+import { rowList } from "./rows";
+import { removeAccount, setAutostart, type Account, type Settings, type Snapshot } from "./state";
+import { watchLight } from "./theme";
+
+/** The state with the new autostart comes within this time after the answer. */
+const REPORTED_MS = 500;
+
+/** Empty until the first state. */
+export function settingsPage() {
+  let state: Snapshot | null = null;
+  let settings: Settings | null = null;
+
+  const theme = choice<Settings["theme"]>(
+    "Theme",
+    { system: "System default", dark: "Dark", light: "Light" },
+    (theme) => void changeSettings({ theme }),
+  );
+  theme.setLine("System default follows Windows");
+  const style = choice<Settings["style"]>(
+    "Style",
+    { plain: "Plain", tone: "" },
+    (style) => void changeSettings({ style }),
+  );
+  watchLight((isLight) => {
+    style.setLine(isLight ? "Plain is pure white" : "Plain is pure black");
+    style.setLabel("tone", isLight ? "Silver" : "Graphite");
+  });
+
+  const sameServer = onOff("Same server", (sameServer) => void changeSettings({ sameServer }));
+  const fishstrap = onOff(
+    "Start Roblox through Fishstrap",
+    (useFishstrap) => void changeSettings({ useFishstrap }),
+  );
+  const autostart = onOff("Start with Windows", switchAutostart);
+
+  const count = h("span", { class: "num" });
+  const add = addAccountButton();
+  const accounts = accountList(add);
+
+  const element = h("div");
+  const parts = [
+    h("div", { class: "hd" }, h("h2", {}, "Settings")),
+    theme.element,
+    style.element,
+    sameServer.element,
+    fishstrap.element,
+    autostart.element,
+    h("div", { class: "hd" }, h("h2", {}, "Accounts"), count, add),
+    accounts.element,
+  ];
+
+  /** What the person chose, until Rust reports what became of it. */
+  let wantsAutostart: boolean | null = null;
+  let switching = 0;
+  let lastSwitch: Promise<void> = Promise.resolve();
+  let reported = 0;
+
+  function switchAutostart(on: boolean): void {
+    wantsAutostart = on;
+    clearTimeout(reported);
+    switching += 1;
+    draw();
+    // One at a time, or the first one could be done last.
+    lastSwitch = lastSwitch
+      .then(() => setAutostart(on))
+      .catch(console.error)
+      .then(() => {
+        switching -= 1;
+        // The state may have been here already, then none comes after it.
+        if (switching === 0) reported = window.setTimeout(showReported, REPORTED_MS);
+      });
+  }
+
+  function showReported(): void {
+    clearTimeout(reported);
+    wantsAutostart = null;
+    draw();
+  }
+
+  function draw(): void {
+    if (!state || !settings) return;
+    const { fishstrapInstalled } = state;
+    theme.show(settings.theme);
+    style.show(settings.style);
+    sameServer.show(settings.sameServer, "Accounts started together join the same server");
+    // Only shown as off. What is saved counts again once it is installed.
+    fishstrap.show(
+      fishstrapInstalled && settings.useFishstrap,
+      fishstrapInstalled ? "Keeps your Fishstrap settings and updates" : "Fishstrap isn't installed.",
+      fishstrapInstalled,
+    );
+    autostart.show(wantsAutostart ?? state.autostart, "Opens the launcher when you log in");
+  }
+
+  watchSettings((now) => {
+    settings = now;
+    draw();
+  });
+
+  /** Call it after `takeSettings`. */
+  function show(now: Snapshot): void {
+    state = now;
+    // One from before the switch says nothing about it.
+    if (wantsAutostart !== null && switching === 0) showReported();
+    else draw();
+    setText(count, `${now.accounts.length}/${MOST_ACCOUNTS}`);
+    accounts.show(now.accounts);
+    // Only now, so that nothing moves into its first place.
+    if (!element.hasChildNodes()) element.append(...parts);
+  }
+
+  return { element, show };
+}
+
+let lastId = 0;
+
+/** The name of a setting and the line below it, with ids for screen readers. */
+function setting(name: string) {
+  const id = `setting-${++lastId}`;
+  const line = h("p", { id: `${id}-line` });
+  return {
+    text: h("div", { class: "t" }, h("b", { id }, name), line),
+    line,
+    labels: { "aria-labelledby": id, "aria-describedby": line.id },
+  };
+}
+
+/** One of a few, as buttons next to each other. The arrow keys choose too. */
+function choice<Value extends string>(
+  name: string,
+  options: Record<Value, string>,
+  choose: (value: Value) => void,
+) {
+  const { text, line, labels } = setting(name);
+  const values = Object.keys(options) as Value[];
+  const buttons = values.map((value) =>
+    h("button", { type: "button", role: "radio", onclick: () => choose(value) }, options[value]),
+  );
+  const group = h("div", { class: "seg", role: "radiogroup", ...labels, onkeydown }, ...buttons);
+  const element = h("div", { class: "li" }, text, group);
+
+  function onkeydown(event: KeyboardEvent): void {
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+    if (step === undefined) return;
+    event.preventDefault();
+    const now = buttons.findIndex((button) => button === event.target);
+    const next = (now + step + values.length) % values.length;
+    choose(values[next]);
+    buttons[next].focus();
+  }
+
+  function show(chosen: Value): void {
+    buttons.forEach((button, i) => {
+      button.setAttribute("aria-checked", String(values[i] === chosen));
+      button.tabIndex = values[i] === chosen ? 0 : -1;
+    });
+  }
+
+  return {
+    element,
+    show,
+    setLine: (now: string) => setText(line, now),
+    setLabel: (value: Value, label: string) => setText(buttons[values.indexOf(value)], label),
+  };
+}
+
+/** A switch. A click anywhere in its row counts. */
+function onOff(name: string, change: (on: boolean) => void) {
+  const { text, line, labels } = setting(name);
+  const button = h("button", { type: "button", class: "tg", role: "switch", ...labels });
+  const element = h("div", { class: "li switch", onclick }, text, button);
+  let isOn = false;
+  let isUsable = true;
+
+  function onclick(event: MouseEvent): void {
+    if (!isUsable) return;
+    // Enter and Space also click, but without a click count.
+    button.toggleAttribute("data-instant", event.detail === 0);
+    change(!isOn);
+  }
+
+  function show(on: boolean, lineNow: string, usable = true): void {
+    isOn = on;
+    isUsable = usable;
+    setText(line, lineNow);
+    button.setAttribute("aria-checked", String(on));
+    // With `disabled` it would lose the focus.
+    button.setAttribute("aria-disabled", String(!usable));
+  }
+
+  return { element, show };
+}
+
+function accountList(add: HTMLElement) {
+  let loginIsOpen = false;
+  /** Closes the question that is open. */
+  let closeQuestion = () => {};
+
+  const list = rowList<Account, ReturnType<typeof newRow>>(
+    ({ userId }) => userId,
+    (userId) => {
+      const row = newRow(userId, (close) => {
+        closeQuestion();
+        closeQuestion = close;
+      });
+      row.setLogin(loginIsOpen);
+      return row;
+    },
+    add,
+  );
+  watchLogin((open) => {
+    loginIsOpen = open;
+    for (const row of list.rows.values()) row.setLogin(open);
+  });
+  return list;
+}
+
+/** `asks` is called with a way to close the question whenever it opens. */
+function newRow(userId: number, asks: (close: () => void) => void) {
+  const face = h("span", { class: "face" });
+  const name = h("b");
+  const handle = h("span");
+  const names = h("p", { class: "t name" }, name, " ", handle);
+  const login = h(
+    "button",
+    { type: "button", class: "btn", onclick: () => void openLogin() },
+    "Log in again",
+  );
+  const remove = h("button", { type: "button", class: "quiet", onclick: ask }, "Remove");
+
+  const text = h("p", { class: "t", id: `remove-${userId}` });
+  const cancel = h("button", { type: "button", class: "quiet", onclick: clickCancel }, "Cancel");
+  const question = h(
+    "div",
+    { class: "ask", role: "group", "aria-labelledby": text.id, hidden: true },
+    text,
+    h("button", { type: "button", class: "btn", onclick: confirm }, "Remove"),
+    // Where `Remove` was, so a double-click hits this one.
+    cancel,
+  );
+  const element = h(
+    "li",
+    // The focus can come here when another row is gone, or with a click.
+    { class: "li item", tabindex: "-1", onkeydown, onfocusout },
+    face,
+    names,
+    login,
+    remove,
+    question,
+  );
+  let drawnFace = "";
+  let needsLogin = false;
+
+  function show(account: Account): void {
+    const { avatarUrl, displayName } = account;
+    const newFace = JSON.stringify([avatarUrl, displayName]);
+    if (newFace !== drawnFace) face.replaceChildren(avatar(account));
+    drawnFace = newFace;
+    setText(name, displayName);
+    setText(handle, `@${account.name}`);
+    // They may be cut off.
+    names.title = `${displayName} (@${account.name})`;
+    setText(text, `Remove ${displayName} from Tandem Launcher?`);
+    login.setAttribute("aria-label", `Log in again: ${displayName}`);
+    remove.setAttribute("aria-label", `Remove ${displayName}`);
+    if (!account.needsLogin && document.activeElement === login) element.focus();
+    needsLogin = account.needsLogin;
+    draw(!question.hidden);
+  }
+
+  function draw(isAsking: boolean): void {
+    question.hidden = !isAsking;
+    names.hidden = isAsking;
+    remove.hidden = isAsking;
+    login.hidden = isAsking || !needsLogin;
+  }
+
+  function setLogin(isOpen: boolean): void {
+    login.setAttribute("aria-disabled", String(isOpen));
+  }
+
+  function ask(event: MouseEvent): void {
+    // The second click of a double-click on the `Remove` in the question.
+    if (event.detail > 1) return;
+    asks(close);
+    // The focus moves before anything is hidden. Otherwise the browser takes it
+    // from there, and that looks like leaving the row.
+    question.hidden = false;
+    cancel.focus();
+    draw(true);
+  }
+
+  function close(): void {
+    draw(false);
+  }
+
+  function back(): void {
+    remove.hidden = false;
+    remove.focus();
+    close();
+  }
+
+  function clickCancel(event: MouseEvent): void {
+    if (event.detail <= 1) back();
+  }
+
+  function confirm(event: MouseEvent): void {
+    // Nothing moves on a key.
+    element.toggleAttribute("data-instant", event.detail === 0);
+    back();
+    // Not while it runs. Then a notice says so.
+    removeAccount(userId).catch(console.error);
+  }
+
+  function onkeydown(event: KeyboardEvent): void {
+    if (event.key === "Escape" && !question.hidden) back();
+  }
+
+  function onfocusout({ relatedTarget }: FocusEvent): void {
+    // If the whole window loses the focus, it comes back here.
+    if (question.hidden || !document.hasFocus()) return;
+    if (!element.contains(relatedTarget as Node | null)) close();
+  }
+
+  return { element, show, setLogin };
+}

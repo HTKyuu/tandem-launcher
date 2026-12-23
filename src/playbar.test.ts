@@ -67,8 +67,8 @@ afterEach(() => {
 });
 
 /** The bar in a page, and what a person sees and does there. */
-function mounted(change: Change = {}, played?: () => void) {
-  const bar = playbar.playBar(played);
+function mounted(change: Change = {}, played?: () => void, placed?: (placeId: number | null) => void) {
+  const bar = playbar.playBar(played, placed);
   document.body.replaceChildren(bar.element);
   /** A state from Rust. */
   const send = (change: Change = {}) => {
@@ -514,4 +514,15 @@ test("pictures are only loaded again when they change", () => {
   expect(pictures()).toEqual(before);
   bar.send({ accounts: [account(1, { avatarUrl: "https://tr.rbxcdn.com/b" })] });
   expect(pictures().map((picture) => picture.src)).toEqual(Array(2).fill("https://tr.rbxcdn.com/b"));
+});
+
+test("whoever asks is told which place is in the bar, but only when it changes", () => {
+  const places: (number | null)[] = [];
+  const bar = mounted({}, undefined, (placeId) => places.push(placeId));
+  bar.send({ running: [running(1)] });
+  bar.choosePlace(1819);
+  bar.type("https://www.roblox.com/games/1819");
+  bar.type("hello");
+  bar.pick("Crossroads");
+  expect(places).toEqual([1818, 1819, null, 1818]);
 });

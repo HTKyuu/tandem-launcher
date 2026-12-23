@@ -1,10 +1,12 @@
 import { accountMenu } from "./account-menu";
 import { takeSettings, watchSettings } from "./current-settings";
 import { h } from "./dom";
+import { gamesPage } from "./games";
 import { homePage } from "./home";
 import { icon } from "./icons";
 import { notices, showNotice } from "./notices";
 import { playBar } from "./playbar";
+import { settingsPage } from "./settings";
 import { watchNotices, watchState, windowReady, type Snapshot } from "./state";
 import { tabs } from "./tabs";
 import { showTheme, startTheme } from "./theme";
@@ -14,9 +16,13 @@ watchSettings(({ theme, style }) => showTheme(theme, style));
 
 const home = homePage();
 const { nav, panels, open } = tabs((tab) => home.setVisible(tab === "home"));
+const games = gamesPage((placeId) => bar.choosePlace(placeId));
+const settings = settingsPage();
 panels.home.append(home.element);
+panels.games.append(games.element);
+panels.settings.append(settings.element);
 const accounts = accountMenu();
-const bar = playBar(() => open("home"));
+const bar = playBar(() => open("home"), games.setChosen);
 
 document.body.append(
   h("header", { class: "top" }, h("h1", {}, icon("logo"), "Tandem Launcher"), accounts.element),
@@ -31,6 +37,8 @@ function show(state: Snapshot): void {
   accounts.show(state.accounts);
   bar.show(state);
   home.show(state);
+  games.show(state);
+  settings.show(state);
 }
 
 async function start(): Promise<void> {

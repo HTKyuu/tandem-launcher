@@ -4,7 +4,7 @@ import { showNotice } from "./notices";
 import { closeRunning, type Account, type Running, type Snapshot } from "./state";
 
 /** As long as the way out takes in styles.css. */
-const LEAVING_MS = 130;
+export const LEAVING_MS = 130;
 const COPIED_MS = 1500;
 /** Rust gives Roblox 5 seconds to close by itself. */
 const CLOSING_MS = 10_000;
@@ -356,13 +356,13 @@ const unknown = (userId: number): Account => ({
 });
 
 /** The same text again would be a change for a screen reader. */
-function setText(element: HTMLElement, text: string): void {
+export function setText(element: HTMLElement, text: string): void {
   if (element.textContent !== text) element.textContent = text;
 }
 
 /** Puts the elements in this order and moves as few as possible. Those on their
  * way out stay where they are. */
-function arrange(parent: HTMLElement, elements: HTMLElement[]): void {
+export function arrange(parent: HTMLElement, elements: HTMLElement[]): void {
   const staying = (from: Element | null) => {
     while (from?.hasAttribute("data-out")) from = from.nextElementSibling;
     return from;
@@ -377,7 +377,7 @@ function arrange(parent: HTMLElement, elements: HTMLElement[]): void {
 /** Fades in. Measuring makes the browser notice where the way begins, for all
  * elements at once, so all have to be marked by then. After that the mark has to
  * go, or they would fade in again when the tab is opened. */
-function enter(elements: HTMLElement[]): void {
+export function enter(elements: HTMLElement[]): void {
   for (const element of elements) element.toggleAttribute("data-new", true);
   elements[0]?.getBoundingClientRect();
   for (const element of elements) element.removeAttribute("data-new");

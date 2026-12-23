@@ -1,5 +1,5 @@
 import { beforeEach, expect, test, vi } from "vitest";
-import { applyTheme, showTheme, startTheme } from "./theme";
+import { applyTheme, showTheme, startTheme, watchLight } from "./theme";
 
 const colors = () => document.documentElement.dataset.colors;
 
@@ -52,4 +52,15 @@ test("back at the system theme, the window's own change is followed", () => {
   showTheme("system", "tone");
   change(false);
   expect(colors()).toBe("graphite");
+});
+
+test("whoever asks is told whether it is light, now and after a change", () => {
+  const change = system(false);
+  const told: boolean[] = [];
+  startTheme();
+  watchLight((isLight) => told.push(isLight));
+  change(true);
+  showTheme("light", "plain");
+  showTheme("dark", "plain");
+  expect(told).toEqual([false, true, false]);
 });

@@ -1,4 +1,4 @@
-import type { Account } from "./state";
+import type { Account, Game } from "./state";
 
 type Listener = (event: never) => void;
 type Props = Record<string, string | number | boolean | null | Listener>;
@@ -25,12 +25,17 @@ export function h<Tag extends keyof HTMLElementTagNameMap>(
 }
 
 /** The account's round picture, or its initial. The name has to stand next to it. */
-export function avatar(account: Account): HTMLElement {
-  const initial = [...account.displayName][0]?.toUpperCase() ?? "?";
-  const element = h("span", { class: "av", "aria-hidden": "true" });
-  if (account.avatarUrl !== null && isRobloxPicture(account.avatarUrl)) {
+export const avatar = (account: Account) => picture("av", account.avatarUrl, account.displayName);
+
+/** The same for a game, with round corners. */
+export const gamePicture = (game: Game) => picture("th", game.iconUrl, game.name);
+
+function picture(className: string, address: string | null, name: string): HTMLElement {
+  const initial = [...name][0]?.toUpperCase() ?? "?";
+  const element = h("span", { class: className, "aria-hidden": "true" });
+  if (address !== null && isRobloxPicture(address)) {
     const picture = h("img", {
-      src: account.avatarUrl,
+      src: address,
       alt: "",
       draggable: "false",
       onerror: () => element.replaceChildren(initial),

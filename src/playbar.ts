@@ -22,8 +22,9 @@ export function playersLabel(selected: Account[]): string {
 }
 
 /** Players, game, place ID and Play. Empty until the first state. Calls `played`
- * after every start that Rust accepted. */
-export function playBar(played = () => {}) {
+ * after every start that Rust accepted, and `placed` with the place in the field
+ * whenever that is another one. */
+export function playBar(played = () => {}, placed = (_placeId: number | null) => {}) {
   let state: Snapshot | null = null;
   let settings: Settings | null = null;
   let loginIsOpen = false;
@@ -89,6 +90,7 @@ export function playBar(played = () => {}) {
   const buttons = new Map<number, ReturnType<typeof playerButton>>();
   let drawnFaces = "";
   let drawnGames = "";
+  let lastPlaced: number | null = null;
 
   const canSelect = () => state?.accounts.filter((account) => !account.needsLogin) ?? [];
   const selected = () => canSelect().filter(({ userId }) => settings?.selected.includes(userId));
@@ -220,6 +222,8 @@ export function playBar(played = () => {}) {
     const isSaved = games.some((game) => game.placeId === placeId);
     const value = field.value.trim() === "" ? "" : isSaved ? String(placeId) : OTHER;
     if (picker.value !== value) picker.value = value;
+    if (placeId !== lastPlaced) placed(placeId);
+    lastPlaced = placeId;
   }
 
   watchSettings((now) => {
