@@ -15,10 +15,20 @@ pub struct Snapshot {
     pub accounts: Vec<Account>,
     pub games: Vec<Game>,
     pub settings: Settings,
+    /// Which `settings` are newer. Only state.ts looks at it.
+    pub revision: u64,
     pub autostart: bool,
     pub fishstrap_installed: bool,
     pub lock: LockState,
     pub running: Vec<RunningAccount>,
+}
+
+/// What `save_settings` returns.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SavedSettings {
+    pub settings: Settings,
+    /// Counts the same as that of the snapshot.
+    pub revision: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -65,7 +75,7 @@ impl RunningAccount {
 mod tests {
     use super::*;
     use crate::model::{Style, Theme};
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
     fn account(user_id: u64, display_name: &str) -> Account {
         Account {
@@ -135,6 +145,7 @@ mod tests {
             accounts: saved.accounts,
             games: saved.games,
             settings: saved.settings,
+            revision: 7,
             autostart: true,
             fishstrap_installed: true,
             lock: LockState::Held,
@@ -147,6 +158,7 @@ mod tests {
             accounts: vec![],
             games: vec![],
             settings,
+            revision: 0,
             autostart: false,
             fishstrap_installed: false,
             lock: LockState::Busy,
@@ -169,7 +181,21 @@ mod tests {
             use_fishstrap: false,
             ..Settings::default()
         };
-        let ours = [full(), empty(Settings::default()), empty(light)];
-        assert_eq!(serde_json::to_value(ours).unwrap(), examples);
+        let ours = [full(), empty(Settings::default()), empty(light)].map(|state| {
+            let mut json = serde_json::to_value(&state).unwrap();
+            // Not in the examples, because the parts of the page don't get it.
+            let revision = json.as_object_mut().unwrap().remove("revision");
+            assert_eq!(revision, Some(state.revision.into()));
+            json
+        });
+        assert_eq!(Value::from(ours.to_vec()), examples);
+
+        let settings = Settings::default();
+        let answer = SavedSettings {
+            settings: settings.clone(),
+            revision: 7,
+        };
+        let expected = json!({ "settings": settings, "revision": 7 });
+        assert_eq!(serde_json::to_value(answer).unwrap(), expected);
     }
 }

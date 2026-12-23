@@ -1,7 +1,11 @@
 import { beforeEach, expect, test, vi } from "vitest";
-import { saveSettings, type Settings } from "./state";
+import type { Settings } from "./state";
 
-vi.mock("./state", () => ({ saveSettings: vi.fn() }));
+// With the real state.ts, because the two only work together. Only the calls to
+// Rust are replaced.
+const rust = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: rust.invoke }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: rust.listen }));
 
 const start: Settings = {
   theme: "system",
@@ -9,58 +13,149 @@ const start: Settings = {
   sameServer: true,
   useFishstrap: true,
   playersOpen: true,
-  selected: [],
+  selected: [1, 2],
   lastPlace: null,
 };
 
-let settings: typeof import("./current-settings");
-let answers: (() => void)[];
-const sent = () => vi.mocked(saveSettings).mock.calls.map(([settings]) => settings);
+let page: typeof import("./current-settings");
+let shown: Settings[];
+/** What Rust was asked to save, and how it answers. */
+let saves: { settings: Settings; answer: (saved: Settings, revision: number) => Promise<void> }[];
+/** Sends a state like Rust does after every change. */
+let send: (settings: Settings, revision: number) => void;
+
+const now = () => shown[shown.length - 1];
+const settled = () => new Promise<void>((done) => setTimeout(done));
 
 beforeEach(async () => {
   vi.resetModules();
-  settings = await import("./current-settings");
-  answers = [];
-  vi.mocked(saveSettings).mockReset();
-  vi.mocked(saveSettings).mockImplementation(() => new Promise((done) => answers.push(done)));
+  page = await import("./current-settings");
+  const { watchState } = await import("./state");
+  shown = [];
+  saves = [];
+  rust.listen.mockImplementation(async (_name, handler) => {
+    send = (settings, revision) => handler({ payload: { settings, revision } });
+  });
+  rust.invoke.mockImplementation((command, args) => {
+    if (command === "get_state") return Promise.resolve({ settings: start, revision: 5 });
+    expect(command).toBe("save_settings");
+    return new Promise((done) => {
+      const answer = (settings: Settings, revision: number) => {
+        done({ settings, revision });
+        return settled();
+      };
+      saves.push({ settings: args.settings, answer });
+    });
+  });
+  page.watchSettings((settings) => shown.push(settings));
+  await watchState((state) => page.takeSettings(state.settings));
 });
 
-test("a change shows at once and is saved with all the rest", () => {
-  const show = vi.fn();
-  settings.watchSettings(show);
-  settings.takeSettings(start);
-  settings.changeSettings({ theme: "dark" });
-  settings.changeSettings({ style: "plain" });
-  const dark = { ...start, theme: "dark" };
-  expect(show.mock.calls).toEqual([[start], [dark], [{ ...dark, style: "plain" }]]);
-  expect(sent()).toEqual([dark, { ...dark, style: "plain" }]);
+test("a change shows at once and is saved with all the rest", async () => {
+  page.changeSettings({ theme: "dark" });
+  const dark: Settings = { ...start, theme: "dark" };
+  expect(shown).toEqual([start, dark]);
+  await settled();
+  expect(saves.map((save) => save.settings)).toEqual([dark]);
+  await saves[0].answer(dark, 6);
+  expect(now()).toEqual(dark);
 });
 
-test("a state from before the last save doesn't undo a change", async () => {
-  const show = vi.fn();
-  settings.takeSettings(start);
-  settings.watchSettings(show);
-  const first = settings.changeSettings({ theme: "dark" });
-  const second = settings.changeSettings({ style: "plain" });
-  answers[0]();
-  await first;
-  settings.takeSettings({ ...start, theme: "dark", lastPlace: 1818 });
-  expect(show).toHaveBeenLastCalledWith({ ...start, theme: "dark", style: "plain", lastPlace: 1818 });
-
-  // Afterwards Rust can change them again, for example when an account is gone.
-  answers[1]();
-  await second;
-  settings.takeSettings(start);
-  expect(show).toHaveBeenLastCalledWith(start);
+test("the next save waits for the last one and starts from its answer", async () => {
+  page.changeSettings({ theme: "dark" });
+  page.changeSettings({ style: "plain" });
+  await settled();
+  expect(saves).toHaveLength(1);
+  // Meanwhile an account was removed.
+  await saves[0].answer({ ...start, theme: "dark", selected: [1] }, 7);
+  expect(saves).toHaveLength(2);
+  const both: Settings = { ...start, theme: "dark", style: "plain", selected: [1] };
+  expect(saves[1].settings).toEqual(both);
+  expect(now()).toEqual(both);
 });
 
-test("after a failed save the state counts again", async () => {
-  vi.spyOn(console, "error").mockImplementation(() => {});
-  vi.mocked(saveSettings).mockRejectedValueOnce("no answer");
-  const show = vi.fn();
-  settings.watchSettings(show);
-  settings.takeSettings(start);
-  await settings.changeSettings({ theme: "dark" });
-  settings.takeSettings(start);
-  expect(show).toHaveBeenLastCalledWith(start);
+test("a write that failed goes back to what is saved", async () => {
+  const done = page.changeSettings({ theme: "dark" });
+  await settled();
+  // The state with the old settings comes while the save is still open.
+  send(start, 5);
+  expect(now().theme).toBe("dark");
+  await saves[0].answer(start, 5);
+  await done;
+  expect(now()).toEqual(start);
+
+  page.changeSettings({ style: "plain" });
+  await settled();
+  expect(saves[1].settings).toEqual({ ...start, style: "plain" });
+});
+
+test("a failed write doesn't undo what was changed after it", async () => {
+  page.changeSettings({ theme: "dark" });
+  page.changeSettings({ playersOpen: false });
+  await settled();
+  await saves[0].answer(start, 5);
+  expect(now()).toEqual({ ...start, playersOpen: false });
+  expect(saves[1].settings).toEqual({ ...start, playersOpen: false });
+});
+
+test("a state read before the save but arriving after it is ignored", async () => {
+  page.changeSettings({ theme: "dark" });
+  await settled();
+  const dark: Settings = { ...start, theme: "dark" };
+  await saves[0].answer(dark, 6);
+  send(start, 5);
+  expect(now()).toEqual(dark);
+
+  page.changeSettings({ style: "plain" });
+  await settled();
+  expect(saves[1].settings).toEqual({ ...dark, style: "plain" });
+});
+
+test("an answer that is older than a state is ignored", async () => {
+  page.changeSettings({ theme: "dark" });
+  await settled();
+  const dark: Settings = { ...start, theme: "dark" };
+  send({ ...dark, selected: [1] }, 7);
+  await saves[0].answer(dark, 6);
+  expect(now()).toEqual({ ...dark, selected: [1] });
+});
+
+test("an account removed during a save doesn't stay selected", async () => {
+  page.changeSettings({ playersOpen: false });
+  await settled();
+  // Not part of the change, so it counts at once.
+  send({ ...start, selected: [1] }, 6);
+  expect(now().selected).toEqual([1]);
+  await saves[0].answer({ ...start, playersOpen: false, selected: [1] }, 7);
+
+  // Also if just that account was selected: Rust leaves it out.
+  page.changeSettings({ selected: [1, 2] });
+  await settled();
+  await saves[1].answer({ ...start, playersOpen: false, selected: [1] }, 8);
+  expect(now()).toEqual({ ...start, playersOpen: false, selected: [1] });
+});
+
+test("the last place always comes from Rust", async () => {
+  page.changeSettings({ theme: "dark" });
+  await settled();
+  send({ ...start, lastPlace: 1818 }, 6);
+  expect(now()).toEqual({ ...start, theme: "dark", lastPlace: 1818 });
+});
+
+test("a state without news for the settings calls nobody", async () => {
+  send({ ...start, selected: [1, 2] }, 6);
+  expect(shown).toEqual([start]);
+  send({ ...start, selected: [2, 1] }, 7);
+  expect(shown).toHaveLength(2);
+});
+
+test("a call that breaks doesn't block the next one", async () => {
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  rust.invoke.mockRejectedValueOnce("no answer");
+  await page.changeSettings({ theme: "dark" });
+  expect(error).toHaveBeenCalledOnce();
+  expect(now()).toEqual(start);
+  page.changeSettings({ theme: "light" });
+  await settled();
+  expect(saves).toHaveLength(1);
 });

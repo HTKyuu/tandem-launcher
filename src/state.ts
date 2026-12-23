@@ -27,7 +27,7 @@ export type Settings = {
   playersOpen: boolean;
   /** User ids of the accounts chosen for the next start. */
   selected: number[];
-  /** What `play` was last asked for. `saveSettings` leaves it as it is. */
+  /** What `play` was last asked for. Saving the settings leaves it as it is. */
   lastPlace: number | null;
 };
 
@@ -52,17 +52,32 @@ export type Snapshot = {
   running: Running[];
 };
 
-/** Calls `show` with the state now and after every change. */
+/** `revision` grows with everything Rust saves. States and the answers of
+ * `save_settings` can overtake each other; it tells which settings are newer. */
+type Revised = { settings: Settings; revision: number };
+
+let newest: Revised | null = null;
+
+/** The settings in `answer`, or the ones already known if those are newer. */
+function newestSettings({ settings, revision }: Revised): Settings {
+  if (newest && revision < newest.revision) return newest.settings;
+  newest = { settings, revision };
+  return settings;
+}
+
+/** Calls `show` with the state now and after every change. Its settings are never
+ * older than those that came before. */
 export async function watchState(show: (state: Snapshot) => void): Promise<void> {
+  const take = (state: Snapshot & Revised) => show({ ...state, settings: newestSettings(state) });
   let heard = false;
-  await listen<Snapshot>("state", (event) => {
+  await listen<Snapshot & Revised>("state", (event) => {
     heard = true;
-    show(event.payload);
+    take(event.payload);
   });
-  const now = await invoke<Snapshot>("get_state");
+  const now = await invoke<Snapshot & Revised>("get_state");
   // Whatever changes after this answer also comes as an event, so an event that
   // was faster must not be replaced by it.
-  if (!heard) show(now);
+  if (!heard) take(now);
 }
 
 /** Calls `show` with every notice. Notices wait until `watchState` is called,
@@ -88,20 +103,11 @@ export const addGame = (text: string) => invoke<boolean>("add_game", { text });
 
 export const removeGame = (placeId: number) => invoke<void>("remove_game", { placeId });
 
-let lastSave: Promise<void> = Promise.resolve();
-
-/**
- * Saves the whole object except `lastPlace`, which only `play` changes.
- *
- * The page keeps its own current settings and changes those, because a `state`
- * that arrives during a save can still have the older ones. One save is sent at
- * a time, in the order of the calls: Rust can't tell in which order two came.
- */
-export function saveSettings(settings: Settings): Promise<void> {
-  const send = () => invoke<void>("save_settings", { settings });
-  lastSave = lastSave.then(send, send);
-  return lastSave;
-}
+/** Only for `changeSettings` in current-settings.ts, which everything else has to
+ * use. Saves all but `lastPlace` and returns what is saved afterwards: the old
+ * settings if that failed, and never accounts that are gone. */
+export const saveSettings = async (settings: Settings) =>
+  newestSettings(await invoke<Revised>("save_settings", { settings }));
 
 export const setAutostart = (on: boolean) => invoke<void>("set_autostart", { on });
 

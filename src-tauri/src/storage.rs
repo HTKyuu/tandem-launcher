@@ -64,6 +64,13 @@ impl Store {
         self.files().state.value.clone()
     }
 
+    /// Also how often it was changed since the start, so that of two copies the
+    /// newer one can be told.
+    pub fn saved_and_revision(&self) -> (Saved, u64) {
+        let files = self.files();
+        (files.state.value.clone(), files.state.revision)
+    }
+
     /// Changes the saved data. `f` must not call back into the store.
     pub fn update(&self, f: impl FnOnce(&mut Saved)) -> io::Result<()> {
         self.files().state.update(f)
@@ -145,6 +152,8 @@ impl Files {
 struct DataFile<T> {
     path: PathBuf,
     value: T,
+    /// Grows with every change.
+    revision: u64,
     /// False if the file holds something that a write would destroy.
     writable: bool,
 }
@@ -161,6 +170,7 @@ impl<T: Clone + Default + Serialize + DeserializeOwned> DataFile<T> {
         DataFile {
             path,
             value,
+            revision: 0,
             writable,
         }
     }
@@ -177,6 +187,7 @@ impl<T: Clone + Default + Serialize + DeserializeOwned> DataFile<T> {
         f(&mut next);
         write_replacing(&self.path, &serde_json::to_vec_pretty(&next)?)?;
         self.value = next;
+        self.revision += 1;
         Ok(())
     }
 }
@@ -322,6 +333,28 @@ mod tests {
 
         assert_eq!(Store::open(dir.path()).saved(), store.saved());
         assert_eq!(store.saved().settings.last_place, Some(10));
+    }
+
+    #[test]
+    fn the_revision_tells_which_copy_is_newer() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path());
+        let revision = || store.saved_and_revision().1;
+        assert_eq!(revision(), 0);
+        store
+            .update(|saved| saved.accounts.push(account(1)))
+            .unwrap();
+        assert_eq!(revision(), 1);
+        assert!(store.update_if_session(1, None, |_| {}).unwrap());
+        assert_eq!(revision(), 2);
+        store.forget(1).unwrap();
+        assert_eq!(revision(), 3);
+        assert_eq!(store.saved_and_revision().0, store.saved());
+
+        // A folder where the temporary file should go makes writes fail.
+        fs::create_dir(dir.path().join("state.json.tmp")).unwrap();
+        store.update(|saved| saved.accounts.clear()).unwrap_err();
+        assert_eq!(revision(), 3);
     }
 
     #[test]

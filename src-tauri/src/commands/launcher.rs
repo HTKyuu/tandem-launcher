@@ -11,7 +11,7 @@ use tokio::task::spawn_blocking;
 use tokio::time::sleep;
 
 use super::notices;
-use super::snapshot::{Names, RunningAccount, Snapshot};
+use super::snapshot::{Names, RunningAccount, SavedSettings, Snapshot};
 use crate::link::parse_place;
 use crate::lock::LockState;
 use crate::login::LoginError;
@@ -86,7 +86,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
     pub async fn snapshot(self: &Arc<Self>) -> Option<Snapshot> {
         let this = self.clone();
         let made = spawn_blocking(move || {
-            let saved = this.store.saved();
+            let (saved, revision) = this.store.saved_and_revision();
             let running = this.sessions.running().into_iter();
             let names = locked(&this.names);
             let running = running
@@ -97,6 +97,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
                 accounts: saved.accounts,
                 games: saved.games,
                 settings: saved.settings,
+                revision,
                 autostart: this.computer.autostart(),
                 fishstrap_installed: this.computer.fishstrap_installed(),
                 lock: *this.computer.lock().borrow(),
@@ -355,8 +356,9 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
     }
 
     /// Saves all but `last_place`: that is what `play` was last asked for, and
-    /// the page may not know it yet.
-    pub async fn save_settings(&self, settings: Settings) {
+    /// the page may not know it yet. Returns what is saved then: the old ones if
+    /// that failed.
+    pub async fn save_settings(&self, settings: Settings) -> SavedSettings {
         let _in_order = self.saving_settings.lock().await;
         self.save(move |store| {
             store.update(|saved| {
@@ -368,6 +370,11 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
             })
         })
         .await;
+        let (saved, revision) = self.on_store(Store::saved_and_revision).await;
+        SavedSettings {
+            settings: saved.settings,
+            revision,
+        }
     }
 
     pub async fn set_autostart(self: &Arc<Self>, on: bool) {
@@ -1122,7 +1129,7 @@ mod tests {
             ..Settings::default()
         };
 
-        test.launcher.save_settings(settings.clone()).await;
+        let answer = test.launcher.save_settings(settings.clone()).await;
 
         let expected = Settings {
             selected: vec![3, 1],
@@ -1130,11 +1137,15 @@ mod tests {
             ..settings
         };
         assert_eq!(test.saved().settings, expected);
+        assert_eq!(answer.settings, expected);
+        let state = test.launcher.snapshot().await.unwrap();
+        assert_eq!(answer.revision, state.revision);
         assert!(test.told().is_empty());
 
         test.block_writes();
-        test.launcher.save_settings(Settings::default()).await;
+        let failed = test.launcher.save_settings(Settings::default()).await;
         assert_eq!(test.saved().settings, expected);
+        assert_eq!(failed, answer);
         assert_eq!(test.told(), ["Couldn't save your changes."]);
     }
 

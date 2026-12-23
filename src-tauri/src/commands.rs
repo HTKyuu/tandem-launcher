@@ -27,7 +27,7 @@ use crate::sessions::roblox::RobloxStarter;
 use crate::storage::Store;
 use crate::web::Web;
 use launcher::{Computer, Launcher};
-use snapshot::Snapshot;
+use snapshot::{SavedSettings, Snapshot};
 
 /// The window with the page.
 const MAIN: &str = "main";
@@ -188,9 +188,10 @@ pub async fn remove_game(app: AppHandle, place_id: u64) {
 }
 
 #[tauri::command]
-pub async fn save_settings(app: AppHandle, settings: Settings) {
-    launcher(&app).save_settings(settings).await;
+pub async fn save_settings(app: AppHandle, settings: Settings) -> SavedSettings {
+    let saved = launcher(&app).save_settings(settings).await;
     follow_theme(app).await;
+    saved
 }
 
 #[tauri::command]

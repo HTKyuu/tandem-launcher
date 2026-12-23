@@ -1,38 +1,56 @@
 import { saveSettings, type Settings } from "./state";
 
-// The page's own settings. Every save sends all of them, so if a change started
-// from older ones, it would undo what was changed since.
-let settings: Settings | null = null;
-let saves = 0;
+/** `lastPlace` is what `play` was last asked for, so only Rust changes it. */
+type Change = Partial<Omit<Settings, "lastPlace">>;
+
+/** What Rust has saved, as far as the page knows. */
+let saved: Settings | null = null;
+/** What the person changed since, oldest first, until Rust has answered. They go
+ * on top of whatever comes from Rust, so nothing from there undoes them. */
+let changes: Change[] = [];
+let lastSave: Promise<void> = Promise.resolve();
+
+let shown: Settings | null = null;
 const watchers: ((settings: Settings) => void)[] = [];
 
 /** Calls `show` with the settings now, if they are known, and after every change. */
 export function watchSettings(show: (settings: Settings) => void): void {
   watchers.push(show);
-  if (settings) show(settings);
+  if (shown) show(shown);
 }
 
-/** Changes the settings at once and saves them. All changes go through here. */
-export async function changeSettings(change: Partial<Omit<Settings, "lastPlace">>): Promise<void> {
-  if (!settings) return;
-  set({ ...settings, ...change });
-  saves += 1;
+/** Changes the settings at once and saves them. All changes go through here.
+ * If they can't be saved, a notice says so and they go back. */
+export function changeSettings(change: Change): Promise<void> {
+  if (!saved) return Promise.resolve();
+  changes.push(change);
+  update();
+  // One at a time: Rust can't tell in which order two came.
+  const isFree = changes.length === 1;
+  lastSave = isFree ? save(change) : lastSave.then(() => save(change));
+  return lastSave;
+}
+
+/** For the settings in a state from Rust. */
+export function takeSettings(settings: Settings): void {
+  saved = settings;
+  update();
+}
+
+async function save(change: Change): Promise<void> {
   try {
-    await saveSettings(settings);
+    saved = await saveSettings({ ...saved!, ...change });
   } catch (error) {
     console.error(error);
-  } finally {
-    saves -= 1;
   }
+  changes = changes.filter((other) => other !== change);
+  update();
 }
 
-/** For the settings in a state from Rust. During a save they can still be the
- * older ones. Only `lastPlace` is never ours. */
-export function takeSettings(saved: Settings): void {
-  set(settings && saves > 0 ? { ...settings, lastPlace: saved.lastPlace } : saved);
-}
-
-function set(now: Settings): void {
-  settings = now;
+function update(): void {
+  const now = Object.assign({}, saved, ...changes) as Settings;
+  // States come often, and mostly for something else.
+  if (JSON.stringify(now) === JSON.stringify(shown)) return;
+  shown = now;
   for (const show of watchers) show(now);
 }
