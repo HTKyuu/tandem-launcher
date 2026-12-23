@@ -94,6 +94,20 @@ test("closing with the mouse goes back, or the next notice would stay", () => {
   expect(texts()).toEqual([]);
 });
 
+test("the way back is still known after the window was away", () => {
+  const before = document.createElement("button");
+  document.body.append(before);
+  showNotice("1");
+  before.focus();
+  cross("1").focus();
+  // The window comes back: the focus is there again, but from nowhere.
+  look(false);
+  look(true);
+  cross("1").dispatchEvent(new FocusEvent("focusin", { bubbles: true, relatedTarget: null }));
+  click(cross("1"), 0);
+  expect(document.activeElement).toBe(before);
+});
+
 test("the same text isn't stacked, but stays longer", () => {
   showNotice("same");
   vi.advanceTimersByTime(4000);

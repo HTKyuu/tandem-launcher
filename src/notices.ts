@@ -71,7 +71,8 @@ function isRead(element: HTMLElement): boolean {
 /** Where the focus was before it came to the notices. */
 let before: HTMLElement | null = null;
 notices.addEventListener("focusin", ({ relatedTarget }) => {
-  if (!notices.contains(relatedTarget as Node | null)) before = relatedTarget as HTMLElement | null;
+  // There is none if the window was away and comes back.
+  if (relatedTarget && !notices.contains(relatedTarget as Node)) before = relatedTarget as HTMLElement;
 });
 
 /** For a notice that is about to close. Only a key goes on to the next one: with

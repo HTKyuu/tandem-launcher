@@ -110,8 +110,8 @@ export function homePage() {
 
   let saidUntil = 0;
   /** For screen readers. */
-  function sayCopied(): void {
-    said.textContent = "Copied";
+  function sayCopied(label: string): void {
+    said.textContent = `${label} copied`;
     clearTimeout(saidUntil);
     saidUntil = window.setTimeout(() => (said.textContent = ""), COPIED_MS);
   }
@@ -164,7 +164,7 @@ export function homePage() {
       if (!isNew) added.push(...members.filter((row) => row.parentElement !== card.members));
       arrange(card.members, members);
     }
-    if (!isFirst) added.forEach(enter);
+    if (!isFirst) enter(added);
     showEmpty(isFirst);
 
     if (focused !== document.activeElement || focused.closest("[data-out]")) {
@@ -192,7 +192,7 @@ export function homePage() {
     const wasHidden = empty.hidden;
     // The last one fades out first.
     empty.hidden = shown!.length > 0 || list.hasChildNodes();
-    if (wasHidden && !empty.hidden && !isFirst) enter(empty);
+    if (wasHidden && !empty.hidden && !isFirst) enter([empty]);
   }
 
   function leave(going: HTMLElement): void {
@@ -232,7 +232,7 @@ export function homePage() {
   return { element, show, setVisible };
 }
 
-function newCard(key: number, sayCopied: () => void) {
+function newCard(key: number, sayCopied: (label: string) => void) {
   const id = `group-${key}`;
   const name = h("h3", { class: "name", id });
   const line = h("p", { class: "name" });
@@ -261,7 +261,7 @@ function newCard(key: number, sayCopied: () => void) {
 }
 
 /** Its icon becomes a check mark for a moment. Off without a text. */
-function copyButton(label: string, sayCopied: () => void) {
+function copyButton(label: string, sayCopied: (label: string) => void) {
   let text: string | null = null;
   let done = 0;
   const icons = h("span", { class: "sw" }, icon("copy"), icon("check"));
@@ -278,7 +278,7 @@ function copyButton(label: string, sayCopied: () => void) {
       element.removeAttribute("data-done");
       return showNotice("Couldn't copy.");
     }
-    sayCopied();
+    sayCopied(label);
     element.toggleAttribute("data-done", true);
     clearTimeout(done);
     done = window.setTimeout(() => element.removeAttribute("data-done"), COPIED_MS);
@@ -374,10 +374,11 @@ function arrange(parent: HTMLElement, elements: HTMLElement[]): void {
   }
 }
 
-/** Fades in. Measuring makes the browser notice where the way begins. After that
- * the mark has to go, or it would fade in again when the tab is opened. */
-function enter(element: HTMLElement): void {
-  element.toggleAttribute("data-new", true);
-  element.getBoundingClientRect();
-  element.removeAttribute("data-new");
+/** Fades in. Measuring makes the browser notice where the way begins, for all
+ * elements at once, so all have to be marked by then. After that the mark has to
+ * go, or they would fade in again when the tab is opened. */
+function enter(elements: HTMLElement[]): void {
+  for (const element of elements) element.toggleAttribute("data-new", true);
+  elements[0]?.getBoundingClientRect();
+  for (const element of elements) element.removeAttribute("data-new");
 }

@@ -44,6 +44,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -210,7 +211,7 @@ test("the copy buttons copy, show a check mark for a moment and say so", async (
   await settled();
   expect(writeText).toHaveBeenLastCalledWith("1818");
   expect(place.hasAttribute("data-done")).toBe(true);
-  expect(home.said()).toBe("Copied");
+  expect(home.said()).toBe("Place ID copied");
   vi.advanceTimersByTime(1000);
   game.click();
   await settled();
@@ -218,11 +219,10 @@ test("the copy buttons copy, show a check mark for a moment and say so", async (
   vi.advanceTimersByTime(1000);
   expect(place.hasAttribute("data-done")).toBe(false);
   expect(game.hasAttribute("data-done")).toBe(true);
-  expect(home.said()).toBe("Copied");
+  expect(home.said()).toBe("Game ID copied");
   vi.advanceTimersByTime(1000);
   expect(game.hasAttribute("data-done")).toBe(false);
   expect(home.said()).toBe("");
-  vi.unstubAllGlobals();
 });
 
 test("if copying fails, a notice says so", async () => {
@@ -235,7 +235,6 @@ test("if copying fails, a notice says so", async () => {
   expect(notices.textContent).toContain("Couldn't copy.");
   expect(home.copies()[0].hasAttribute("data-done")).toBe(false);
   expect(home.said()).toBe("");
-  vi.unstubAllGlobals();
 });
 
 test("a copy button without an ID is off", async () => {
@@ -253,7 +252,6 @@ test("a copy button without an ID is off", async () => {
   home.copies()[1].click();
   await settled();
   expect(writeText).not.toHaveBeenCalled();
-  vi.unstubAllGlobals();
 });
 
 test("one timer, only while Home is visible, and only the time changes", async () => {
@@ -399,6 +397,22 @@ test("nothing fades in at the first drawing, new ones do later", () => {
   expect(isNew.mock.lastCall).toEqual(["m item", true]);
   // Or it would fade in again when the tab is opened.
   expect(home.element.querySelector("[data-new]")).toBeNull();
+});
+
+test("several new ones all fade in", () => {
+  const home = mounted();
+  // Measuring one computes the styles of all, so all have to be marked by then.
+  const marked: string[][] = [];
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(() => {
+    marked.push([...document.querySelectorAll("[data-new]")].map(({ className }) => className));
+    return new DOMRect();
+  });
+  home.send([one(1, { gameId: X }), one(2, { gameId: Y })]);
+  expect(marked).toEqual([["srv item", "srv item"]]);
+  home.send([1, 2, 3, 4].map((userId) => one(userId, { gameId: userId % 2 ? X : Y })));
+  expect(marked[1]).toEqual(["m item", "m item"]);
+  expect(marked).toHaveLength(2);
+  expect(document.querySelector("[data-new]")).toBeNull();
 });
 
 test("pictures are only loaded again when they change", () => {
