@@ -49,6 +49,7 @@ export const examples: Snapshot[] = [
     },
     "autostart": true,
     "fishstrapInstalled": true,
+    "windowsTransparency": true,
     "lock": "held",
     "running": [
       {
@@ -150,6 +151,7 @@ export const examples: Snapshot[] = [
     },
     "autostart": false,
     "fishstrapInstalled": false,
+    "windowsTransparency": false,
     "lock": "busy",
     "running": []
   },
@@ -170,6 +172,7 @@ export const examples: Snapshot[] = [
     },
     "autostart": false,
     "fishstrapInstalled": false,
+    "windowsTransparency": false,
     "lock": "busy",
     "running": []
   }

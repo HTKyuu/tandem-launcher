@@ -43,6 +43,11 @@ pub fn run() {
         commands::set_hidden,
         commands::load,
         commands::details,
+        commands::minimize,
+        commands::toggle_maximize,
+        commands::close_window,
+        commands::start_dragging,
+        commands::open_transparency_settings,
     ])
     .run(tauri::generate_context!())
     .expect("error while running tauri application");

@@ -18,6 +18,7 @@
 //   long           the first account and the first game have a long name
 //   games=…        number of saved games, 3 without it
 //   nofishstrap    Fishstrap isn't installed
+//   noblur         "Transparency effects" is off in Windows
 //   nostart        Start with Windows can't be switched
 //   ask            opens the question of the third account in Settings
 //   notice=…       shows this notice, also several times
@@ -145,6 +146,7 @@ const state: Snapshot & { revision: number } = {
   },
   autostart: false,
   fishstrapInstalled: !query.has("nofishstrap"),
+  windowsTransparency: !query.has("noblur"),
   lock: query.has("busy") ? "busy" : "held",
   running: [],
 };
@@ -157,6 +159,8 @@ if (query.has("long") && state.games.length > 0) state.games[0].name = LONG;
 if (query.get("home") === "long") gameNames.set(HARBOR, LONG);
 state.running.push(...ids("running", "").map((userId) => running(userId, HARBOR)));
 state.running.push(...(scenes[query.get("home") ?? ""]?.() ?? []));
+
+let maximized = false;
 
 /** Rust sends a copy every time. */
 const send = () => emit("state", structuredClone(state));
@@ -215,6 +219,15 @@ async function answer(command: string, args: unknown): Promise<unknown> {
       return load();
     case "details":
       return details((args as { userId: number }).userId);
+    case "toggle_maximize":
+      maximized = !maximized;
+      return emit("maximized", maximized);
+    // A browser can't do these.
+    case "minimize":
+    case "close_window":
+    case "start_dragging":
+    case "open_transparency_settings":
+      return;
     default:
       throw new Error(`The fake backend doesn't know ${command}`);
   }

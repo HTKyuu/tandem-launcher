@@ -64,6 +64,8 @@ export type Snapshot = {
   settings: Settings;
   autostart: boolean;
   fishstrapInstalled: boolean;
+  /** Whether "Transparency effects" is on in Windows. Without it nothing is blurred. */
+  windowsTransparency: boolean;
   lock: "held" | "busy";
   running: Running[];
 };
@@ -133,6 +135,12 @@ export async function watchNotices(show: (text: string) => void): Promise<void> 
   await listen<{ text: string }>("notice", (event) => show(event.payload.text));
 }
 
+/** Calls `show` whenever the window was maximized or is no longer, no matter how.
+ * At first it isn't. */
+export async function watchMaximized(show: (maximized: boolean) => void): Promise<void> {
+  await listen<boolean>("maximized", (event) => show(event.payload));
+}
+
 /** Shows the window, which is hidden until the page has drawn its first state.
  * Rust shows it after 3 seconds anyway. */
 export const windowReady = () => invoke<void>("window_ready");
@@ -188,3 +196,17 @@ export const load = () => invoke<Load>("load");
 
 /** null if the account's Roblox isn't open. */
 export const details = (userId: number) => invoke<Details | null>("details", { userId });
+
+export const minimize = () => invoke<void>("minimize");
+
+export const toggleMaximize = () => invoke<void>("toggle_maximize");
+
+/** The same as Alt+F4: the app goes on in the tray while Roblox runs. */
+export const closeWindow = () => invoke<void>("close_window");
+
+/** Moves the window with the mouse until its button is let go. Call it when the
+ * button goes down. */
+export const startDragging = () => invoke<void>("start_dragging");
+
+/** Opens the page of Windows' settings with "Transparency effects". */
+export const openTransparencySettings = () => invoke<void>("open_transparency_settings");

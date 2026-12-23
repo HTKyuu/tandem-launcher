@@ -19,6 +19,7 @@ pub struct Snapshot {
     pub revision: u64,
     pub autostart: bool,
     pub fishstrap_installed: bool,
+    pub windows_transparency: bool,
     pub lock: LockState,
     pub running: Vec<RunningAccount>,
 }
@@ -166,6 +167,7 @@ mod tests {
             revision: 7,
             autostart: true,
             fishstrap_installed: true,
+            windows_transparency: true,
             lock: LockState::Held,
             running: running.into(),
         }
@@ -179,6 +181,7 @@ mod tests {
             revision: 0,
             autostart: false,
             fishstrap_installed: false,
+            windows_transparency: false,
             lock: LockState::Busy,
             running: vec![],
         }

@@ -15,11 +15,12 @@ mod window;
 use std::env;
 use std::error::Error;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Serialize;
 use tauri::async_runtime::{spawn, spawn_blocking};
-use tauri::{AppHandle, Emitter, Manager, Window, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow, Window, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
 use tokio::sync::{Notify, mpsc, watch};
 use windows::Win32::Foundation::RECT;
@@ -50,6 +51,8 @@ struct App {
     page_listens: Arc<Notify>,
     /// The page has drawn itself, so the window can be shown.
     page_ready: Arc<Notify>,
+    /// What the page knows about the window.
+    maximized: AtomicBool,
     /// Quitting waits for them.
     requests: Requests,
 }
@@ -100,6 +103,10 @@ impl Computer for ThisComputer {
         };
         result.is_ok()
     }
+
+    fn windows_transparency(&self) -> bool {
+        window::windows_transparency()
+    }
 }
 
 /// Loads what is saved, starts what runs in the background and opens the window.
@@ -147,6 +154,7 @@ pub fn start(app: &AppHandle, lock: Lock) -> Result<(), Box<dyn Error>> {
         meter: Meter::start(),
         page_listens,
         page_ready: page_ready.clone(),
+        maximized: AtomicBool::new(false),
         requests: requests.clone(),
     });
     tray::create(app)?;
@@ -156,8 +164,8 @@ pub fn start(app: &AppHandle, lock: Lock) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Gives the window the colors of the saved settings.
-async fn follow_theme(app: AppHandle) {
+/// Gives the window the look of the saved settings.
+async fn dress_again(app: AppHandle) {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let dress = move || {
         // Otherwise older settings could come last.
@@ -180,13 +188,32 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
             api.prevent_close();
             closing::close(window.app_handle());
         }
-        // The person may just have installed Fishstrap or changed the autostart.
-        WindowEvent::Focused(true) => window.state::<App>().launcher.check_again(),
+        // The person may just have installed Fishstrap or changed something in
+        // the settings of Windows.
+        WindowEvent::Focused(true) => {
+            window.state::<App>().launcher.check_again();
+            if window::is_outdated() {
+                spawn(dress_again(window.app_handle().clone()));
+            }
+        }
+        // Not only through `toggle_maximize`: also with Win+Up, for example.
+        WindowEvent::Resized(_) => tell_maximized(window),
         // Windows has another theme now, so another color belongs behind the page.
         WindowEvent::ThemeChanged(_) => {
-            spawn(follow_theme(window.app_handle().clone()));
+            spawn(dress_again(window.app_handle().clone()));
         }
         _ => {}
+    }
+}
+
+/// Tells the page if the window was maximized or is no longer.
+fn tell_maximized(window: &Window) {
+    let Ok(maximized) = window.is_maximized() else {
+        return;
+    };
+    let known = &window.state::<App>().maximized;
+    if known.swap(maximized, Ordering::SeqCst) != maximized {
+        let _ = window.emit_to(MAIN, "maximized", maximized);
     }
 }
 
@@ -248,7 +275,7 @@ pub async fn remove_game(app: AppHandle, place_id: u64) {
 #[tauri::command]
 pub async fn save_settings(app: AppHandle, settings: Settings) -> SavedSettings {
     let saved = launcher(&app).save_settings(settings).await;
-    follow_theme(app).await;
+    dress_again(app).await;
     saved
 }
 
@@ -300,4 +327,35 @@ pub async fn details(app: AppHandle, user_id: u64) -> Option<Details> {
         Some(Details { pid, window })
     };
     spawn_blocking(look).await.ok()?
+}
+
+// These fail only if the window is gone.
+
+#[tauri::command]
+pub async fn minimize(window: WebviewWindow) {
+    let _ = window.minimize();
+}
+
+#[tauri::command]
+pub async fn toggle_maximize(window: WebviewWindow) {
+    let _ = match window.is_maximized() {
+        Ok(true) => window.unmaximize(),
+        _ => window.maximize(),
+    };
+}
+
+/// Gives the same `CloseRequested` as when Windows closes the window.
+#[tauri::command]
+pub async fn close_window(window: WebviewWindow) {
+    let _ = window.close();
+}
+
+#[tauri::command]
+pub async fn start_dragging(window: WebviewWindow) {
+    let _ = window.start_dragging();
+}
+
+#[tauri::command]
+pub async fn open_transparency_settings() {
+    window::open_transparency_settings();
 }

@@ -43,6 +43,8 @@ pub trait Computer: Send + Sync + 'static {
     fn autostart(&self) -> bool;
     /// False if it didn't work.
     fn set_autostart(&self, on: bool) -> bool;
+    /// Whether "Transparency effects" is on.
+    fn windows_transparency(&self) -> bool;
 }
 
 pub struct Launcher<S, C> {
@@ -106,6 +108,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
                 revision,
                 autostart: this.computer.autostart(),
                 fishstrap_installed: this.computer.fishstrap_installed(),
+                windows_transparency: this.computer.windows_transparency(),
                 lock: *this.computer.lock().borrow(),
                 running,
             }
@@ -780,6 +783,7 @@ mod tests {
         panics: AtomicBool,
         lock: watch::Sender<LockState>,
         autostart: AtomicBool,
+        transparency: AtomicBool,
         works: bool,
     }
 
@@ -802,6 +806,10 @@ mod tests {
                 self.autostart.store(on, Ordering::SeqCst);
             }
             self.works
+        }
+
+        fn windows_transparency(&self) -> bool {
+            self.transparency.load(Ordering::SeqCst)
         }
     }
 
@@ -845,6 +853,7 @@ mod tests {
                 panics: AtomicBool::new(false),
                 lock: watch::Sender::new(LockState::Held),
                 autostart: AtomicBool::new(false),
+                transparency: AtomicBool::new(false),
                 works: true,
             };
             let roblox = FakeRoblox::default();
@@ -1208,6 +1217,7 @@ mod tests {
                 panics: AtomicBool::new(false),
                 lock: watch::Sender::new(LockState::Held),
                 autostart: AtomicBool::new(false),
+                transparency: AtomicBool::new(false),
                 works: true,
             },
             Requests::default(),
@@ -1665,6 +1675,14 @@ mod tests {
         test.launcher.check_again();
         sleep(Duration::from_millis(500)).await;
         assert!(locked(&sent).last().unwrap().1.autostart);
+
+        let switch = &test.launcher.computer.transparency;
+        for on in [true, false] {
+            switch.store(on, Ordering::SeqCst);
+            test.launcher.check_again();
+            sleep(Duration::from_millis(500)).await;
+            assert_eq!(locked(&sent).last().unwrap().1.windows_transparency, on);
+        }
     }
 
     #[tokio::test(start_paused = true)]

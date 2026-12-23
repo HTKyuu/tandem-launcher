@@ -70,6 +70,7 @@ beforeEach(async () => {
     },
     autostart: false,
     fishstrapInstalled: true,
+    windowsTransparency: true,
     lock: "held",
     running: [],
   };

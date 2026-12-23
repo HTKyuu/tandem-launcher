@@ -18,6 +18,11 @@ const COMMANDS: &[&str] = &[
     "set_hidden",
     "load",
     "details",
+    "minimize",
+    "toggle_maximize",
+    "close_window",
+    "start_dragging",
+    "open_transparency_settings",
 ];
 
 fn main() {

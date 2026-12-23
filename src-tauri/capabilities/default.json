@@ -19,6 +19,11 @@
     "allow-rejoin",
     "allow-set-hidden",
     "allow-load",
-    "allow-details"
+    "allow-details",
+    "allow-minimize",
+    "allow-toggle-maximize",
+    "allow-close-window",
+    "allow-start-dragging",
+    "allow-open-transparency-settings"
   ]
 }

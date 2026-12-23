@@ -17,6 +17,9 @@
         "height": 580,
         "minWidth": 760,
         "minHeight": 480,
+        "transparent": true,
+        "decorations": false,
+        "shadow": true,
         "create": false,
         "visible": false
       }
