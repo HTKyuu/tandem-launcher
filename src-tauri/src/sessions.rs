@@ -211,6 +211,9 @@ struct Entry {
     /// Set until its new client is open.
     again: Option<Again>,
     tries: Tries,
+    /// Only while its client is closed to start again: what `running` would be
+    /// otherwise, in case the client doesn't close.
+    if_it_stays: Option<Running>,
 }
 
 /// What `watch_windows` knows about the windows of a client. A new client after
@@ -326,6 +329,9 @@ impl Entry {
             if self.running.place_id.is_none() {
                 self.running.phase = Phase::InApp;
             }
+        }
+        if let Some(running) = &mut self.if_it_stays {
+            running.clone_from(&self.running);
         }
     }
 
@@ -504,6 +510,8 @@ impl<S: Starter + 'static> Sessions<S> {
                     running.hidden = hidden;
                     if hidden {
                         entry.hidden_at = Instant::now();
+                    } else {
+                        entry.tries.person_looked = true;
                     }
                     (entry.window.visible, entry.window.told_at) = (None, None);
                 }
@@ -601,6 +609,7 @@ impl<S> Inner<S> {
                     hidden_at: Instant::now(),
                     again: None,
                     tries: Tries::default(),
+                    if_it_stays: None,
                 });
             }
         });

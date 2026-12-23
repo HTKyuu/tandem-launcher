@@ -58,8 +58,8 @@ const CONNECTION_ENDED: &str = "Time to disconnect replication data:";
 /// the computer this was made on had one, not even at a teleport. If a real kick
 /// turns out to write something else, this is the place for it.
 const REASON_CODES: [&str; 2] = [
-    "Sending disconnect with reason: ",
-    "Disconnect reason received: ",
+    "Sending disconnect with reason:",
+    "Disconnect reason received:",
 ];
 const REASON_SENTENCE: &str = "Client has been disconnected with reason:";
 /// One of these is in a sentence about idling, in English or German.
@@ -97,20 +97,26 @@ fn read_end(message: &str) -> Option<LogEvent> {
     if message.starts_with(CONNECTION_ENDED) {
         return Some(LogEvent::ConnectionEnded);
     }
-    if let Some(sentence) = message.strip_prefix(REASON_SENTENCE) {
-        return Some(LogEvent::Disconnected {
-            code: None,
-            reason: plain_reason(sentence),
-            for_idling: speaks_of_idling(sentence),
-        });
-    }
     let mut codes = REASON_CODES.iter();
-    let code = codes.find_map(|start| message.strip_prefix(start))?;
-    let digits = code.split(|c: char| !c.is_ascii_digit()).next()?;
+    let sentence = match codes.find_map(|start| message.strip_prefix(start)) {
+        Some(text) => {
+            let mut parts = text.trim_start().split(|c: char| !c.is_ascii_digit());
+            if let Some(code) = parts.next().and_then(|digits| digits.parse().ok()) {
+                return Some(LogEvent::Disconnected {
+                    code: Some(code),
+                    reason: None,
+                    for_idling: None,
+                });
+            }
+            // Words instead of a number.
+            text
+        }
+        None => message.strip_prefix(REASON_SENTENCE)?,
+    };
     Some(LogEvent::Disconnected {
-        code: digits.parse().ok(),
-        reason: None,
-        for_idling: None,
+        code: None,
+        reason: plain_reason(sentence),
+        for_idling: speaks_of_idling(sentence),
     })
 }
 
@@ -459,7 +465,11 @@ mod tests {
                 "Disconnect reason received: 278, bye",
                 disconnected(Some(278), None),
             ),
-            ("Disconnect reason received: Idle", disconnected(None, None)),
+            (
+                "Disconnect reason received: Idle",
+                disconnected(None, Some("Idle")),
+            ),
+            ("Disconnect reason received:", disconnected(None, None)),
             (&sentence, disconnected(None, Some(idle))),
             (
                 "Client has been disconnected with reason: ",
@@ -470,6 +480,19 @@ mod tests {
                 let line = format!("{START} [{tag}] {message}\r\n");
                 assert_eq!(read_line(&line), event, "{line}");
             }
+        }
+    }
+
+    #[test]
+    fn words_instead_of_a_number_are_a_sentence() {
+        for start in REASON_CODES {
+            let line = format!("{START} [FLog::Network] {start} Kicked by the game");
+            let expected = LogEvent::Disconnected {
+                code: None,
+                reason: Some("Kicked by the game".into()),
+                for_idling: Some(false),
+            };
+            assert_eq!(read_line(&line), Some(expected), "{line}");
         }
     }
 

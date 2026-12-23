@@ -651,6 +651,80 @@ async fn a_hidden_rejoin_that_leaves_before_it_joined_is_tried_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_shown_rejoin_that_leaves_before_it_joined_is_tried_again() {
+    let (sessions, fake, mut notices) = in_game(&[1], false).await;
+    sessions.set_rejoin(true);
+    idle_kick(&fake, 1).await;
+    for number in 1..=3 {
+        // 5 seconds until it counts, 10 of waiting, 1 to close and 3 to open.
+        sleep(20 * SECOND).await;
+        assert_eq!(starts_again(&fake, 1), three_tries()[..number]);
+        fake.say(1, LogEvent::Left).await;
+        sleep(4 * SECOND).await;
+        assert_eq!(one(&sessions).phase, Phase::Starting);
+    }
+    sleep(60 * MINUTE).await;
+
+    assert_eq!(starts_again(&fake, 1), three_tries());
+    assert_eq!(all(&mut notices), [Notice::RejoinFailed(1)]);
+    assert_eq!(one(&sessions).phase, Phase::Failed);
+    assert_eq!(one(&sessions).game_id, Some(server_of(1)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shown_rejoin_whose_window_is_closed_goes() {
+    let (sessions, fake, mut notices) = in_game(&[1], false).await;
+    sessions.set_rejoin(true);
+    idle_kick(&fake, 1).await;
+    sleep(10 * SECOND).await;
+
+    fake.say(1, LogEvent::Left).await;
+    sleep(4 * SECOND).await;
+    fake.end(1, Ok(())).await;
+    sleep(60 * MINUTE).await;
+
+    assert_eq!(sessions.running(), []);
+    assert_eq!(starts_again(&fake, 1).len(), 1);
+    assert_eq!(all(&mut notices), []);
+}
+
+/// Only who looked during this very try took over.
+#[tokio::test(start_paused = true)]
+async fn showing_it_counts_only_for_one_try() {
+    let (sessions, fake, _notices) = in_game(&[1], true).await;
+    sessions.set_rejoin(true);
+    idle_kick(&fake, 1).await;
+    sleep(10 * SECOND).await;
+    fake.say(1, LogEvent::Left).await;
+    // While the second one waits.
+    sleep(SECOND).await;
+    sessions.set_hidden(&[1], false);
+    sleep(20 * SECOND).await;
+    assert_eq!(starts_again(&fake, 1).len(), 2);
+
+    fake.say(1, LogEvent::Left).await;
+    sleep(20 * SECOND).await;
+
+    assert_eq!(starts_again(&fake, 1).len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_that_was_only_looked_at_is_tried_again() {
+    let (sessions, fake, _notices) = in_game(&[1], true).await;
+    sessions.set_rejoin(true);
+    idle_kick(&fake, 1).await;
+    sleep(10 * SECOND).await;
+    sessions.set_hidden(&[1], false);
+    sleep(SECOND).await;
+    sessions.set_hidden(&[1], true);
+
+    fake.say(1, LogEvent::Left).await;
+    sleep(20 * SECOND).await;
+
+    assert_eq!(starts_again(&fake, 1).len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_rejoin_the_person_leaves_stays_alone() {
     let (sessions, fake, mut notices) = in_game(&[1], true).await;
     sessions.set_rejoin(true);
@@ -704,6 +778,83 @@ async fn one_that_does_not_close_holds_up_nobody() {
     sessions.close(1).await;
     sleep(SECOND).await;
     assert_eq!(users(&sessions), [2, 3]);
+}
+
+/// What its log says while it doesn't close.
+#[tokio::test(start_paused = true)]
+async fn one_that_does_not_close_shows_what_is_true_then() {
+    let on_the_way = joining(&server_of(5), OTHER_PLACE);
+    let teleport = [
+        LogEvent::ClientDisconnect,
+        LogEvent::ConnectionEnded,
+        on_the_way.clone(),
+        LogEvent::Joined,
+        LogEvent::ClientDisconnect,
+    ];
+    let lost = [LogEvent::ClientDisconnect, LogEvent::ConnectionEnded];
+    let old = (Some(PLACE), Some(server_of(1)));
+    let new = (Some(OTHER_PLACE), Some(server_of(5)));
+    for (events, phase, (place_id, game_id)) in [
+        (&teleport[..], Phase::InGame, new.clone()),
+        (&[on_the_way][..], Phase::Failed, new),
+        // Closing it did that, though Roblox kicks for idling at this time.
+        (&lost[..], Phase::Disconnected, old),
+    ] {
+        let (sessions, fake, mut notices) = in_game(&[1, 2], true).await;
+        sleep(20 * MINUTE).await;
+        fake.state().stuck.insert(1);
+        rejoin(&sessions, &[1], SAME_SERVER);
+        sleep(SECOND).await;
+        for event in events {
+            fake.say(1, event.clone()).await;
+        }
+        assert_eq!(one_of(&sessions, 1).phase, Phase::Starting);
+        sleep(2 * MINUTE).await;
+
+        let running = one_of(&sessions, 1);
+        assert_eq!(running.phase, phase);
+        assert_eq!((running.place_id, running.game_id), (place_id, game_id));
+        assert!(running.hidden);
+        assert_eq!(all(&mut notices), []);
+
+        // It can be tried again, and closed.
+        fake.state().stuck.clear();
+        rejoin(&sessions, &[1], ANY_SERVER);
+        sleep(2 * SECOND + OPENING).await;
+        assert_eq!(starts_again(&fake, 1), [(place_id, None)]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_that_updates_while_it_is_closed_starts() {
+    let (sessions, fake, _notices) = in_game(&[1], true).await;
+    fake.state().stuck.insert(1);
+    rejoin(&sessions, &[1], SAME_SERVER);
+    sleep(SECOND).await;
+    fake.update(1, true).await;
+    sleep(20 * SECOND).await;
+
+    assert_eq!(one(&sessions).phase, Phase::Starting);
+    assert_eq!(one(&sessions).game_id, None);
+}
+
+/// The limit of its join runs out just while it doesn't close.
+#[tokio::test(start_paused = true)]
+async fn a_join_that_fails_while_it_does_not_close_is_noted() {
+    let everyone = [2, 3, 4, 5, 1];
+    let (sessions, fake, _notices) = in_game(&everyone, true).await;
+    fake.state().stuck.extend(everyone);
+    // The others take 15 seconds each, and 1 begins to join while it waits.
+    rejoin(&sessions, &everyone, SAME_SERVER);
+    sleep(SECOND).await;
+    fake.say(1, joining(&server_of(6), PLACE)).await;
+    sleep(50 * SECOND).await;
+    assert_eq!(one_of(&sessions, 1).phase, Phase::Joining);
+
+    sleep(MINUTE).await;
+
+    assert_eq!(one_of(&sessions, 1).phase, Phase::Failed);
+    assert_eq!(one_of(&sessions, 1).game_id, Some(server_of(6)));
 }
 
 fn one_of(sessions: &Sessions<Fake>, user_id: u64) -> Running {

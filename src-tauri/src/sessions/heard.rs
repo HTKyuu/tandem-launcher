@@ -11,6 +11,8 @@ use crate::log_reader::LogEvent;
 /// How long an account has to begin to join once its Roblox is open, and then
 /// to arrive.
 pub(super) const JOIN_WITHIN: Duration = Duration::from_secs(60);
+/// How long a client is still open if its person closed the window.
+const CLOSES_WITHIN: Duration = Duration::from_secs(5);
 /// How long the lines about one move to another server can be apart. All that
 /// were seen came within a second.
 const MOVES_WITHIN: Duration = Duration::from_secs(5);
@@ -60,18 +62,16 @@ impl Heard {
 
     /// Scripts in a game could perhaps fake lines, so this only decides what is
     /// shown, which server others join and whether the account joins again. What
-    /// comes while the launcher closes the client only counts if it stays open.
+    /// comes while the launcher closes the client goes to `Entry::if_it_stays`.
     pub fn hear(&mut self, entry: &mut Entry, event: LogEvent) {
-        if entry.closing {
-            if let LogEvent::Left | LogEvent::ClientDisconnect | LogEvent::ConnectionEnded = event {
-                entry.left_while_closing();
-            }
+        let closing = entry.closing;
+        if closing && entry.if_it_stays.is_none() {
             return;
         }
-        // If its log says that it left. Nobody can do that by hand while it is
-        // hidden.
-        let could_not_join = entry.running.hidden && entry.did_not_get_in();
-        let running = &mut entry.running;
+        // If its log says that it left. Then Roblox went back to its home page.
+        let person_has_it = entry.tries.person_looked && !entry.running.hidden;
+        let could_not_join = !closing && entry.did_not_get_in() && !person_has_it;
+        let running = entry.if_it_stays.as_mut().unwrap_or(&mut entry.running);
         match event {
             LogEvent::Joining { game_id, place_id } => {
                 self.on_the_way();
@@ -84,8 +84,10 @@ impl Heard {
             LogEvent::Joined => {
                 (self.join_until, self.lost) = (None, None);
                 entry.window.joined_at = Some(Instant::now());
-                // It got in without another try.
-                entry.again = entry.again.filter(|again| !again.by_itself);
+                if !closing {
+                    // It got in without another try.
+                    entry.again = entry.again.filter(|again| !again.by_itself);
+                }
                 running.phase = Phase::InGame;
                 running.reason = None;
                 running.game_id = None;
@@ -105,7 +107,21 @@ impl Heard {
             LogEvent::Left if self.lost.is_some() => {}
             LogEvent::Left if matches!(running.phase, Phase::Kicked | Phase::Disconnected) => {}
             LogEvent::Left if could_not_join => {
-                self.join_until = Some(Instant::now());
+                // Nobody can close a hidden window by hand. A visible one may just
+                // be closing, and then its client ends before that.
+                let wait = if running.hidden {
+                    Duration::ZERO
+                } else {
+                    CLOSES_WITHIN
+                };
+                self.join_until = Some(Instant::now() + wait);
+            }
+            LogEvent::Left if closing => {
+                // Because the launcher closes it, so its server is still wanted.
+                if matches!(running.phase, Phase::InGame | Phase::Joining) {
+                    (self.server, self.join_until) = (None, None);
+                    running.phase = Phase::Disconnected;
+                }
             }
             LogEvent::Left => {
                 self.join_until = None;
@@ -149,7 +165,7 @@ impl Heard {
     /// Several lines tell about the same end. None if it is about a server that it
     /// left already.
     fn lose(&mut self, entry: &Entry) -> Option<&mut Lost> {
-        if entry.running.phase != Phase::InGame {
+        if entry.if_it_stays.as_ref().unwrap_or(&entry.running).phase != Phase::InGame {
             return None;
         }
         self.server = None;
@@ -158,7 +174,7 @@ impl Heard {
             code: None,
             reason: None,
             for_idling: None,
-            in_idle_time: is_idle_time(entry),
+            in_idle_time: !entry.closing && is_idle_time(entry),
         }))
     }
 
@@ -166,14 +182,12 @@ impl Heard {
     pub fn time_is_up(&mut self, entry: &mut Entry) {
         let lost = self.lost.take();
         self.join_until = None;
-        if entry.closing {
-            if lost.is_some() {
-                entry.left_while_closing();
-            }
+        if entry.closing && entry.if_it_stays.is_none() {
             return;
         }
+        let running = entry.if_it_stays.as_mut().unwrap_or(&mut entry.running);
         let Some(lost) = lost else {
-            entry.running.phase = Phase::Failed;
+            running.phase = Phase::Failed;
             return;
         };
         // The code tells most surely, then the sentence, and the time only without
@@ -182,12 +196,12 @@ impl Heard {
             Some(code) => code == IDLE_CODE,
             None => lost.for_idling.unwrap_or(lost.in_idle_time),
         };
-        entry.running.phase = if is_idle {
+        running.phase = if is_idle {
             Phase::Kicked
         } else {
             Phase::Disconnected
         };
-        entry.running.reason = lost.reason;
+        running.reason = lost.reason;
     }
 }
 

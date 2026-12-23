@@ -29,8 +29,6 @@ pub(super) struct Again {
     same_server: bool,
     /// The person didn't ask for it.
     pub(super) by_itself: bool,
-    /// While it is being closed its log said that it is out of the game.
-    left_game: bool,
 }
 
 /// The rejoins by itself since the account last stayed in a game.
@@ -39,6 +37,8 @@ pub(super) struct Tries {
     count: u32,
     /// Where it was kicked.
     server: Option<String>,
+    /// The person chose "Show window" during the last one.
+    pub(super) person_looked: bool,
 }
 
 enum Next {
@@ -53,7 +53,6 @@ struct Turn {
     to: Target,
     /// Its client, which has to be closed first.
     handle: Option<u64>,
-    before: Running,
 }
 
 impl Entry {
@@ -79,12 +78,6 @@ impl Entry {
         self.again = self.again.filter(|again| !again.by_itself);
     }
 
-    pub(super) fn left_while_closing(&mut self) {
-        if let Some(again) = &mut self.again {
-            again.left_game = true;
-        }
-    }
-
     /// It was opened by itself, and never got into the game.
     pub(super) fn did_not_get_in(&self) -> bool {
         self.tries.count > 0 && self.window.joined_at.is_none()
@@ -94,6 +87,7 @@ impl Entry {
         self.handle = None;
         self.closing = false;
         self.updating = false;
+        self.if_it_stays = None;
         self.window = Window::default();
     }
 
@@ -158,7 +152,6 @@ impl Entry {
         self.again = Some(Again {
             same_server: is_first,
             by_itself: true,
-            left_game: false,
         });
         let wait = if is_first {
             Duration::ZERO
@@ -185,7 +178,6 @@ impl<S: Starter + 'static> Sessions<S> {
                     entry.again = Some(Again {
                         same_server,
                         by_itself: false,
-                        left_game: false,
                     });
                     wanted.push(entry.run);
                 }
@@ -295,8 +287,7 @@ impl<S: Starter + 'static> Inner<S> {
                 self.starter.close(handle).await;
                 self.client_gone(run).await;
             };
-            if timeout(CLOSE_WITHIN, close).await.is_err() && self.has_client(run) {
-                self.stays_open(run, turn.before, notices);
+            if timeout(CLOSE_WITHIN, close).await.is_err() && self.stays_open(run, notices) {
                 return;
             }
             if self.quits() {
@@ -347,7 +338,6 @@ impl<S: Starter + 'static> Inner<S> {
             let Again {
                 same_server,
                 by_itself,
-                ..
             } = entry.again?;
             if self.quits() || by_itself && !self.rejoins() {
                 entry.again = None;
@@ -356,8 +346,9 @@ impl<S: Starter + 'static> Inner<S> {
             if by_itself {
                 entry.know_server();
             }
-            let before = entry.running.clone();
+            entry.tries.person_looked = false;
             entry.closing = entry.handle.is_some();
+            entry.if_it_stays = entry.closing.then(|| entry.running.clone());
             entry.sent_to = None;
             let running = &mut entry.running;
             running.phase = Phase::Starting;
@@ -371,46 +362,41 @@ impl<S: Starter + 'static> Inner<S> {
                     game_id: running.game_id.take().filter(|_| same_server),
                 },
                 handle: entry.handle,
-                before,
             })
         })
     }
 
-    /// The account's client didn't close, so everything is as it was `before`.
-    fn stays_open(&self, run: u64, before: Running, notices: &Notices) {
-        let user_id = self.change(|entries| {
-            let entry = entries.iter_mut().find(|entry| entry.run == run)?;
-            // None if the person closed it meanwhile.
-            let again = entry.again.take()?;
-            entry.closing = false;
-            entry.tries = Tries::default();
-            let left_game = again.left_game && before.phase == Phase::InGame;
-            entry.running = Running {
-                phase: if left_game {
-                    Phase::Disconnected
-                } else {
-                    before.phase
-                },
-                hidden: entry.running.hidden,
-                ..before
+    /// The account's client didn't close in time, so the account goes on with it.
+    /// False if it is gone after all.
+    fn stays_open(&self, run: u64, notices: &Notices) -> bool {
+        self.change(|entries| {
+            let entry = entries.iter_mut().find(|entry| entry.run == run);
+            let Some(entry) = entry.filter(|entry| entry.handle.is_some()) else {
+                return false;
             };
-            Some(entry.running.user_id)
-        });
-        if let Some(user_id) = user_id {
-            let _ = notices.send(Notice::NotClosed(user_id));
-        }
-    }
-
-    fn has_client(&self, run: u64) -> bool {
-        let entries = self.entries();
-        let entry = entries.iter().find(|entry| entry.run == run);
-        entry.is_some_and(|entry| entry.handle.is_some())
+            // Otherwise the person closed it meanwhile.
+            if entry.again.take().is_some() {
+                entry.closing = false;
+                entry.tries = Tries::default();
+                if let Some(running) = entry.if_it_stays.take() {
+                    let hidden = entry.running.hidden;
+                    entry.running = Running { hidden, ..running };
+                }
+                let _ = notices.send(Notice::NotClosed(entry.running.user_id));
+            }
+            true
+        })
     }
 
     /// Returns once `follow` has noted that the account's client is gone.
     async fn client_gone(&self, run: u64) {
+        let has_client = || {
+            let entries = self.entries();
+            let entry = entries.iter().find(|entry| entry.run == run);
+            entry.is_some_and(|entry| entry.handle.is_some())
+        };
         let mut changes = self.changes.subscribe();
         // Can't fail, the sender is in `self`.
-        let _ = changes.wait_for(|_| !self.has_client(run)).await;
+        let _ = changes.wait_for(|_| !has_client()).await;
     }
 }
