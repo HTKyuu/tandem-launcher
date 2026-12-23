@@ -21,8 +21,9 @@ export function playersLabel(selected: Account[]): string {
   return selected.length === 1 ? selected[0].displayName : `${selected.length} players selected`;
 }
 
-/** Players, game, place ID and Play. Empty until the first state. */
-export function playBar() {
+/** Players, game, place ID and Play. Empty until the first state. Calls `played`
+ * after every start that Rust accepted. */
+export function playBar(played = () => {}) {
   let state: Snapshot | null = null;
   let settings: Settings | null = null;
   let loginIsOpen = false;
@@ -139,6 +140,7 @@ export function playBar() {
       const accepted = await play(selected().map((account) => account.userId), placeText);
       // A notice says why.
       if (!accepted && document.activeElement === playButton) field.focus();
+      if (accepted) played();
     } catch (error) {
       console.error(error);
     } finally {

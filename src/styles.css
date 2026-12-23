@@ -42,7 +42,8 @@
 
 /* Basics */
 * { box-sizing: border-box; margin: 0; }
-html { background: var(--bg); }
+/* The scrollbar of Windows is white in Silver. */
+html { background: var(--bg); scrollbar-color: var(--mute) transparent; }
 body {
   height: 100vh;
   overflow: hidden;
@@ -134,6 +135,61 @@ ul { list-style: none; padding: 0; }
 main { grid-area: main; min-width: 0; min-height: 0; }
 .page { height: 100%; overflow: auto; padding: 4px 18px 14px 12px; scrollbar-width: thin; }
 .page[hidden] { display: none; }
+
+/* Home: a card for each server, with a row for each account */
+h2, h3 { font-size: 14px; font-weight: 600; }
+.hd { display: flex; align-items: center; justify-content: space-between; min-height: 30px; }
+.srv { margin-top: 8px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; }
+.srv .h { display: flex; align-items: center; gap: 4px; }
+.srv .h div { flex: 1; min-width: 0; }
+.srv .h p { color: var(--mute); }
+.mem { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-top: 10px; }
+.m {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 5px 6px 8px;
+  border-radius: 9px;
+  background: var(--soft);
+}
+.m .name { flex: 1; font-weight: 500; }
+.m small { flex: none; color: var(--mute); }
+.m .x { margin-left: -1px; }
+.m[data-closing] { color: var(--mute); }
+.m[data-closing] .av img { opacity: 0.5; }
+@media (max-width: 800px) {
+  .mem { grid-template-columns: minmax(0, 1fr); }
+}
+.cp {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 28px;
+  padding: 0 7px;
+  border-radius: 6px;
+}
+.cp:hover { background: var(--hover); }
+.cp[aria-disabled="true"] { background: none; color: var(--mute); cursor: default; transform: none; }
+/* Both icons lie on top of each other, and one of them can be seen. */
+.sw { display: grid; }
+.sw .i {
+  grid-area: 1 / 1;
+  transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out), filter 160ms var(--ease-out);
+}
+.sw .i:last-child, .cp[data-done] .sw .i:first-child { opacity: 0; transform: scale(0.8); filter: blur(2px); }
+.cp[data-done] .sw .i:last-child { opacity: 1; transform: none; filter: none; }
+.cp[data-instant] .sw .i { transition: none; }
+.empty { padding: 44px 0; text-align: center; color: var(--mute); }
+.empty[hidden] { display: none; }
+.empty b { color: var(--fg); font-weight: 500; font-size: 14px; }
+
+/* Cards and rows come and go. home.ts says which ones are new. */
+.item { transition: opacity 200ms var(--ease-out), transform 200ms var(--ease-out); }
+@starting-style {
+  .item[data-new] { opacity: 0; transform: translateY(8px); }
+}
+.item[data-out] { opacity: 0; transform: scale(0.98); transition-duration: 130ms; }
 
 /* Play bar */
 .dock { grid-area: dock; min-width: 0; margin: 0 12px 12px; padding: 12px; border-radius: 12px; background: var(--soft); }
@@ -332,14 +388,16 @@ main { grid-area: main; min-width: 0; min-height: 0; }
   color: var(--mute);
 }
 .x:hover { background: var(--hover); color: var(--fg); }
+.x[aria-disabled="true"] { background: none; color: var(--mute); opacity: 0.5; cursor: default; transform: none; }
 
 /* Only fades. After everything else, so nothing above overrides it. */
 @media (prefers-reduced-motion: reduce) {
   button, button:active { transition: none; transform: none; }
   .fold { transition-property: opacity; }
   .fd .i { transition: none; }
-  .pop, .pop[data-open], .notice, .notice[data-out] { transform: none; }
+  .pop, .pop[data-open], .notice, .notice[data-out], .item[data-out] { transform: none; }
+  .cp .sw .i { transform: none; filter: none; }
   @starting-style {
-    .notice { transform: none; }
+    .notice, .item[data-new] { transform: none; }
   }
 }

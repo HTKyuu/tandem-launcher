@@ -67,8 +67,8 @@ afterEach(() => {
 });
 
 /** The bar in a page, and what a person sees and does there. */
-function mounted(change: Change = {}) {
-  const bar = playbar.playBar();
+function mounted(change: Change = {}, played?: () => void) {
+  const bar = playbar.playBar(played);
   document.body.replaceChildren(bar.element);
   /** A state from Rust. */
   const send = (change: Change = {}) => {
@@ -420,6 +420,19 @@ test("a text that Rust refuses stays and gets the focus", async () => {
   bar.playButton.click();
   await settled();
   expect(document.activeElement).toBe(bar.playButton);
+});
+
+test("only an accepted play is passed on", async () => {
+  const played = vi.fn();
+  const bar = mounted({}, played);
+  vi.mocked(api.play).mockResolvedValueOnce(false);
+  bar.playButton.click();
+  await settled();
+  expect(played).not.toHaveBeenCalled();
+  bar.playButton.click();
+  expect(played).not.toHaveBeenCalled();
+  await settled();
+  expect(played).toHaveBeenCalledOnce();
 });
 
 test("a refused text doesn't take the focus from something else", async () => {

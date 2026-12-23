@@ -1,6 +1,7 @@
 import { accountMenu } from "./account-menu";
 import { takeSettings, watchSettings } from "./current-settings";
 import { h } from "./dom";
+import { homePage } from "./home";
 import { icon } from "./icons";
 import { notices, showNotice } from "./notices";
 import { playBar } from "./playbar";
@@ -11,9 +12,11 @@ import { showTheme, startTheme } from "./theme";
 startTheme();
 watchSettings(({ theme, style }) => showTheme(theme, style));
 
-const { nav, panels } = tabs();
+const home = homePage();
+const { nav, panels, open } = tabs((tab) => home.setVisible(tab === "home"));
+panels.home.append(home.element);
 const accounts = accountMenu();
-const bar = playBar();
+const bar = playBar(() => open("home"));
 
 document.body.append(
   h("header", { class: "top" }, h("h1", {}, icon("logo"), "Tandem Launcher"), accounts.element),
@@ -27,6 +30,7 @@ function show(state: Snapshot): void {
   takeSettings(state.settings);
   accounts.show(state.accounts);
   bar.show(state);
+  home.show(state);
 }
 
 async function start(): Promise<void> {

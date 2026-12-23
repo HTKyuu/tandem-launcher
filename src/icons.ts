@@ -7,6 +7,8 @@ const paths = {
   settings: "M4 7h9M17 7h3M4 17h3M11 17h9" + circle(15, 7, 2) + circle(9, 17, 2),
   person: circle(12, 8.5, 3.5) + "M5 20q0-5 7-5t7 5",
   plus: "M12 5v14M5 12h14",
+  copy: "M11 9h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-7a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2zM15 9V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h3",
+  check: "m5 12.5 4.5 4.5L19 7.5",
   x: "M7 7l10 10M17 7 7 17",
   up: "m6 15 6-6 6 6",
   /** Filled, see styles.css. */

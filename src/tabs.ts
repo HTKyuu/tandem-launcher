@@ -7,8 +7,9 @@ export type Tab = keyof typeof labels;
 
 const all = Object.keys(labels) as Tab[];
 
-/** The tabs on the left and the empty page of each of them. */
-export function tabs() {
+/** The tabs on the left and the empty page of each of them. Calls `opened` with
+ * the open tab, now and whenever one is opened. */
+export function tabs(opened = (_tab: Tab) => {}) {
   const page = (tab: Tab) => {
     const props = { id: `page-${tab}`, role: "tabpanel", "aria-labelledby": `tab-${tab}` };
     return h("section", { class: "page", ...props });
@@ -41,6 +42,7 @@ export function tabs() {
       buttons[i].tabIndex = isOpen ? 0 : -1;
       panels[other].hidden = !isOpen;
     });
+    opened(tab);
   }
 
   function onkeydown(event: KeyboardEvent): void {

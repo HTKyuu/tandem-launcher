@@ -26,6 +26,13 @@ test("starts at home and a click changes the tab", () => {
   expect(selected()).toBe("Settings");
 });
 
+test("whoever asks is told which tab is open", () => {
+  const told: string[] = [];
+  const { open } = tabs((tab) => told.push(tab));
+  open("games");
+  expect(told).toEqual(["home", "games"]);
+});
+
 test("arrow keys go around, Home and End to the ends", () => {
   const { buttons, selected, press } = mounted();
   buttons[0].focus();
