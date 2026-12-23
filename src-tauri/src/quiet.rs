@@ -1,7 +1,8 @@
 //! Hides Roblox clients so that they need less of the computer.
 //!
 //! Uses only what Windows offers for every program: showing and hiding its
-//! windows, its priority and its memory limits. Never looks inside a client.
+//! windows, its priority and freeing memory it isn't using. Never looks inside
+//! a client.
 
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -134,7 +135,8 @@ impl Client {
     }
 }
 
-/// Puts every hidden Roblox window back on the taskbar, for after a crash.
+/// Puts every hidden Roblox window back on the taskbar and gives every client
+/// full power, for after a crash.
 pub fn show_leftovers() {
     show_leftovers_of(ROBLOX);
 }
@@ -145,14 +147,12 @@ fn show_leftovers_of(name: &str) {
         .into_iter()
         .filter_map(|pid| Client::open_program(pid, name))
     {
-        let mut hidden = windows_of(client.0.pid);
-        hidden.retain(|&window| is_hidden_by_us(window));
-        if hidden.is_empty() {
-            continue;
-        }
+        // Also one without a hidden window: it may have opened it after `hide`.
         client.full_power();
-        for window in hidden {
-            show_window(window, SW_SHOWMINNOACTIVE);
+        for window in windows_of(client.0.pid) {
+            if is_hidden_by_us(window) {
+                show_window(window, SW_SHOWMINNOACTIVE);
+            }
         }
     }
 }
@@ -212,7 +212,7 @@ unsafe extern "system" fn add_window(window: HWND, search: LPARAM) -> BOOL {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
     use std::{env, fs, thread};
@@ -367,10 +367,7 @@ mod tests {
 
     /// The file name of this program and so of every `Helper`.
     fn own_name() -> String {
-        file_name(&env::current_exe().unwrap())
-    }
-
-    fn file_name(path: &Path) -> String {
+        let path = env::current_exe().unwrap();
         path.file_name().unwrap().to_str().unwrap().to_string()
     }
 
@@ -573,6 +570,7 @@ mod tests {
         let untouched = other.client();
         assert_eq!(other.main(), SHOWN);
         assert_eq!(slowed(&untouched), (false, false));
+        // Can also fail if Windows itself frees memory because RAM is short.
         assert!(untouched.in_ram().unwrap() > BALLAST);
     }
 
@@ -595,6 +593,8 @@ mod tests {
     fn trimming_keeps_small_clients_alone() {
         let helper = Helper::start("normal");
         let client = helper.client();
+        // This and the next check can also fail if Windows itself frees memory
+        // because RAM is short.
         assert!(client.in_ram().unwrap() > BALLAST);
 
         client.trim(10 * BALLAST);
@@ -623,37 +623,61 @@ mod tests {
         client.hide();
         client.bring_back();
         thread::sleep(SETTLED);
-        assert_eq!(helper.main(), SHOWN);
+        soon(|| helper.main(), SHOWN);
         assert_eq!(slowed(&client), (false, false));
 
         client.hide();
         client.bring_back();
         client.hide();
         thread::sleep(SETTLED);
-        assert_eq!(helper.main(), HIDDEN);
+        soon(|| helper.main(), HIDDEN);
+    }
+
+    /// This program under another name, so that the helpers of other tests
+    /// aren't leftovers.
+    fn copy_as(dir: &Path, name: &str) -> PathBuf {
+        let program = dir.join(name);
+        fs::copy(env::current_exe().unwrap(), &program).unwrap();
+        program
+    }
+
+    #[test]
+    fn leftovers_with_an_open_window_get_full_power_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "tandem-test-slowed.exe";
+        let helper = Helper::start_from(&copy_as(dir.path(), name), "normal");
+        let client = Client::open_program(helper.pid(), name).unwrap();
+        // As if it opened its window after `hide`.
+        client.set_priority(IDLE_PRIORITY_CLASS);
+        client.set_efficiency_mode(true);
+        assert_eq!(slowed(&client), (true, true));
+
+        show_leftovers_of(name);
+
+        assert_eq!(slowed(&client), (false, false));
+        thread::sleep(SETTLED);
+        assert_eq!(helper.main(), SHOWN);
     }
 
     #[test]
     fn leftovers_are_back_on_the_taskbar() {
-        // Its own name, so that the helpers of other tests aren't leftovers.
         let dir = tempfile::tempdir().unwrap();
-        let program = dir.path().join("tandem-test-leftover.exe");
-        fs::copy(env::current_exe().unwrap(), &program).unwrap();
-        let name = file_name(&program);
+        let name = "tandem-test-leftover.exe";
+        let program = copy_as(dir.path(), name);
         let helper = Helper::start_from(&program, "normal");
         let open = Helper::start_from(&program, "normal");
         // Dropped right away, as after a crash.
-        Client::open_program(helper.pid(), &name).unwrap().hide();
+        Client::open_program(helper.pid(), name).unwrap().hide();
         soon(|| helper.main(), HIDDEN);
 
-        show_leftovers_of(&name);
+        show_leftovers_of(name);
 
         let on_the_taskbar = State {
             visible: true,
             ..HIDDEN
         };
         soon(|| helper.main(), on_the_taskbar);
-        let client = Client::open_program(helper.pid(), &name).unwrap();
+        let client = Client::open_program(helper.pid(), name).unwrap();
         assert_eq!(slowed(&client), (false, false));
         assert_eq!(state(helper.window(TITLED_HELPER)), NEVER_SHOWN);
         thread::sleep(SETTLED);
