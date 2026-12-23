@@ -52,7 +52,7 @@ function accountRow(account: Account | undefined, index: number, starting: boole
   }
   const notes = [
     account.needsLogin ? "has to log in again, use Add account" : "",
-    account.open ? "Roblox is open" : "",
+    account.open ? "Roblox is running" : "",
   ].filter(Boolean);
   // The name comes from Roblox, so it is only ever set as text.
   text.textContent = [`${letter}: ${account.displayName}`, ...notes].join(" – ");

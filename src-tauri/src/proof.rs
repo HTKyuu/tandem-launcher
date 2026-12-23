@@ -29,6 +29,8 @@ use crate::web::{Web, WebError};
 const EVENT_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/proof/events.txt");
 /// How long A has, once its Roblox is open, until its game id is known.
 const GAME_ID_WITHIN: Duration = Duration::from_secs(60);
+const SAVE_TRIES: usize = 5;
+const SAVE_PAUSE: Duration = Duration::from_millis(300);
 const REPORT_EVERY: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +67,15 @@ enum Goal {
     Server(usize),
 }
 
+/// How opening Roblox for an account went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Opened {
+    At(Instant),
+    No,
+    /// Its start took too long, but it may still appear.
+    MaybeLater,
+}
+
 /// Something that happened. It has no room for text, so no name, id, ticket or
 /// link can get into the event file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +104,7 @@ enum Event {
     NoLog(Who),
     NoGameId,
     ANotRunning,
+    AMayOpenLater,
     Joining {
         who: Who,
         server: usize,
@@ -102,8 +114,8 @@ enum Event {
     UserMatches(Who, bool),
     SameServer(bool),
     Left(Who, LeftHow),
-    OpenFor(Who, Duration, bool),
-    Closed(Who, Duration),
+    StillRunning(Who, bool, Duration),
+    Ended(Who, Duration),
     ClosingBoth,
 }
 
@@ -133,7 +145,7 @@ impl Event {
                 "Not started: that's not a place ID or game link.".into()
             }
             Event::StillOpen(who) => {
-                format!("Not started: the Roblox of {who:?} is still open. Close it first.")
+                format!("Not started: the Roblox of {who:?} is still running. Close it first.")
             }
             Event::Starting(who, Goal::NoGame) => format!("{who:?}: starting without a game."),
             Event::Starting(who, Goal::AnyServer) => {
@@ -161,7 +173,10 @@ impl Event {
                 format!("{who:?}: not started, Roblox isn't installed or can't be opened.")
             }
             Event::NotStarted(who, StartError::TimedOut) => {
-                format!("{who:?}: Roblox didn't open within 2 minutes.")
+                format!(
+                    "{who:?}: Roblox didn't open within 2 minutes. It may still open. Close it \
+                     completely, also in the tray next to the clock, before the next try."
+                )
             }
             Event::Stopped(who) => {
                 format!("{who:?}: not started, because you pressed Close both.")
@@ -174,6 +189,10 @@ impl Event {
                     .into()
             }
             Event::ANotRunning => "A isn't running, so there is no game ID for B.".into(),
+            Event::AMayOpenLater => {
+                "B: not started, because A's Roblox may still open and get mixed up with B's."
+                    .into()
+            }
             Event::Joining {
                 who,
                 server,
@@ -202,14 +221,16 @@ impl Event {
             Event::Left(who, LeftHow::Unclear) => {
                 format!("{who:?}: left the game or was disconnected.")
             }
-            Event::OpenFor(who, time, running) => format!(
-                "{who:?}: open for {}. Still there: {}.",
-                minutes(time),
-                yes_no(running)
+            Event::StillRunning(who, running, time) => format!(
+                "{who:?}: Roblox is still running: {}, for {} minutes.",
+                yes_no(running),
+                time.as_secs() / 60
             ),
-            Event::Closed(who, time) => {
-                format!("{who:?}: window closed after {}.", minutes(time))
-            }
+            Event::Ended(who, time) => format!(
+                "{who:?}: Roblox ended after {} min {} s.",
+                time.as_secs() / 60,
+                time.as_secs() % 60
+            ),
             Event::ClosingBoth => "Closing both.".into(),
         }
     }
@@ -227,10 +248,6 @@ fn web_error(error: WebError) -> String {
     }
 }
 
-fn minutes(time: Duration) -> String {
-    format!("{} min {} s", time.as_secs() / 60, time.as_secs() % 60)
-}
-
 /// What is known about both windows. The numbers of the servers are their
 /// places in `game_ids`, from 1.
 #[derive(Default)]
@@ -245,9 +262,18 @@ struct Slot {
     pid: Option<u32>,
     user_id: u64,
     place_id: Option<u64>,
-    /// The server it is in or on its way to.
+    /// The server it went to last, unless it was in there and left.
     server: Option<usize>,
-    in_game: bool,
+    stage: Stage,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Stage {
+    /// In no game. A join it was trying may have failed.
+    #[default]
+    Outside,
+    Joining,
+    InGame,
 }
 
 impl Windows {
@@ -272,7 +298,8 @@ impl Windows {
     }
 
     fn game_id(&self, who: Who) -> Option<String> {
-        let number = self.slot(who).server?;
+        let slot = self.slot(who);
+        let number = slot.server.filter(|_| slot.stage != Stage::Outside)?;
         self.game_ids.get(number - 1).cloned()
     }
 
@@ -283,32 +310,36 @@ impl Windows {
                 let server = self.number(&game_id);
                 let slot = self.slot_mut(who);
                 slot.server = Some(server);
-                slot.in_game = false;
+                slot.stage = Stage::Joining;
                 let right_place = slot.place_id.map(|chosen| chosen == place_id);
-                let mut events = vec![Event::Joining {
+                vec![Event::Joining {
                     who,
                     server,
                     right_place,
-                }];
-                if let Some(other) = self.slot(who.other()).server {
-                    events.push(Event::SameServer(server == other));
-                }
-                events
+                }]
             }
             LogEvent::Player { user_id } => {
                 vec![Event::UserMatches(who, user_id == self.slot(who).user_id)]
             }
             LogEvent::Joined => {
-                self.slot_mut(who).in_game = true;
-                vec![Event::Joined(who)]
+                self.slot_mut(who).stage = Stage::InGame;
+                let mut events = vec![Event::Joined(who)];
+                let (slot, other) = (self.slot(who), self.slot(who.other()));
+                if other.stage == Stage::InGame
+                    && let (Some(server), Some(other)) = (slot.server, other.server)
+                {
+                    events.push(Event::SameServer(server == other));
+                }
+                events
             }
             LogEvent::Left => {
                 let slot = self.slot_mut(who);
-                // Otherwise this is about the server before the current one.
-                if slot.in_game {
+                // While joining, this can also be a late line about the server
+                // before. Then `Joined` still comes and needs the new one.
+                if slot.stage == Stage::InGame {
                     slot.server = None;
-                    slot.in_game = false;
                 }
+                slot.stage = Stage::Outside;
                 vec![Event::Left(who, how)]
             }
         }
@@ -316,7 +347,7 @@ impl Windows {
 }
 
 /// Opens A, then B on A's server if its game id gets known in time.
-async fn start_in_order<F: Future<Output = Option<Instant>>>(
+async fn start_in_order<F: Future<Output = Opened>>(
     place_id: Option<u64>,
     mut windows: watch::Receiver<Windows>,
     open: impl Fn(Who, Target) -> F,
@@ -327,8 +358,12 @@ async fn start_in_order<F: Future<Output = Option<Instant>>>(
         game_id: None,
     };
     let opened = open(Who::A, target.clone()).await;
+    if opened == Opened::MaybeLater {
+        // B could be taken for A then, or get A's log.
+        return say(Event::AMayOpenLater);
+    }
     if place_id.is_some() {
-        if let Some(opened) = opened {
+        if let Opened::At(opened) = opened {
             let a_settled = |windows: &Windows| {
                 windows.game_id(Who::A).is_some() || windows.slot(Who::A).pid.is_none()
             };
@@ -478,22 +513,20 @@ impl Proof {
         None
     }
 
-    /// Starts Roblox for one account and follows its log. Returns when Roblox
-    /// was open, or None if it isn't.
-    async fn open(
-        self: Arc<Self>,
-        who: Who,
-        target: Target,
-        use_fishstrap: bool,
-    ) -> Option<Instant> {
-        let user_id = self.accounts().get(who as usize)?.user_id;
+    /// Starts Roblox for one account and follows its log.
+    async fn open(self: Arc<Self>, who: Who, target: Target, use_fishstrap: bool) -> Opened {
+        let Some(Account { user_id, .. }) = self.accounts().into_iter().nth(who as usize) else {
+            return Opened::No;
+        };
         if self.stopped(who) {
-            return None;
+            return Opened::No;
         }
         self.say(Event::Starting(who, self.goal(&target)));
-        let ticket = self.ticket(who, user_id).await?;
+        let Some(ticket) = self.ticket(who, user_id).await else {
+            return Opened::No;
+        };
         if self.stopped(who) {
-            return None;
+            return Opened::No;
         }
 
         let now = since_1970();
@@ -503,7 +536,10 @@ impl Proof {
             Ok(pid) => pid,
             Err(error) => {
                 self.say(Event::NotStarted(who, error));
-                return None;
+                return match error {
+                    StartError::NotInstalled => Opened::No,
+                    StartError::TimedOut => Opened::MaybeLater,
+                };
             }
         };
         let opened = Instant::now();
@@ -525,7 +561,7 @@ impl Proof {
             }
             None => self.say(Event::NoLog(who)),
         }
-        Some(opened)
+        Opened::At(opened)
     }
 
     fn stopped(&self, who: Who) -> bool {
@@ -559,7 +595,7 @@ impl Proof {
         // Before anything else, also if the call failed: the old login may no
         // longer work.
         if let Some(renewed) = &reply.new_session
-            && block_in_place(|| self.store.set_session(user_id, renewed)).is_err()
+            && !saved(|| block_in_place(|| self.store.set_session(user_id, renewed))).await
         {
             self.say(Event::RenewedLoginLost(who));
         }
@@ -642,7 +678,7 @@ impl Proof {
         }
     }
 
-    /// Reports how long the window is open, and its end.
+    /// Reports how long this Roblox is running, and its end.
     async fn watch_window(self: Arc<Self>, who: Who, pid: u32, opened: Instant) {
         let mut reports = interval_at(opened + REPORT_EVERY, REPORT_EVERY);
         let gone = gone(pid);
@@ -651,18 +687,39 @@ impl Proof {
             tokio::select! {
                 () = &mut gone => break,
                 _ = reports.tick() => {
-                    let running = processes::roblox_pids().contains(&pid);
-                    self.say(Event::OpenFor(who, opened.elapsed(), running));
+                    let running = !is_gone(pid, processes::roblox_pids).await;
+                    self.say(Event::StillRunning(who, running, opened.elapsed()));
                 }
             }
         }
         let time = opened.elapsed();
         // Time to read the end of the log, so that comes first in the events.
         sleep(Duration::from_secs(2)).await;
-        self.say(Event::Closed(who, time));
+        self.say(Event::Ended(who, time));
         self.windows
             .send_modify(|windows| *windows.slot_mut(who) = Slot::default());
     }
+}
+
+/// Tries to save a few times. False if it never worked.
+async fn saved(save: impl Fn() -> io::Result<()>) -> bool {
+    for _ in 1..SAVE_TRIES {
+        if save().is_ok() {
+            return true;
+        }
+        sleep(SAVE_PAUSE).await;
+    }
+    save().is_ok()
+}
+
+/// Whether the process is missing in the list twice in a row. Once isn't enough:
+/// the list is also empty if Windows can't tell.
+async fn is_gone(pid: u32, running: impl Fn() -> HashSet<u32>) -> bool {
+    if running().contains(&pid) {
+        return false;
+    }
+    sleep(Duration::from_millis(500)).await;
+    !running().contains(&pid)
 }
 
 /// Returns when this Roblox has ended.
@@ -670,7 +727,7 @@ async fn gone(pid: u32) {
     loop {
         processes::ended(pid).await;
         // `ended` also returns if Windows refuses to let it watch the process.
-        if !processes::roblox_pids().contains(&pid) {
+        if is_gone(pid, processes::roblox_pids).await {
             return;
         }
         sleep(Duration::from_secs(1)).await;
@@ -854,7 +911,7 @@ async fn proof_close_both(proof: SharedProof<'_>) -> Result<(), ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use tempfile::tempdir;
 
     const GAME_ID: &str = "c3f1a7e2-91d4-4c1b-9a55-0123456789ab";
@@ -904,10 +961,11 @@ mod tests {
         );
         assert_eq!(
             texts(&mut windows, Who::B, joining(OTHER_GAME_ID, 1818)),
-            [
-                "B: joins server 2. The place is the chosen one: no.",
-                "B is on the same server as A: no.",
-            ]
+            ["B: joins server 2. The place is the chosen one: no."]
+        );
+        assert_eq!(
+            texts(&mut windows, Who::B, LogEvent::Joined),
+            ["B: joined the game.", "B is on the same server as A: no.",]
         );
         assert_eq!(
             texts(&mut windows, Who::B, LogEvent::Player { user_id: 1000001 }),
@@ -917,31 +975,84 @@ mod tests {
             texts(&mut windows, Who::B, LogEvent::Left),
             ["B: left the game."]
         );
+
+        let time = Duration::from_secs(5 * 60 + 7);
+        for (event, text) in [
+            (
+                Event::StillRunning(Who::A, true, time),
+                "A: Roblox is still running: yes, for 5 minutes.",
+            ),
+            (
+                Event::StillRunning(Who::B, false, time),
+                "B: Roblox is still running: no, for 5 minutes.",
+            ),
+            (
+                Event::Ended(Who::A, time),
+                "A: Roblox ended after 5 min 7 s.",
+            ),
+            (
+                Event::NotStarted(Who::A, StartError::TimedOut),
+                "A: Roblox didn't open within 2 minutes. It may still open. \
+                 Close it completely, also in the tray next to the clock, before the next try.",
+            ),
+        ] {
+            assert_eq!(event.text(), text);
+        }
+    }
+
+    /// What the events of this line say about the servers.
+    fn same_server(windows: &mut Windows, who: Who, event: LogEvent) -> Option<bool> {
+        let events = windows.heard(who, event, LeftHow::Left);
+        events.iter().find_map(|event| match event {
+            Event::SameServer(same) => Some(*same),
+            _ => None,
+        })
     }
 
     #[test]
     fn compares_the_servers_whoever_joins_last() {
-        let same = |events: Vec<Event>| {
-            events.iter().find_map(|event| match event {
-                Event::SameServer(same) => Some(*same),
-                _ => None,
-            })
-        };
         let mut windows = both_open();
         let mut join = |who: Who, id: &str| {
-            let events = windows.heard(who, joining(id, PLACE), LeftHow::Left);
-            windows.heard(who, LogEvent::Joined, LeftHow::Left);
-            same(events)
+            let tried = same_server(&mut windows, who, joining(id, PLACE));
+            assert_eq!(tried, None, "it is only on its way");
+            same_server(&mut windows, who, LogEvent::Joined)
         };
         assert_eq!(join(Who::A, GAME_ID), None);
         assert_eq!(join(Who::B, &GAME_ID.to_uppercase()), Some(true));
         assert_eq!(join(Who::A, OTHER_GAME_ID), Some(false));
         assert_eq!(join(Who::B, OTHER_GAME_ID), Some(true));
+    }
 
-        windows.heard(Who::A, LogEvent::Left, LeftHow::Left);
+    #[test]
+    fn a_failed_join_is_never_compared() {
+        let mut windows = both_open();
+        for (who, event) in [
+            (Who::A, joining(GAME_ID, PLACE)),
+            (Who::A, LogEvent::Joined),
+            (Who::B, joining(GAME_ID, PLACE)),
+            (Who::B, LogEvent::Left),
+            // A joins again, and B's failed try doesn't count.
+            (Who::A, joining(GAME_ID, PLACE)),
+            (Who::A, LogEvent::Joined),
+        ] {
+            assert_eq!(same_server(&mut windows, who, event), None);
+        }
+        assert_eq!(windows.game_id(Who::B), None);
+    }
+
+    #[test]
+    fn a_left_server_is_never_compared() {
+        let mut windows = both_open();
+        for (who, event) in [
+            (Who::A, joining(GAME_ID, PLACE)),
+            (Who::A, LogEvent::Joined),
+            (Who::B, joining(GAME_ID, PLACE)),
+            (Who::A, LogEvent::Left),
+            (Who::B, LogEvent::Joined),
+        ] {
+            assert_eq!(same_server(&mut windows, who, event), None);
+        }
         assert_eq!(windows.game_id(Who::A), None);
-        let events = windows.heard(Who::B, joining(GAME_ID, PLACE), LeftHow::Left);
-        assert_eq!(same(events), None);
     }
 
     #[test]
@@ -959,12 +1070,12 @@ mod tests {
         assert_eq!(windows.game_id(Who::A).as_deref(), Some(OTHER_GAME_ID));
     }
 
-    /// Runs `start_in_order`. Opening A takes 5 seconds and works if `a_opens`,
-    /// and A's game id is known `after` that. Returns what was opened after how
+    /// Runs `start_in_order`. Opening A takes 5 seconds and works unless
+    /// `a_fails`, and A's game id is known `after` that. Returns what was opened after how
     /// many seconds, and the events.
     async fn order(
         place_id: Option<u64>,
-        a_opens: bool,
+        a_fails: Option<Opened>,
         after: Option<u64>,
     ) -> (Vec<(Who, Target, u64)>, Vec<Event>) {
         let begin = Instant::now();
@@ -977,7 +1088,7 @@ mod tests {
             let sender = sender.clone();
             async move {
                 sleep(Duration::from_secs(5)).await;
-                if who == Who::A && a_opens {
+                if who == Who::A && a_fails.is_none() {
                     sender.send_modify(|windows| windows.slot_mut(who).pid = Some(1));
                     if let Some(after) = after {
                         tokio::spawn(async move {
@@ -988,7 +1099,10 @@ mod tests {
                         });
                     }
                 }
-                (who == Who::B || a_opens).then(Instant::now)
+                match a_fails {
+                    Some(failure) if who == Who::A => failure,
+                    _ => Opened::At(Instant::now()),
+                }
             }
         };
         start_in_order(place_id, windows, open, |event| {
@@ -1007,7 +1121,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn b_follows_a_to_its_server() {
-        let (opened, said) = order(Some(PLACE), true, Some(20)).await;
+        let (opened, said) = order(Some(PLACE), None, Some(20)).await;
         assert_eq!(
             opened,
             [
@@ -1020,7 +1134,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn without_a_game_id_b_gets_the_place_only() {
-        let (opened, said) = order(Some(PLACE), true, None).await;
+        let (opened, said) = order(Some(PLACE), None, None).await;
         assert_eq!(
             opened,
             [
@@ -1033,13 +1147,51 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn b_starts_without_waiting_if_there_is_nothing_to_wait_for() {
-        let (opened, said) = order(Some(PLACE), false, None).await;
+        let (opened, said) = order(Some(PLACE), Some(Opened::No), None).await;
         assert_eq!(opened[1], (Who::B, target(Some(PLACE), None), 5));
         assert_eq!(said, [Event::ANotRunning]);
 
-        let (opened, said) = order(None, true, None).await;
+        let (opened, said) = order(None, None, None).await;
         assert_eq!(opened[1], (Who::B, target(None, None), 5));
         assert_eq!(said, []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn b_doesnt_start_while_a_may_still_open() {
+        for place_id in [Some(PLACE), None] {
+            let (opened, said) = order(place_id, Some(Opened::MaybeLater), None).await;
+            assert_eq!(opened, [(Who::A, target(place_id, None), 0)]);
+            assert_eq!(said, [Event::AMayOpenLater]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saves_a_renewed_login_in_up_to_five_tries() {
+        for (works_at, expected, tries) in [(1, true, 1), (5, true, 5), (6, false, 5)] {
+            let tried = Cell::new(0);
+            let save = || {
+                tried.set(tried.get() + 1);
+                match tried.get() >= works_at {
+                    true => Ok(()),
+                    false => Err(io::Error::other("in use")),
+                }
+            };
+            assert_eq!(saved(save).await, expected);
+            assert_eq!(tried.get(), tries);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_empty_process_list_is_no_end() {
+        for (lists, expected) in [
+            ([vec![], vec![7]], false),
+            ([vec![7], vec![]], false),
+            ([vec![], vec![8]], true),
+        ] {
+            let lists = RefCell::new(lists.into_iter());
+            let running = || lists.borrow_mut().next().unwrap().into_iter().collect();
+            assert_eq!(is_gone(7, running).await, expected);
+        }
     }
 
     #[test]
