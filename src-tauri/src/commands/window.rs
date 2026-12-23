@@ -51,8 +51,8 @@ pub fn dress(window: &WebviewWindow, settings: &Settings) -> tauri::Result<()> {
                 let config = effect.map(|effect| EffectsBuilder::new().effect(effect).build());
                 window.set_effects(config)?;
             }
-            Step::Solid => set_clear(window, false)?,
-            Step::Clear => set_clear(window, true)?,
+            Step::Solid => set_clear_on_main_thread(window, false)?,
+            Step::Clear => set_clear_on_main_thread(window, true)?,
         }
     }
     *WORN.lock().unwrap_or_else(PoisonError::into_inner) = look;
@@ -114,30 +114,39 @@ fn steps(worn: Look, new: Look) -> Vec<Step> {
     steps.into_iter().flatten().collect()
 }
 
-/// Whether what is behind the window shows where nothing is drawn. The
-/// background alone can't prevent that: it is drawn without opacity.
-fn set_clear(window: &WebviewWindow, clear: bool) -> tauri::Result<()> {
+fn set_clear_on_main_thread(window: &WebviewWindow, clear: bool) -> tauri::Result<()> {
     let on_main_thread = window.clone();
     window.run_on_main_thread(move || {
-        let Ok(window) = on_main_thread.hwnd() else {
-            return;
-        };
-        // SAFETY: the window belongs to this thread, and the region is freed only
-        // after the call that uses it.
-        unsafe {
-            // Empty, so nothing is blurred. Tauri does the same for a new window.
-            let region = CreateRectRgn(0, 0, -1, -1);
-            let blur = DWM_BLURBEHIND {
-                dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
-                fEnable: clear.into(),
-                hRgnBlur: region,
-                fTransitionOnMaximized: false.into(),
-            };
+        if let Ok(window) = on_main_thread.hwnd() {
             // If it fails, the window looks as before.
-            let _ = DwmEnableBlurBehindWindow(HWND(window.0), &blur);
-            let _ = DeleteObject(region.into());
+            let _ = set_clear(HWND(window.0), clear);
         }
     })
+}
+
+/// Whether what is behind the window shows where nothing is drawn. The
+/// background alone can't prevent that: it is drawn without opacity.
+fn set_clear(window: HWND, clear: bool) -> windows::core::Result<()> {
+    // SAFETY: the region is freed only after the call that uses it.
+    unsafe {
+        // Empty, so nothing is blurred. Tauri does the same for a new window.
+        let region = CreateRectRgn(0, 0, -1, -1);
+        // Windows refuses to switch it off if there is a region.
+        let flags = if clear {
+            DWM_BB_ENABLE | DWM_BB_BLURREGION
+        } else {
+            DWM_BB_ENABLE
+        };
+        let blur = DWM_BLURBEHIND {
+            dwFlags: flags,
+            fEnable: clear.into(),
+            hRgnBlur: region,
+            fTransitionOnMaximized: false.into(),
+        };
+        let result = DwmEnableBlurBehindWindow(window, &blur);
+        let _ = DeleteObject(region.into());
+        result
+    }
 }
 
 /// Whether "Transparency effects" is on in Windows. Without it Windows draws a
@@ -223,6 +232,9 @@ fn background(shown: tauri::Theme, style: Style, transparency: u8) -> Color {
 #[cfg(test)]
 mod tests {
     use tokio::time::Instant;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW,
+    };
 
     use super::*;
 
@@ -328,6 +340,32 @@ mod tests {
                 Step::Background(CLEAR),
             ]
         );
+    }
+
+    #[test]
+    fn windows_accepts_clear_and_solid() {
+        // SAFETY: the window is never shown and belongs to this thread.
+        unsafe {
+            let window = CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                None,
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            for clear in [true, false, true, false] {
+                assert_eq!(set_clear(window, clear), Ok(()), "{clear}");
+            }
+            DestroyWindow(window).unwrap();
+        }
     }
 
     #[test]
