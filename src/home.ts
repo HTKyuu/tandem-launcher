@@ -1,9 +1,11 @@
+import { copying } from "./copy";
 import { avatar, h } from "./dom";
-import { icon } from "./icons";
+import { bytes } from "./format";
 import { menu, type Entry } from "./menu";
-import { showNotice } from "./notices";
+import { poll } from "./poll";
 import {
   closeRunning,
+  load,
   rejoin,
   setHidden,
   type Account,
@@ -13,7 +15,7 @@ import {
 
 /** As long as the way out takes in styles.css. */
 export const LEAVING_MS = 130;
-const COPIED_MS = 1500;
+const LOAD_EVERY_MS = 5000;
 /** Rust gives Roblox 5 seconds to close by itself. */
 const CLOSING_MS = 10_000;
 
@@ -100,7 +102,7 @@ const isOut = ({ phase }: Running) =>
 
 /** The line under the name, "" if the account is not out. The head says why one
  * failed, in a whole sentence. */
-function reasonOf(running: Running): string {
+export function reasonOf(running: Running): string {
   if (running.phase !== "kicked" && running.phase !== "disconnected") return "";
   const { message } = running;
   const status = statusOf(running);
@@ -109,7 +111,7 @@ function reasonOf(running: Running): string {
 
 const hasTime = ({ phase }: Running) => phase === "inGame" || phase === "inApp";
 
-function statusOf(running: Running): string {
+export function statusOf(running: Running): string {
   if (hasTime(running)) {
     const time = clock(Date.now() - running.sinceMs);
     return running.hidden ? `Hidden · ${time}` : time;
@@ -121,11 +123,16 @@ function statusOf(running: Running): string {
   return running.phase === "joining" ? "Joining" : "Starting";
 }
 
+/** What can be done with one account besides opening its details. */
+export type Actions = { window: Entry; rejoin: Entry; close: Entry };
+
 /** The running Roblox windows. Shows nothing until the first state. `openDetails`
- * is called when the person wants to see what an account uses. */
-export function homePage(openDetails: (userId: number) => void) {
+ * is called when the person wants to see what an account uses, and returns what
+ * gets the focus then. */
+export function homePage(openDetails: (userId: number) => HTMLElement) {
   const heading = h("h2", { tabindex: "-1" }, "Running");
-  const said = h("p", { class: "unseen", role: "status" });
+  const totals = h("p", { class: "num" });
+  const copies = copying();
   const list = h("div");
   const empty = h(
     "div",
@@ -137,8 +144,8 @@ export function homePage(openDetails: (userId: number) => void) {
   const element = h(
     "div",
     {},
-    h("div", { class: "hd" }, heading),
-    said,
+    h("div", { class: "hd" }, heading, totals),
+    copies.said,
     list,
     empty,
     dots.element,
@@ -148,14 +155,6 @@ export function homePage(openDetails: (userId: number) => void) {
   let shown: Group[] | null = null;
   const cards = new Map<number, ReturnType<typeof newCard>>();
   const rows = new Map<number, ReturnType<typeof newRow>>();
-
-  let saidUntil = 0;
-  /** For screen readers. */
-  function sayCopied(label: string): void {
-    said.textContent = `${label} copied`;
-    clearTimeout(saidUntil);
-    saidUntil = window.setTimeout(() => (said.textContent = ""), COPIED_MS);
-  }
 
   function show({ running, accounts }: Pick<Snapshot, "running" | "accounts">): void {
     const isFirst = shown === null;
@@ -190,7 +189,7 @@ export function homePage(openDetails: (userId: number) => void) {
     const added: HTMLElement[] = [];
     for (const { key } of now) {
       if (cards.has(key)) continue;
-      const card = newCard(key, dots, sayCopied);
+      const card = newCard(key, dots, copies.button);
       cards.set(key, card);
       added.push(card.element);
     }
@@ -261,7 +260,17 @@ export function homePage(openDetails: (userId: number) => void) {
       clearInterval(timer);
       timer = 0;
     }
+    if (rows.size === 0) setText(totals, "");
+    measure(isVisible && rows.size > 0);
   }
+
+  const measure = poll(LOAD_EVERY_MS, async () => {
+    const { accounts, totalRam, roomFor } = await load();
+    const room = roomFor > 0 ? `room for about ${roomFor} more` : "no room for more";
+    // The last one can be gone by now, or none be open yet.
+    const isThere = accounts.length > 0 && rows.size > 0;
+    setText(totals, isThere ? `${accounts.length} open, ${bytes(totalRam)}, ${room}` : "");
+  });
 
   function tick(): void {
     for (const row of rows.values()) row.tick();
@@ -275,18 +284,23 @@ export function homePage(openDetails: (userId: number) => void) {
   }
   document.addEventListener("visibilitychange", () => setVisible(isVisible));
 
-  return { element, show, setVisible };
+  const actions = (userId: number): Actions | null => rows.get(userId)?.actions() ?? null;
+
+  /** Gives the focus to the 3-dot button of the account. */
+  const focusOn = (userId: number) => (rows.get(userId)?.button ?? heading).focus();
+
+  return { element, show, setVisible, actions, focusOn };
 }
 
 type Menu = ReturnType<typeof menu>;
 type Row = ReturnType<typeof newRow>;
 
-function newCard(key: number, dots: Menu, sayCopied: (label: string) => void) {
+function newCard(key: number, dots: Menu, copyButton: ReturnType<typeof copying>["button"]) {
   const id = `group-${key}`;
   const name = h("h3", { class: "name", id });
   const line = h("p", { class: "name" });
-  const place = copyButton("Place ID", sayCopied);
-  const game = copyButton("Game ID", sayCopied);
+  const place = copyButton("Place ID");
+  const game = copyButton("Game ID");
   let rows: Row[] = [];
   const button = dots.button(() => allEntries(rows));
   button.element.addEventListener("contextmenu", button.open);
@@ -337,40 +351,7 @@ const hide = (userIds: number[], hidden: boolean) =>
 const start = (userIds: number[], sameServer: boolean) =>
   void rejoin(userIds, sameServer).catch(console.error);
 
-/** Its icon becomes a check mark for a moment. Off without a text. */
-function copyButton(label: string, sayCopied: (label: string) => void) {
-  let text: string | null = null;
-  let done = 0;
-  const icons = h("span", { class: "sw" }, icon("copy"), icon("check"));
-  const element = h("button", { type: "button", class: "cp", title: "Copy", onclick: copy }, label, icons);
-
-  async function copy(event: MouseEvent): Promise<void> {
-    if (text === null) return;
-    // Enter and Space also click, but without a click count.
-    element.toggleAttribute("data-instant", event.detail === 0);
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch (error) {
-      console.error(error);
-      element.removeAttribute("data-done");
-      return showNotice("Couldn't copy.");
-    }
-    sayCopied(label);
-    element.toggleAttribute("data-done", true);
-    clearTimeout(done);
-    done = window.setTimeout(() => element.removeAttribute("data-done"), COPIED_MS);
-  }
-
-  function show(now: string | null): void {
-    text = now;
-    // With `disabled` it would lose the focus.
-    element.setAttribute("aria-disabled", String(now === null));
-  }
-
-  return { element, show };
-}
-
-function newRow(userId: number, dots: Menu, openDetails: (userId: number) => void) {
+function newRow(userId: number, dots: Menu, openDetails: (userId: number) => HTMLElement) {
   const face = h("span", { class: "face" });
   const name = h("span", { class: "name" });
   const reason = h("p");
@@ -422,24 +403,31 @@ function newRow(userId: number, dots: Menu, openDetails: (userId: number) => voi
     return { window: isThere, restart, rejoin: restart && running.gameId !== null };
   }
 
-  function entries(): Entry[][] {
-    const { window, restart, rejoin } = can();
+  function actions(): Actions {
+    const { window, rejoin } = can();
     const { hidden } = running;
+    return {
+      window: {
+        icon: hidden ? "show" : "hide",
+        label: hidden ? "Show window" : "Hide window",
+        isOff: !window,
+        act: () => hide([userId], !hidden),
+      },
+      rejoin: { icon: "rejoin", label: "Rejoin server", isOff: !rejoin, act: () => start([userId], true) },
+      close: { icon: "x", label: "Close Roblox", isOff: false, act: close },
+    };
+  }
+
+  function entries(): Entry[][] {
+    const { window, restart } = can();
+    const now = actions();
     return [
+      [{ icon: "details", label: "Details", isOff: !window, act: () => openDetails(userId) }, now.window],
       [
-        { icon: "details", label: "Details", isOff: !window, act: () => openDetails(userId) },
-        {
-          icon: hidden ? "show" : "hide",
-          label: hidden ? "Show window" : "Hide window",
-          isOff: !window,
-          act: () => hide([userId], !hidden),
-        },
-      ],
-      [
-        { icon: "rejoin", label: "Rejoin server", isOff: !rejoin, act: () => start([userId], true) },
+        now.rejoin,
         { icon: "restart", label: "Restart", isOff: !restart, act: () => start([userId], false) },
       ],
-      [{ icon: "x", label: "Close Roblox", isOff: false, act: close }],
+      [now.close],
     ];
   }
 
@@ -474,6 +462,8 @@ function newRow(userId: number, dots: Menu, openDetails: (userId: number) => voi
   return {
     userId,
     element,
+    button: button.element,
+    actions,
     show,
     tick,
     can,
@@ -484,7 +474,7 @@ function newRow(userId: number, dots: Menu, openDetails: (userId: number) => voi
   };
 }
 
-const unknown = (userId: number): Account => ({
+export const unknown = (userId: number): Account => ({
   userId,
   name: "",
   displayName: "This account",

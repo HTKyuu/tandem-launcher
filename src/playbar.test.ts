@@ -4,6 +4,7 @@ import type { Account, Game, Running, Settings, Snapshot } from "./state";
 
 vi.mock("./state", () => ({
   addAccount: vi.fn(),
+  load: vi.fn(),
   orderAccounts: vi.fn(),
   play: vi.fn(),
   saveSettings: vi.fn(),
@@ -46,6 +47,7 @@ beforeEach(async () => {
   current = await import("./current-settings");
   vi.mocked(api.addAccount).mockReset().mockResolvedValue();
   vi.mocked(api.play).mockReset().mockResolvedValue(true);
+  roomFor(50);
   vi.mocked(api.saveSettings as unknown as (settings: Settings) => Promise<Settings>)
     .mockReset()
     .mockImplementation(async (settings) => settings);
@@ -80,6 +82,9 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
+
+const roomFor = (roomFor: number) =>
+  vi.mocked(api.load).mockReset().mockResolvedValue({ accounts: [], totalCpu: 0, totalRam: 0, roomFor });
 
 /** The bar in a page, and what a person sees and does there. */
 function mounted(change: Change = {}, played?: () => void, placed?: (placeId: number | null) => void) {
@@ -249,8 +254,8 @@ test("an account that has to log in again doesn't count, and a click opens the l
   expect(api.addAccount).toHaveBeenCalledOnce();
   expect(selectedNow()).toEqual([1, 3]);
   bar.playButton.click();
-  expect(api.play).toHaveBeenCalledWith([1, 3], "1818");
   await settled();
+  expect(api.play).toHaveBeenCalledWith([1, 3], "1818");
 
   // Logged in: the same button selects it now.
   bar.send({ accounts: [account(1), account(2), account(3)], settings: { selected: [1, 3] } });
@@ -287,13 +292,14 @@ test("picking a game fills the field", async () => {
   expect(isOff(bar.playButton)).toBe(false);
 });
 
-test("a link counts as a place", () => {
+test("a link counts as a place", async () => {
   const bar = mounted();
   bar.type("https://www.roblox.com/games/1819/Sky-Obby");
   expect(bar.picked()).toBe("Sky Obby");
   expect(bar.field.value).toBe("https://www.roblox.com/games/1819/Sky-Obby");
   expect(isOff(bar.playButton)).toBe(false);
   bar.enter();
+  await settled();
   expect(api.play).toHaveBeenCalledWith([1, 2], "https://www.roblox.com/games/1819/Sky-Obby");
 });
 
@@ -367,11 +373,15 @@ test("Play starts the selected accounts, and only once until it has returned", a
   expect(isOff(bar.playButton)).toBe(true);
   bar.playButton.click();
   bar.enter();
+  await settled();
+  bar.enter();
+  await settled();
   expect(vi.mocked(api.play).mock.calls).toEqual([[[1, 2], "1818"]]);
   returned(true);
   await settled();
   expect(isOff(bar.playButton)).toBe(false);
   bar.playButton.click();
+  await settled();
   expect(api.play).toHaveBeenCalledTimes(2);
 });
 
@@ -404,6 +414,7 @@ test("Play works again after an error", async () => {
   await settled();
   expect(error).toHaveBeenCalledWith("no answer");
   bar.playButton.click();
+  await settled();
   expect(api.play).toHaveBeenCalledTimes(2);
 });
 
@@ -803,4 +814,78 @@ test("50 players can be sorted", () => {
   bar.drag(4);
   bar.letGo();
   expect(bar.names().slice(0, 6)).toEqual(["Tester2", "Tester3", "Tester4", "Tester5", "Tester1", "Tester6"]);
+});
+
+const crowd = (bar: { element: HTMLElement }) => {
+  const note = bar.element.querySelector<HTMLElement>(".note")!;
+  return note.hidden ? null : note.querySelector("p")!.textContent;
+};
+const anyway = (bar: { element: HTMLElement }) => bar.element.querySelector<HTMLElement>(".note button")!;
+
+test("with more accounts than fit it asks first, and nothing starts before that", async () => {
+  roomFor(1);
+  const bar = mounted();
+  bar.playButton.focus();
+  bar.playButton.click();
+  await settled();
+  expect(api.play).not.toHaveBeenCalled();
+  expect(crowd(bar)).toBe("This PC has room for about 1 more. 2 may slow it down or close Roblox.");
+  expect(isOff(bar.playButton)).toBe(false);
+  // Play itself asks again.
+  bar.playButton.click();
+  await settled();
+  expect(api.play).not.toHaveBeenCalled();
+  expect(crowd(bar)).not.toBeNull();
+  anyway(bar).focus();
+  anyway(bar).click();
+  await settled();
+  expect(vi.mocked(api.play).mock.calls).toEqual([[[1, 2], "1818"]]);
+  expect(crowd(bar)).toBeNull();
+  expect(document.activeElement).toBe(bar.playButton);
+});
+
+test("the question goes when something else would start", async () => {
+  roomFor(0);
+  const bar = mounted();
+  const ask = async () => {
+    bar.playButton.click();
+    await settled();
+    expect(crowd(bar)).toMatch(/^This PC has no room for more\. /);
+  };
+  await ask();
+  bar.type("1819");
+  expect(crowd(bar)).toBeNull();
+  await ask();
+  bar.player("Tester2").click();
+  await settled();
+  expect(crowd(bar)).toBeNull();
+  await ask();
+  bar.send({ settings: { selected: selectedNow() } });
+  expect(crowd(bar)).not.toBeNull();
+  bar.send({ running: [running(3)] });
+  expect(crowd(bar)).toBeNull();
+});
+
+test("only accounts that don't run yet need room", async () => {
+  roomFor(1);
+  const bar = mounted({ running: [running(1)] });
+  bar.playButton.click();
+  await settled();
+  expect(api.play).toHaveBeenCalledOnce();
+  roomFor(0);
+  bar.send({ running: [running(1), running(2)] });
+  bar.playButton.click();
+  await settled();
+  // Rust says that they are running already.
+  expect(api.play).toHaveBeenCalledTimes(2);
+  expect(api.load).not.toHaveBeenCalled();
+});
+
+test("if nobody knows how many fit, Play plays", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.mocked(api.load).mockRejectedValue("no answer");
+  const bar = mounted();
+  bar.playButton.click();
+  await settled();
+  expect(api.play).toHaveBeenCalledOnce();
 });

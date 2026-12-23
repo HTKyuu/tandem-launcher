@@ -149,6 +149,11 @@ test.each([".pop", ".list", ".menu", ".notice"])("%s stays almost solid at every
   expect(css.match(/--float:/g)).toHaveLength(1);
 });
 
+test("nothing shines through the details, however clear the page is", () => {
+  expect(valuesOf(".side", "background")).toEqual(["var(--over)"]);
+  expect(valuesOf(".side", "--mute")).toEqual(["var(--solid-mute)"]);
+});
+
 test("a row with a warning has solid ground of its own only over glass", () => {
   expect(valuesOf(".m[data-warn]", "background")).toEqual([]);
   expect(valuesOf(":root[data-glass] .m[data-warn]", "background")).toEqual(["var(--float)"]);

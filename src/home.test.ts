@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { clock, groups, homePage } from "./home";
 import { notices } from "./notices";
-import { closeRunning, rejoin, setHidden, type Account, type Running } from "./state";
+import { closeRunning, load, rejoin, setHidden, type Account, type Load, type Running } from "./state";
 
-vi.mock("./state", () => ({ closeRunning: vi.fn(), rejoin: vi.fn(), setHidden: vi.fn() }));
+vi.mock("./state", () => ({ closeRunning: vi.fn(), load: vi.fn(), rejoin: vi.fn(), setHidden: vi.fn() }));
 
 const NOW = 1_766_500_000_000;
 const [X, Y] = ["0a1b2c3d-x", "0a1b2c3d-y"];
@@ -58,6 +58,8 @@ beforeEach(() => {
   for (const command of [closeRunning, rejoin, setHidden]) {
     vi.mocked(command).mockReset().mockResolvedValue();
   }
+  // Without an answer there is no timer for the next question.
+  vi.mocked(load).mockReset().mockReturnValue(new Promise(() => {}));
   // jsdom has no layout.
   Element.prototype.scrollTo = vi.fn();
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
@@ -267,8 +269,10 @@ test("under the name stands why an account is out, and only a kick for idling is
   expect([home.reason(1).textContent, isMarked(1)]).toEqual(["", false]);
 });
 
+const heading = document.createElement("h2");
+
 test("without Roblox windows it says so, but not before the first state", () => {
-  const { element } = homePage(vi.fn());
+  const { element } = homePage(() => heading);
   expect(element.querySelector<HTMLElement>(".empty")!.hidden).toBe(true);
   const home = mounted();
   expect(home.empty().hidden).toBe(false);
@@ -378,6 +382,60 @@ test("one timer, only while Home is visible, and only the time changes", async (
   home.send([starting(3)]);
   vi.advanceTimersByTime(250);
   expect(vi.getTimerCount()).toBe(0);
+});
+
+const loadOf = (count: number, over: Partial<Load> = {}) =>
+  ({
+    accounts: Array.from({ length: count }, () => ({})),
+    totalCpu: 0,
+    totalRam: 3.9 * 1024 ** 3,
+    roomFor: 8,
+    ...over,
+  }) as Load;
+const totals = (home: { element: HTMLElement }) => home.element.querySelector(".hd p")!.textContent;
+
+test("the heading sums up what all accounts use and how many more fit", async () => {
+  vi.mocked(load).mockResolvedValue(loadOf(12));
+  const home = mounted([one(1)]);
+  await settled();
+  expect(totals(home)).toBe("12 open, 3.9 GB, room for about 8 more");
+  vi.mocked(load).mockResolvedValue(loadOf(1, { totalRam: 204 * 1024 ** 2, roomFor: 0 }));
+  await vi.advanceTimersByTimeAsync(4900);
+  expect(load).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(load).toHaveBeenCalledTimes(2);
+  expect(totals(home)).toBe("1 open, 204 MB, no room for more");
+  // None is open yet.
+  vi.mocked(load).mockResolvedValue(loadOf(0));
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(totals(home)).toBe("");
+});
+
+test("it only asks while Home can be seen and something runs", async () => {
+  vi.mocked(load).mockResolvedValue(loadOf(1));
+  const home = mounted();
+  await settled();
+  expect(load).not.toHaveBeenCalled();
+  home.send([one(1)]);
+  await settled();
+  expect(load).toHaveBeenCalledTimes(1);
+  home.setVisible(false);
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(load).toHaveBeenCalledTimes(1);
+  home.setVisible(true);
+  await settled();
+  expect(load).toHaveBeenCalledTimes(2);
+  // Its answer comes when nothing runs anymore.
+  let answer = (_: Load) => {};
+  vi.mocked(load).mockReturnValue(new Promise((done) => (answer = done)));
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(load).toHaveBeenCalledTimes(3);
+  home.send([]);
+  expect(totals(home)).toBe("");
+  answer(loadOf(1));
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(totals(home)).toBe("");
+  expect(load).toHaveBeenCalledTimes(3);
 });
 
 const all = ["Details", "Hide window", "Rejoin server", "Restart", "Close Roblox"];

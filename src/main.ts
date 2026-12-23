@@ -1,5 +1,6 @@
 import { accountMenu } from "./account-menu";
 import { takeSettings, watchSettings } from "./current-settings";
+import { detailsPanel } from "./details";
 import { h } from "./dom";
 import { gamesPage } from "./games";
 import { homePage } from "./home";
@@ -17,9 +18,12 @@ watchSettings(({ theme, style, transparency }) => {
   showTransparency(transparency);
 });
 
-// The details come later.
-const home = homePage(() => {});
-const { nav, panels, open } = tabs((tab) => home.setVisible(tab === "home"));
+const home = homePage((userId) => details.open(userId));
+const details = detailsPanel(home);
+const { nav, panels, open } = tabs((tab) => {
+  home.setVisible(tab === "home");
+  if (tab !== "home") details.close();
+});
 const games = gamesPage((placeId) => bar.choosePlace(placeId));
 const settings = settingsPage();
 panels.home.append(home.element);
@@ -34,6 +38,7 @@ document.body.append(
   nav,
   h("main", {}, ...Object.values(panels)),
   bar.element,
+  details.element,
   notices,
 );
 
@@ -42,6 +47,7 @@ function show(state: Snapshot): void {
   accounts.show(state.accounts);
   bar.show(state);
   home.show(state);
+  details.show(state);
   games.show(state);
   settings.show(state);
 }

@@ -8,7 +8,8 @@ export type Entry = {
   label: string;
   /** It can't be done now. The entry stays where it is. */
   isOff: boolean;
-  act: () => void;
+  /** Returns what gets the focus afterwards, if not the button. */
+  act: () => HTMLElement | void;
 };
 
 /** What the menu of a button says at this moment, in groups with a line between
@@ -87,7 +88,7 @@ export function menu() {
         const chosen = pressed?.value === value ? pressed.entry : now;
         pressed = null;
         noClick = true;
-        if (now && !now.isOff) chosen?.act();
+        if (now && !now.isOff) after = chosen?.act() ?? null;
       },
     },
     draw,

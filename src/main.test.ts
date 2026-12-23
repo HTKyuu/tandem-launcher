@@ -3,6 +3,8 @@ import { examples } from "./state.example";
 
 vi.mock("./state", () => ({
   closeWindow: vi.fn(),
+  details: vi.fn(async () => null),
+  load: vi.fn(async () => ({ accounts: [], totalCpu: 0, totalRam: 0, roomFor: 8 })),
   minimize: vi.fn(),
   toggleMaximize: vi.fn(),
   watchMaximized: vi.fn(),

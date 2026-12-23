@@ -6,7 +6,7 @@ import { icon } from "./icons";
 import { addAccountButton, openLogin, watchLogin } from "./login";
 import { isPrivateServer, placeIn } from "./place";
 import { reorder } from "./reorder";
-import { orderAccounts, play, type Account, type Game, type Settings, type Snapshot } from "./state";
+import { load, orderAccounts, play, type Account, type Game, type Settings, type Snapshot } from "./state";
 
 const MOST_FACES = 5;
 const CLOSE_ROBLOX_ONCE = "Close Roblox once so several windows can work.";
@@ -29,6 +29,9 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
   let settings: Settings | null = null;
   let loginIsOpen = false;
   let isStarting = false;
+  /** Asks first, because the accounts may not fit. Only as long as `for` is what
+   * would be started. */
+  let crowd: { text: string; for: string } | null = null;
   /** The order a person chose, by user id, until Rust has answered. It goes on top
    * of whatever comes from Rust, so nothing from there undoes it. */
   let order: number[] | null = null;
@@ -40,6 +43,10 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
   // Buttons that can't be used now get `aria-disabled`. With `disabled` they
   // would lose the focus.
   const busy = h("p", { class: "busy", id: "busy", role: "status" });
+
+  const crowdText = h("p");
+  const anyway = h("button", { type: "button", class: "btn", onclick: startAnyway }, "Start anyway");
+  const crowded = h("div", { class: "note", hidden: true }, crowdText, anyway);
 
   const faces = h("span", { class: "faces" });
   const label = h("span", { class: "name" });
@@ -96,6 +103,7 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
   const parts = [
     busy,
     said,
+    crowded,
     h("div", { class: "ah" }, arrow, add, all),
     folding,
     h("div", { class: "go" }, picker.element, h("label", {}, "Place ID", field), playButton),
@@ -185,7 +193,34 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
     selected().length > 0 &&
     placeIn(field.value) !== null;
 
-  async function start(): Promise<void> {
+  /** What Play would start now. */
+  const choice = () =>
+    JSON.stringify([field.value, selected().map(({ userId }) => userId), state?.running.map(({ userId }) => userId)]);
+
+  /** What to say if so many accounts may not fit, or null. */
+  async function crowdOf(userIds: number[]): Promise<string | null> {
+    const count = userIds.filter((userId) => !state?.running.some((one) => one.userId === userId)).length;
+    if (count === 0) return null;
+    try {
+      const { roomFor } = await load();
+      if (count <= roomFor) return null;
+      const room = roomFor > 0 ? `This PC has room for about ${roomFor} more.` : "This PC has no room for more.";
+      return `${room} ${count} may slow it down or close Roblox.`;
+    } catch (error) {
+      // Not knowing it is no reason not to play.
+      console.error(error);
+      return null;
+    }
+  }
+
+  function startAnyway(event: MouseEvent): void {
+    if (event.detail > 1) return;
+    // The button goes.
+    playButton.focus();
+    void start(true);
+  }
+
+  async function start(isSure = false): Promise<void> {
     if (!canPlay()) return;
     const placeText = field.value;
     isStarting = true;
@@ -193,7 +228,11 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
     try {
       // The first account may get the only window.
       if (ordering) await ordering;
-      const accepted = await play(selected().map((account) => account.userId), placeText);
+      const userIds = selected().map((account) => account.userId);
+      const [text, asked] = [isSure ? null : await crowdOf(userIds), choice()];
+      crowd = text === null ? null : { text, for: asked };
+      if (text !== null) return setText(said, text);
+      const accepted = await play(userIds, placeText);
       // A notice says why.
       if (!accepted && document.activeElement === playButton) field.focus();
       if (accepted) played();
@@ -214,6 +253,11 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
     // The next wrong text has to wait for a pause again.
     if (problem === "") explains = false;
     setText(busy, lock === "busy" ? CLOSE_ROBLOX_ONCE : explains ? problem : "");
+    if (crowd?.for !== choice()) crowd = null;
+    const hadFocus = document.activeElement === anyway;
+    crowded.hidden = crowd === null;
+    if (hadFocus && crowded.hidden) playButton.focus();
+    setText(crowdText, crowd?.text ?? "");
     drawHead(accounts(), chosen);
     drawFold(settings.playersOpen);
     sorting.change(() => drawPlayers(accounts(), chosen));

@@ -111,6 +111,17 @@ test("a click opens the menu, and a click in it does what it says", async () => 
   expect(document.activeElement).toBe(button);
 });
 
+test("an entry can say where the focus goes", async () => {
+  const page = await mounted();
+  vi.mocked(page.entries[0][0][0].act).mockReturnValue(page.outside);
+  await page.click(page.first.element);
+  await page.click(page.item("Copy"));
+  expect(document.activeElement).toBe(page.outside);
+  await page.click(page.first.element);
+  await page.click(page.item("Move"));
+  expect(document.activeElement).toBe(page.first.element);
+});
+
 test("the menu has the name of its button", async () => {
   const page = await mounted();
   await page.click(page.first.element);
