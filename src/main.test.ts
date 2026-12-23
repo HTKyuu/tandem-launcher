@@ -35,6 +35,16 @@ test("a normal start shows the window and no notice", async () => {
   expect(texts()).toEqual([]);
 });
 
+test("the page listens for maximizing before it says that it is ready", async () => {
+  await import("./main");
+  await vi.waitFor(() => expect(state.windowReady).toHaveBeenCalledOnce());
+  // Rust tells it right then.
+  const [heard, ready] = [state.watchMaximized, state.windowReady].map(
+    (command) => vi.mocked(command).mock.invocationCallOrder[0],
+  );
+  expect(heard).toBeLessThan(ready);
+});
+
 // Vitest fails by itself if a rejection isn't handled.
 test.each(["watchMaximized", "watchNotices", "watchState"] as const)(
   "if %s fails at the start, a notice says so and the window still comes",

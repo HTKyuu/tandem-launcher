@@ -112,3 +112,40 @@ test.each(sets)("menus and the warning can be read over anything in %s", (set) =
   // The row with the warning has the same ground.
   expect(css).toMatch(/\.m\[data-warn\] \{ background: var\(--float\);/);
 });
+
+/** Every value the rules in styles.css give `name` for exactly this selector. */
+function valuesOf(selector: string, name: string): string[] {
+  const rules = css.replace(/\/\*[^]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g);
+  return [...rules]
+    .filter(([, selectors]) => selectors.split(",").some((one) => one.trim() === selector))
+    .flatMap(([, , declarations]) => declarations.split(";"))
+    .map((declaration) => declaration.trim().split(/:\s+/))
+    .filter(([property]) => property === name)
+    .map(([, value]) => value);
+}
+
+test("the page and its areas get thinner with the transparency", () => {
+  const glass = (name: string) => valuesOf(":root[data-glass]", name);
+  expect(glass("--left")).toEqual(["calc((1 - var(--clear)) * 100%)"]);
+  const thinner = (color: string) => [`color-mix(in srgb, var(${color}) var(--left), transparent)`];
+  expect(glass("--glass")).toEqual(thinner("--bg"));
+  expect(glass("--soft")).toEqual(thinner("--solid-soft"));
+  expect(glass("--sel")).toEqual(thinner("--solid-sel"));
+  expect(glass("--act")).toEqual(thinner("--solid-act"));
+  expect(valuesOf("html", "background")).toEqual(["var(--glass)"]);
+  // Twice would be too solid.
+  expect(valuesOf("body", "background")).toEqual([]);
+});
+
+test.each([".pop", ".list", ".menu", ".notice"])("%s stays almost solid at every transparency", (floating) => {
+  expect(valuesOf(floating, "background")).toEqual(["var(--float)"]);
+  expect(valuesOf(floating, "--mute")).toEqual(["var(--solid-mute)"]);
+  // For all of them, and nowhere another one.
+  expect(css.match(/--float:/g)).toHaveLength(1);
+});
+
+test.each([".win .x", ".control"])("%s is high enough to be hit", (selector) => {
+  const [height, ...more] = valuesOf(selector, "height");
+  expect(parseInt(height)).toBeGreaterThanOrEqual(28);
+  expect(more).toEqual([]);
+});

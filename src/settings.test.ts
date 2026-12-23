@@ -531,12 +531,43 @@ test("back and forth at the end, Rust hears of it at most ten times a second", a
   expect(saved().pop()).toBe(1);
 });
 
+test("a save that fails doesn't move a slider that is still held", async () => {
+  const { thumb } = mounted();
+  // Rust answers with the old settings.
+  vi.mocked(api.saveSettings).mockImplementation(async () => state.settings);
+  thumb.focus();
+  await slide(thumb, "ArrowRight");
+  expect(saved()).toEqual([1]);
+  expect(thumb.getAttribute("aria-valuenow")).toBe("1");
+  await slide(thumb, "ArrowRight");
+  expect(chosen.transparency).toBe(2);
+  vi.mocked(api.saveSettings).mockImplementation(async (settings) => settings);
+  await slide(thumb, "ArrowRight", "keyup");
+  expect(saved()).toEqual([1, 2]);
+  expect(chosen.transparency).toBe(2);
+});
+
+test("a last save that fails brings the old transparency back", async () => {
+  const { thumb } = mounted({ settings: { transparency: 40 } });
+  vi.mocked(api.saveSettings).mockImplementation(async () => state.settings);
+  thumb.focus();
+  await slide(thumb, "PageUp");
+  await slide(thumb, "PageUp", "keyup");
+  expect(chosen.transparency).toBe(40);
+  expect(thumb.getAttribute("aria-valuenow")).toBe("40");
+});
+
 test("without Windows' transparency effects, a line says how to get the blur", () => {
   const { note, send } = mounted({ windowsTransparency: false });
   expect(note()).toBeNull();
   send({ settings: { transparency: 1 } });
   expect(note()).toBe(`${BLUR}Open Windows settings`);
+  send({ settings: { transparency: 99 } });
+  expect(note()).not.toBeNull();
+  // There is no blur anyway.
   send({ settings: { transparency: 100 } });
+  expect(note()).toBeNull();
+  send({ settings: { transparency: 50 } });
   expect(note()).not.toBeNull();
   send({ windowsTransparency: true });
   expect(note()).toBeNull();

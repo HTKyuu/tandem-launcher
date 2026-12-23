@@ -186,6 +186,8 @@ function transparencySlider() {
     if (told === null || waiting || behindPage(now) === behindPage(told)) return;
     told = now;
     void changeSettings({ transparency: now });
+    // Still only on trial: if this can't be saved, the thumb stays where it is.
+    trySettings({ transparency: now });
     waiting = window.setTimeout(() => {
       waiting = 0;
       tellRust();
@@ -200,11 +202,11 @@ function transparencySlider() {
   function show(transparency: number, windowsTransparency: boolean): void {
     now = transparency;
     showValue(transparency);
-    const isSharp = transparency > 0 && !windowsTransparency;
+    const lacksBlur = behindPage(transparency) === "glass" && !windowsTransparency;
     // The button is about to go.
-    if (!isSharp && note.contains(document.activeElement)) thumb.focus();
-    note.hidden = !isSharp;
-    if (isSharp) thumb.setAttribute("aria-describedby", line.id);
+    if (!lacksBlur && note.contains(document.activeElement)) thumb.focus();
+    note.hidden = !lacksBlur;
+    if (lacksBlur) thumb.setAttribute("aria-describedby", line.id);
     else thumb.removeAttribute("aria-describedby");
   }
 
