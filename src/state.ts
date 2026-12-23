@@ -101,23 +101,30 @@ export type Details = {
   window: { width: number; height: number } | null;
 };
 
-/** `revision` grows with everything Rust saves. States and the answers of
- * `save_settings` can overtake each other; it tells which settings are newer. */
-type Revised = { settings: Settings; revision: number };
+/** `revision` grows with everything Rust saves. States and the answers of commands
+ * can overtake each other; it tells which settings and accounts are newer. */
+type Revised = { revision: number };
 
-let newest: Revised | null = null;
-
-/** The settings in `answer`, or the ones already known if those are newer. */
-function newestSettings({ settings, revision }: Revised): Settings {
-  if (newest && revision < newest.revision) return newest.settings;
-  newest = { settings, revision };
-  return settings;
+/** Gives back what it is called with, or what it already knows if that is newer. */
+function newest<Value>() {
+  let known: { value: Value; revision: number } | null = null;
+  return (value: Value, revision: number): Value => {
+    if (!known || revision >= known.revision) known = { value, revision };
+    return known.value;
+  };
 }
+const newestSettings = newest<Settings>();
+const newestAccounts = newest<Account[]>();
 
-/** Calls `show` with the state now and after every change. Its settings are never
- * older than those that came before. */
+/** Calls `show` with the state now and after every change. Its settings and
+ * accounts are never older than those that came before. */
 export async function watchState(show: (state: Snapshot) => void): Promise<void> {
-  const take = (state: Snapshot & Revised) => show({ ...state, settings: newestSettings(state) });
+  const take = ({ revision, ...state }: Snapshot & Revised) =>
+    show({
+      ...state,
+      settings: newestSettings(state.settings, revision),
+      accounts: newestAccounts(state.accounts, revision),
+    });
   let heard = false;
   await listen<Snapshot & Revised>("state", (event) => {
     heard = true;
@@ -153,8 +160,13 @@ export const addAccount = () => invoke<void>("add_account");
 /** Refused with a notice while the account is running. */
 export const removeAccount = (userId: number) => invoke<void>("remove_account", { userId });
 
-/** Accounts that aren't in `userIds` stay in their order at the end. */
-export const orderAccounts = (userIds: number[]) => invoke<void>("order_accounts", { userIds });
+/** Accounts that aren't in `userIds` stay in their order at the end. Returns all as
+ * they are saved afterwards: in the old order if that failed. */
+export async function orderAccounts(userIds: number[]): Promise<Account[]> {
+  await invoke("order_accounts", { userIds });
+  const { accounts, revision } = await invoke<Snapshot & Revised>("get_state");
+  return newestAccounts(accounts, revision);
+}
 
 /** Takes a place id or a link. False if the game wasn't saved. */
 export const addGame = (text: string) => invoke<boolean>("add_game", { text });
@@ -164,8 +176,10 @@ export const removeGame = (placeId: number) => invoke<void>("remove_game", { pla
 /** Only for `changeSettings` in current-settings.ts, which everything else has to
  * use. Saves all but `lastPlace` and returns what is saved afterwards: the old
  * settings if that failed, and never accounts that are gone. */
-export const saveSettings = async (settings: Settings) =>
-  newestSettings(await invoke<Revised>("save_settings", { settings }));
+export async function saveSettings(settings: Settings): Promise<Settings> {
+  const saved = await invoke<{ settings: Settings } & Revised>("save_settings", { settings });
+  return newestSettings(saved.settings, saved.revision);
+}
 
 export const setAutostart = (on: boolean) => invoke<void>("set_autostart", { on });
 

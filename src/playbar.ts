@@ -5,7 +5,8 @@ import { setText } from "./home";
 import { icon } from "./icons";
 import { addAccountButton, openLogin, watchLogin } from "./login";
 import { isPrivateServer, placeIn } from "./place";
-import { play, type Account, type Game, type Settings, type Snapshot } from "./state";
+import { reorder } from "./reorder";
+import { orderAccounts, play, type Account, type Game, type Settings, type Snapshot } from "./state";
 
 const MOST_FACES = 5;
 const CLOSE_ROBLOX_ONCE = "Close Roblox once so several windows can work.";
@@ -28,6 +29,10 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
   let settings: Settings | null = null;
   let loginIsOpen = false;
   let isStarting = false;
+  /** The order a person chose, by user id, until Rust has answered. It goes on top
+   * of whatever comes from Rust, so nothing from there undoes it. */
+  let order: number[] | null = null;
+  let ordering: Promise<void> | null = null;
   /** Whether the bar says what is wrong with the text in the field. */
   let explains = false;
   let pause = 0;
@@ -49,6 +54,8 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
   const all = h("button", { type: "button", class: "all", onclick: selectAll });
   const players = h("div", { class: "players", id: "players", role: "group", "aria-label": "Players" });
   const folding = h("div", { class: "fold" }, h("div", {}, players));
+  const sorting = reorder(players, { sort, preview: ([first]) => showMain(first) });
+  const said = h("p", { class: "unseen", role: "status" });
 
   const picker = dropdown("Game", pick);
   const field = h("input", {
@@ -88,6 +95,7 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
   const element = h("footer", { class: "dock" });
   const parts = [
     busy,
+    said,
     h("div", { class: "ah" }, arrow, add, all),
     folding,
     h("div", { class: "go" }, picker.element, h("label", {}, "Place ID", field), playButton),
@@ -99,7 +107,8 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
   let choices: Choice[] = [];
   let lastPlaced: number | null = null;
 
-  const canSelect = () => state?.accounts.filter((account) => !account.needsLogin) ?? [];
+  const accounts = () => inOrder(state?.accounts ?? [], order ?? []);
+  const canSelect = () => accounts().filter((account) => !account.needsLogin);
   const selected = () => canSelect().filter(({ userId }) => settings?.selected.includes(userId));
 
   function fold(event: MouseEvent): void {
@@ -125,6 +134,35 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
         account.userId === userId ? !isSelected : before.includes(account),
       ),
     );
+  }
+
+  /** The person moved a player, and the buttons are to stand like this. */
+  function sort(items: HTMLElement[], moved: HTMLElement): void {
+    const idOf = new Map<Element, number>();
+    for (const [userId, { element }] of buttons) idOf.set(element, userId);
+    order = items.map((item) => idOf.get(item)!);
+    draw();
+    const place = items.indexOf(moved) + 1;
+    const { displayName } = accounts()[place - 1];
+    const isMain = place === 1 ? ", the main account" : "";
+    setText(said, `${displayName} is now ${place} of ${items.length}${isMain}`);
+    ordering ??= saveOrder();
+  }
+
+  /** One at a time: Rust can't tell in which order two came. If it fails, a notice
+   * says so and the old order comes back. */
+  async function saveOrder(): Promise<void> {
+    try {
+      for (let asked: number[] | null = null; asked !== order; ) {
+        asked = order;
+        const saved = await orderAccounts(asked!);
+        state = { ...state!, accounts: saved };
+      }
+    } catch (error) {
+      console.error(error);
+    }
+    order = ordering = null;
+    draw();
   }
 
   function pick(placeId: string): void {
@@ -153,6 +191,8 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
     isStarting = true;
     draw();
     try {
+      // The first account may get the only window.
+      if (ordering) await ordering;
       const accepted = await play(selected().map((account) => account.userId), placeText);
       // A notice says why.
       if (!accepted && document.activeElement === playButton) field.focus();
@@ -167,15 +207,16 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
 
   function draw(): void {
     if (!state || !settings) return;
-    const { accounts, games, lock } = state;
+    const { games, lock } = state;
     const chosen = selected();
 
     const problem = problemWith(field.value);
     // The next wrong text has to wait for a pause again.
     if (problem === "") explains = false;
     setText(busy, lock === "busy" ? CLOSE_ROBLOX_ONCE : explains ? problem : "");
-    drawHead(accounts, chosen);
-    drawPlayers(accounts, chosen, settings.playersOpen);
+    drawHead(accounts(), chosen);
+    drawFold(settings.playersOpen);
+    sorting.change(() => drawPlayers(accounts(), chosen));
     drawGame(games);
     playButton.setAttribute("aria-disabled", String(!canPlay()));
   }
@@ -195,12 +236,14 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
     all.textContent = chosen.length === canSelect().length ? "Select none" : "Select all";
   }
 
-  function drawPlayers(accounts: Account[], chosen: Account[], isOpen: boolean): void {
-    folding.hidden = accounts.length === 0;
+  function drawFold(isOpen: boolean): void {
+    folding.hidden = accounts().length === 0;
     folding.toggleAttribute("data-open", isOpen);
     players.toggleAttribute("inert", !isOpen);
     arrow.setAttribute("aria-expanded", String(isOpen));
+  }
 
+  function drawPlayers(accounts: Account[], chosen: Account[]): void {
     for (const [userId, button] of buttons) {
       if (accounts.some((account) => account.userId === userId)) continue;
       button.element.remove();
@@ -218,8 +261,14 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
       if (there !== button.element) players.insertBefore(button.element, there);
     });
     if (focused !== document.activeElement && players.contains(focused)) {
-      (focused as HTMLElement).focus();
+      (focused as HTMLElement).focus({ preventScroll: true });
     }
+    showMain(players.firstElementChild);
+  }
+
+  /** The first of several is the main account. */
+  function showMain(first: Element | null): void {
+    for (const { element, setMain } of buttons.values()) setMain(element === first && buttons.size > 1);
   }
 
   function drawGame(games: Game[]): void {
@@ -273,11 +322,18 @@ function placeholder(games: Game[], placeId: number | null): string {
   return placeId === null ? "Select a game" : "Other game";
 }
 
+/** The accounts in this order. As in Rust, those that aren't in it come last. */
+function inOrder(accounts: Account[], order: number[]): Account[] {
+  const place = ({ userId }: Account) => (order.includes(userId) ? order.indexOf(userId) : order.length);
+  return [...accounts].sort((a, b) => place(a) - place(b));
+}
+
 /** What of an account its picture depends on. */
 const face = ({ avatarUrl, displayName }: Account) => [avatarUrl, displayName];
 
 function playerButton(onclick: () => void) {
   const element = h("button", { type: "button", class: "ac", onclick });
+  const main = h("span", { class: "main" });
   const mark = h("small");
   let drawn = "";
 
@@ -285,7 +341,8 @@ function playerButton(onclick: () => void) {
     const { displayName, name, needsLogin } = account;
     const now = JSON.stringify(face(account));
     if (now !== drawn) {
-      element.replaceChildren(avatar(account), h("span", { class: "name" }, displayName), mark);
+      const text = h("span", { class: "who" }, h("span", { class: "name" }, displayName), main);
+      element.replaceChildren(avatar(account), text, mark);
     }
     drawn = now;
 
@@ -299,5 +356,5 @@ function playerButton(onclick: () => void) {
     element.setAttribute("aria-disabled", String(needsLogin && loginIsOpen));
   }
 
-  return { element, show };
+  return { element, show, setMain: (isMain: boolean) => setText(main, isMain ? "Main" : "") };
 }

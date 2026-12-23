@@ -23,6 +23,8 @@
 //   noblur         "Transparency effects" is off in Windows
 //   nostart        Start with Windows can't be switched
 //   ask            opens the question of the third account in Settings
+//   fixed          another order of the accounts can't be saved
+//   late=…         milliseconds until an order is saved
 //   notice=…       shows this notice, also several times
 //   login          the login window stays open
 // Only main.ts loads it, and only in development.
@@ -291,6 +293,11 @@ async function removeAccount(userId: number): Promise<void> {
 }
 
 async function orderAccounts(userIds: number[]): Promise<void> {
+  await pause(Number(query.get("late") ?? 0));
+  if (query.has("fixed")) {
+    await emit("notice", { text: "Couldn't save your changes." });
+    return send();
+  }
   const place = ({ userId }: Account) => (userIds.includes(userId) ? userIds.indexOf(userId) : userIds.length);
   state.accounts.sort((a, b) => place(a) - place(b));
   state.revision += 1;

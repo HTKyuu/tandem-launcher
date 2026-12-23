@@ -1,7 +1,13 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { layOut, LIST, mouse } from "./dev/fake-layout";
 import type { Account, Game, Running, Settings, Snapshot } from "./state";
 
-vi.mock("./state", () => ({ addAccount: vi.fn(), play: vi.fn(), saveSettings: vi.fn() }));
+vi.mock("./state", () => ({
+  addAccount: vi.fn(),
+  orderAccounts: vi.fn(),
+  play: vi.fn(),
+  saveSettings: vi.fn(),
+}));
 
 const account = (userId: number, over: Partial<Account> = {}): Account => ({
   userId,
@@ -624,4 +630,177 @@ test("the picture of a game is only loaded again when it changes", () => {
   expect(picture()).toBe(before);
   bar.send({ games: [{ ...game(1818, "Crossroads"), iconUrl: "https://tr.rbxcdn.com/b" }] });
   expect(picture().src).toBe("https://tr.rbxcdn.com/b");
+});
+
+/** The bar with players that are 100 wide, three in a line, and how Rust answers. */
+function sortable(change: Change = {}) {
+  let answer = (_accounts: Account[]) => {};
+  vi.mocked(api.orderAccounts)
+    .mockReset()
+    .mockImplementation(() => new Promise((done) => (answer = done)));
+  const bar = mounted(change);
+  layOut(bar.players, { room: 300, high: 96, width: () => 100 });
+  const at = (x: number, y: number): [number, number] => [LIST.x + x, LIST.y + y];
+  return {
+    ...bar,
+    names: () => [...bar.players.querySelectorAll(".name")].map((name) => name.textContent),
+    main: () =>
+      [...bar.players.querySelectorAll("button")]
+        .filter((button) => button.textContent!.includes("Main"))
+        .map((button) => button.querySelector(".name")!.textContent),
+    said: () => bar.element.querySelector(".unseen[role=status]")!.textContent,
+    /** Takes the first player and holds it in another place, counted from 0. */
+    drag: (place: number) => {
+      mouse("pointerdown", at(10, 10), { over: bar.players.firstElementChild! });
+      mouse("pointermove", at(10 + 100 * (place % 3), 10 + 32 * Math.floor(place / 3)));
+    },
+    letGo: () => {
+      mouse("pointerup", [0, 0]);
+      bar.players.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+    },
+    key: (name: string, key: string) => {
+      const init = { key, ctrlKey: true, bubbles: true, cancelable: true };
+      bar.player(name).focus();
+      bar.player(name).dispatchEvent(new KeyboardEvent("keydown", init));
+    },
+    /** Rust has saved this order, or kept it. */
+    answer: async (...userIds: number[]) => {
+      answer(userIds.map((userId) => state.accounts.find((account) => account.userId === userId)!));
+      await settled();
+    },
+  };
+}
+const asked = () => vi.mocked(api.orderAccounts).mock.calls.map(([userIds]) => userIds);
+
+test("the first player is Main, but not one alone", () => {
+  const bar = sortable();
+  expect(bar.main()).toEqual(["Tester1"]);
+  // Also if it has to log in again.
+  bar.send({ accounts: [expired(2), account(1)] });
+  expect(bar.main()).toEqual(["Tester2"]);
+  bar.send({ accounts: [account(1)] });
+  expect(bar.main()).toEqual([]);
+});
+
+test("letting go saves the new order, and it stays until Rust has answered", async () => {
+  const bar = sortable();
+  bar.drag(2);
+  expect(bar.main()).toEqual(["Tester2"]);
+  expect(bar.names()).toEqual(["Tester1", "Tester2", "Tester3"]);
+  expect(asked()).toEqual([]);
+  bar.letGo();
+  expect(asked()).toEqual([[2, 3, 1]]);
+  expect(bar.names()).toEqual(["Tester2", "Tester3", "Tester1"]);
+  // It didn't select or deselect anybody.
+  expect(selectedNow()).toEqual([1, 2]);
+
+  // States that Rust made before it was saved. New accounts come last.
+  bar.send({ running: [running(1)] });
+  bar.send({ accounts: [...state.accounts, account(4)] });
+  expect(bar.names()).toEqual(["Tester2", "Tester3", "Tester1", "Tester4"]);
+  await bar.answer(2, 3, 1, 4);
+  expect(bar.names()).toEqual(["Tester2", "Tester3", "Tester1", "Tester4"]);
+  expect(bar.main()).toEqual(["Tester2"]);
+});
+
+test("the old order comes back if it can't be saved", async () => {
+  const bar = sortable();
+  bar.drag(1);
+  bar.letGo();
+  expect(bar.names()).toEqual(["Tester2", "Tester1", "Tester3"]);
+  await bar.answer(1, 2, 3);
+  expect(bar.names()).toEqual(["Tester1", "Tester2", "Tester3"]);
+  expect(bar.main()).toEqual(["Tester1"]);
+
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.mocked(api.orderAccounts).mockRejectedValueOnce("no answer");
+  bar.key("Tester1", "ArrowRight");
+  await settled();
+  expect(error).toHaveBeenCalledWith("no answer");
+  expect(bar.names()).toEqual(["Tester1", "Tester2", "Tester3"]);
+});
+
+test("a second order waits for the first, and only the last one counts", async () => {
+  const bar = sortable();
+  bar.key("Tester1", "ArrowRight");
+  bar.key("Tester1", "ArrowRight");
+  bar.key("Tester3", "ArrowLeft");
+  expect(bar.names()).toEqual(["Tester3", "Tester2", "Tester1"]);
+  expect(asked()).toEqual([[2, 1, 3]]);
+  await bar.answer(2, 1, 3);
+  expect(asked()).toEqual([[2, 1, 3], [3, 2, 1]]);
+  expect(bar.names()).toEqual(["Tester3", "Tester2", "Tester1"]);
+  await bar.answer(3, 2, 1);
+  expect(asked()).toHaveLength(2);
+  expect(bar.names()).toEqual(["Tester3", "Tester2", "Tester1"]);
+});
+
+test("Play waits until the order is saved, because the first one gets the window", async () => {
+  const bar = sortable();
+  bar.drag(1);
+  bar.letGo();
+  bar.playButton.click();
+  await settled();
+  expect(isOff(bar.playButton)).toBe(true);
+  expect(api.play).not.toHaveBeenCalled();
+  await bar.answer(2, 1, 3);
+  expect(vi.mocked(api.play).mock.calls).toEqual([[[2, 1], "1818"]]);
+});
+
+test("after a move with the keys the focus stays, and the new place is said", () => {
+  const bar = sortable();
+  bar.key("Tester2", "ArrowRight");
+  expect(bar.names()).toEqual(["Tester1", "Tester3", "Tester2"]);
+  expect(document.activeElement).toBe(bar.player("Tester2"));
+  expect(bar.said()).toBe("Tester2 is now 3 of 3");
+  bar.key("Tester2", "ArrowLeft");
+  bar.key("Tester2", "ArrowLeft");
+  expect(document.activeElement).toBe(bar.player("Tester2"));
+  expect(bar.said()).toBe("Tester2 is now 1 of 3, the main account");
+});
+
+test("a state during a drag changes the names but not the drag", () => {
+  const bar = sortable();
+  bar.drag(1);
+  const copy = () => document.querySelector(".lifted")!;
+  bar.send({ accounts: [account(1, { displayName: "Renamed" }), account(2), account(3)], running: [running(1)] });
+  expect(copy().textContent).toBe("RRenamedRunning");
+  expect(bar.main()).toEqual(["Tester2"]);
+  bar.send({ accounts: [account(1), account(3), account(4)] });
+  expect(bar.main()).toEqual(["Tester3"]);
+  bar.letGo();
+  expect(asked()).toEqual([[3, 1, 4]]);
+});
+
+test("a drag ends without a new order when its account is gone", () => {
+  const bar = sortable();
+  bar.drag(1);
+  bar.send({ accounts: [account(2), account(3)] });
+  expect(document.querySelector(".lifted")).toBeNull();
+  bar.letGo();
+  expect(asked()).toEqual([]);
+  expect(bar.main()).toEqual(["Tester2"]);
+});
+
+test("the pictures in the bar and Select all follow the order", () => {
+  const accounts = ["Ann", "Bob", "Cid"].map((displayName, i) => account(i + 1, { displayName }));
+  const bar = sortable({ accounts });
+  const faces = () => bar.arrow.querySelector(".faces")!.textContent;
+  expect(faces()).toBe("AB");
+  bar.key("Ann", "ArrowRight");
+  expect(faces()).toBe("BA");
+  bar.all.click();
+  expect(faces()).toBe("BAC");
+  expect(selectedNow()).toEqual([2, 1, 3]);
+});
+
+test("50 players can be sorted", () => {
+  const accounts = Array.from({ length: 50 }, (_, i) => account(i + 1));
+  const bar = sortable({ accounts });
+  bar.key("Tester50", "ArrowUp");
+  expect(asked()[0]).toHaveLength(50);
+  expect(asked()[0].indexOf(50)).toBe(46);
+  bar.drag(4);
+  bar.letGo();
+  expect(bar.names().slice(0, 6)).toEqual(["Tester2", "Tester3", "Tester4", "Tester5", "Tester1", "Tester6"]);
 });

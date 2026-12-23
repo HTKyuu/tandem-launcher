@@ -44,7 +44,7 @@
 
 /* The same colors on solid ground: the page at 0 % transparency, and at every
    value whatever lies above it, and a row with a warning. */
-:root, .pop, .list, .menu, .notice, .m[data-warn] {
+:root, .pop, .list, .menu, .notice, .lifted, .m[data-warn] {
   --float: color-mix(in srgb, var(--over) 97%, transparent);
   --glass: var(--bg);
   --mute: var(--solid-mute); --faint: var(--solid-mute);
@@ -459,7 +459,10 @@ h2, h3 { font-size: 14px; font-weight: 600; }
   align-items: center;
   gap: 8px;
   max-width: 220px;
-  padding: 4px 11px 4px 4px;
+  height: 32px;
+  padding: 0 11px 0 4px;
+  /* Lines scroll, and to the side it is dragged. */
+  touch-action: pan-y;
   border-radius: 99px;
   background: var(--soft);
   box-shadow: var(--rim);
@@ -472,6 +475,10 @@ h2, h3 { font-size: 14px; font-weight: 600; }
 .ac:focus-visible { outline-offset: -2px; }
 .ac .av { width: 24px; height: 24px; font-size: 11px; }
 .ac[aria-pressed="true"] .av { background: var(--solid-act); }
+.who { min-width: 26px; display: grid; text-align: left; line-height: 16px; }
+/* Below the name, so that nobody gets wider or narrower when the first one changes. */
+.main { font-size: 10px; line-height: 10px; color: var(--mute); }
+.main:empty { display: none; }
 .ac small { flex: none; font-size: 12px; color: var(--fg); text-decoration: underline; text-underline-offset: 2px; }
 .ac[aria-disabled="true"] { cursor: default; transform: none; }
 .ac[aria-disabled="true"] small { color: var(--faint); text-decoration: none; }
@@ -487,6 +494,26 @@ h2, h3 { font-size: 14px; font-weight: 600; }
   border-radius: 50%;
   background: var(--fg);
 }
+
+/* Dragging: everybody glides to a new place, but the dragged one follows the
+   pointer. reorder.ts makes the copy that is seen of it and reads the time here. */
+.players[data-sorting] { cursor: grabbing; }
+.players[data-sorting] .ac { transition: transform 200ms var(--ease-out); }
+.players[data-sorting] .ac[data-lifted] { opacity: 0; transform: none; transition: none; }
+.players[data-still] .ac { transition: none; }
+.lifted {
+  position: fixed;
+  z-index: 8;
+  left: 0;
+  top: 0;
+  border-radius: 99px;
+  box-shadow: 0 4px 14px #0005;
+  text-shadow: none;
+  color: var(--fg);
+  will-change: transform;
+}
+.lifted .ac:not([aria-pressed="true"]) { background: var(--over); }
+.lifted[data-landing] { transition: transform 200ms var(--ease-out); }
 
 .go { display: flex; align-items: end; gap: 8px; margin-top: 10px; }
 .go > label, .drop {
@@ -693,7 +720,7 @@ button.fld:active { transform: none; }
 @media (prefers-reduced-motion: reduce) {
   button, button:active { transition: none; transform: none; }
   .fold { transition-property: opacity; }
-  .fd .i, .tg::after { transition: none; }
+  .fd .i, .tg::after, .players[data-sorting] .ac, .lifted[data-landing] { transition: none; }
   .pop, .pop[data-open], .notice, .notice[data-out], .item[data-out] { transform: none; }
   .cp .sw .i, .cp[data-done] .sw .i:first-child { transform: none; filter: none; }
   @starting-style {
