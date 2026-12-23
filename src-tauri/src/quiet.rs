@@ -14,11 +14,20 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, SHOW_WINDOW_CMD, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE, SetForegroundWindow,
-    ShowWindowAsync, WINDOWPLACEMENT,
+    ShowWindowAsync, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
 };
 use windows::core::BOOL;
 
 use crate::processes::{Process, ROBLOX, list};
+
+/// How large a window is, in the pixels of all screens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowArea {
+    Exact(RECT),
+    /// It is minimized, and fills its screen once it is restored. That is the
+    /// screen with this area, which it had before it was maximized.
+    Maximized(RECT),
+}
 
 /// A client, safe against a reused process id: keeps its handle open.
 pub struct Client(Process);
@@ -82,13 +91,10 @@ impl Client {
         }
     }
 
-    /// The size of the front one of its windows in pixels, width first. Of a
-    /// minimized one, also if `hide` hid it, the size it has once it is restored.
-    pub fn window_size(&self) -> Option<(u32, u32)> {
-        let area = area_of(*self.windows().first()?)?;
-        let width = u32::try_from(area.right - area.left).ok()?;
-        let height = u32::try_from(area.bottom - area.top).ok()?;
-        Some((width, height))
+    /// Of the front one of its windows. Of a minimized one, also if `hide` hid it,
+    /// the area it has once it is restored.
+    pub fn window_area(&self) -> Option<WindowArea> {
+        area_of(*self.windows().first()?)
     }
 
     /// The windows that are visible or that `hide` hid.
@@ -186,7 +192,7 @@ fn show_window(window: HWND, how: SHOW_WINDOW_CMD) {
 }
 
 /// Where the window is, or where it goes once it is restored.
-fn area_of(window: HWND) -> Option<RECT> {
+fn area_of(window: HWND) -> Option<WindowArea> {
     let mut placement = WINDOWPLACEMENT {
         length: size_of::<WINDOWPLACEMENT>() as u32,
         ..Default::default()
@@ -198,11 +204,14 @@ fn area_of(window: HWND) -> Option<RECT> {
         if IsIconic(window).as_bool() {
             GetWindowPlacement(window, &mut placement).ok()?;
             area = placement.rcNormalPosition;
+            if placement.flags.contains(WPF_RESTORETOMAXIMIZED) {
+                return Some(WindowArea::Maximized(area));
+            }
         } else {
             GetWindowRect(window, &mut area).ok()?;
         }
     }
-    Some(area)
+    Some(WindowArea::Exact(area))
 }
 
 pub(crate) fn is_visible(window: HWND) -> bool {
@@ -555,21 +564,35 @@ mod tests {
         let helper = Helper::start("normal");
         let client = helper.client();
         soon(|| helper.main(), SHOWN);
-        let size = client.window_size();
-        assert_eq!(size, Some((240, 80)));
+        let normal = RECT {
+            right: 240,
+            bottom: 80,
+            ..RECT::default()
+        };
+        let area = Some(WindowArea::Exact(normal));
+        assert_eq!(client.window_area(), area);
 
         client.hide();
         soon(|| helper.main(), HIDDEN);
-        assert_eq!(client.window_size(), size);
+        assert_eq!(client.window_area(), area);
 
         client.put_back();
         soon(|| helper.main().visible, true);
-        assert_eq!(client.window_size(), size);
+        assert_eq!(client.window_area(), area);
+        assert_eq!(Helper::start("windowless").client().window_area(), None);
 
         let maximized = Helper::start("maximized");
+        let client = maximized.client();
         soon(|| maximized.main().maximized, true);
-        assert_eq!(maximized.client().window_size(), Some((260, 90)));
-        assert_eq!(Helper::start("windowless").client().window_size(), None);
+        let large = RECT {
+            right: 260,
+            bottom: 90,
+            ..RECT::default()
+        };
+        assert_eq!(client.window_area(), Some(WindowArea::Exact(large)));
+        client.hide();
+        soon(|| maximized.main(), HIDDEN);
+        assert_eq!(client.window_area(), Some(WindowArea::Maximized(normal)));
     }
 
     #[test]

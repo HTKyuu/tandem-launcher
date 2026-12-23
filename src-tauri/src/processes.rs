@@ -17,7 +17,9 @@ use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, HANDLE, HWND, LPARAM, WAIT
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::ProcessStatus::{
+    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
@@ -327,6 +329,18 @@ impl Process {
         unsafe { K32GetProcessMemoryInfo(self.handle(), &mut memory, size) }
             .as_bool()
             .then_some(memory)
+    }
+
+    /// How many bytes it has in RAM that it shares with no other process. None if
+    /// this Windows doesn't tell.
+    pub(crate) fn private_in_ram(&self) -> Option<u64> {
+        let mut memory = PROCESS_MEMORY_COUNTERS_EX2::default();
+        let size = size_of_val(&memory) as u32;
+        // SAFETY: the handle has the right to query, and `memory` has the given
+        // size, begins like the smaller struct and outlives the call.
+        unsafe { K32GetProcessMemoryInfo(self.handle(), (&raw mut memory).cast(), size) }
+            .as_bool()
+            .then_some(memory.PrivateWorkingSetSize as u64)
     }
 
     pub(crate) fn is_running(&self) -> bool {

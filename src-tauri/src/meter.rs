@@ -67,6 +67,9 @@ pub struct Meter {
 }
 
 struct Question {
+    /// Not when its turn comes: the first reading can take a while, and also
+    /// answers what was asked meanwhile.
+    asked_at: Instant,
     pids: Vec<u32>,
     answer: oneshot::Sender<Option<Reading>>,
 }
@@ -74,8 +77,12 @@ struct Question {
 impl Meter {
     /// Only measures Roblox clients.
     pub fn start() -> Meter {
+        Meter::of_program(ROBLOX)
+    }
+
+    fn of_program(name: &'static str) -> Meter {
         let (questions, receiver) = mpsc::channel();
-        thread::spawn(move || answer(&receiver));
+        thread::spawn(move || answer(&receiver, name));
         Meter { questions }
     }
 
@@ -83,17 +90,22 @@ impl Meter {
     /// answer, also if it is about others. None if Windows can't tell.
     pub async fn read(&self, pids: Vec<u32>) -> Option<Reading> {
         let (answer, reading) = oneshot::channel();
-        self.questions.send(Question { pids, answer }).ok()?;
+        let question = Question {
+            asked_at: Instant::now(),
+            pids,
+            answer,
+        };
+        self.questions.send(question).ok()?;
         reading.await.ok()?
     }
 }
 
-fn answer(questions: &Receiver<Question>) {
+fn answer(questions: &Receiver<Question>, program: &'static str) {
     while let Ok(mut question) = questions.recv() {
-        let mut gauge = Gauge::new(ROBLOX);
+        let mut gauge = Gauge::new(program);
         let mut paced = Paced::default();
         loop {
-            let reading = paced.read(Instant::now(), || gauge.measure(&question.pids));
+            let reading = paced.read(question.asked_at, || gauge.measure(&question.pids));
             // Fails only if nobody waits for it anymore.
             let _ = question.answer.send(reading);
             match questions.recv_timeout(CLOSE_AFTER) {
@@ -166,10 +178,11 @@ impl CpuTime {
         })
     }
 
-    /// In percent of the whole computer. None if it was another process then.
+    /// In percent of the whole computer. None if it was another process then, or
+    /// if that is so long ago that the computer must have slept.
     fn percent_since(&self, before: &CpuTime, processors: u32) -> Option<f64> {
         let passed = self.at.duration_since(before.at);
-        if self.created != before.created || passed.is_zero() {
+        if self.created != before.created || passed.is_zero() || passed > CLOSE_AFTER {
             return None;
         }
         let used = self.used.saturating_sub(before.used);
@@ -243,6 +256,7 @@ impl Gauge {
                 continue;
             };
             let (time, memory) = (CpuTime::of(&process), process.memory());
+            let private = process.private_in_ram();
             // Asked last, because one that ended uses nothing anymore.
             let (Some(time), Some(memory), true) = (time, memory, process.is_running()) else {
                 continue;
@@ -256,10 +270,12 @@ impl Gauge {
                 look.clients.push(ClientUse {
                     pid,
                     cpu,
-                    ram: memory.WorkingSetSize as u64,
+                    // Without what it shares, like Task Manager. Older versions
+                    // of Windows don't tell that.
+                    ram: private.unwrap_or(memory.WorkingSetSize as u64),
                     reserved: memory.PagefileUsage as u64,
                     gpu: busy.flatten(),
-                    vram: gpu.memory.as_ref().map(|memory| sum(memory, pid)),
+                    vram: gpu.memory.as_ref().and_then(|memory| sum(memory, pid)),
                 });
             }
         }
@@ -381,10 +397,14 @@ fn busiest(engines: &Instances, pid: u32) -> Option<f64> {
     own.filter_map(|&(_, busy)| busy).reduce(f64::max)
 }
 
-/// The bytes it has on all graphics cards together.
-fn sum(memory: &Instances, pid: u32) -> u64 {
-    let own = memory.iter().filter(|(owner, _)| *owner == pid);
-    own.filter_map(|&(_, bytes)| bytes).sum::<f64>() as u64
+/// The bytes it has on all graphics cards together. None if Windows can't tell.
+fn sum(memory: &Instances, pid: u32) -> Option<u64> {
+    let mut own = memory.iter().filter(|(owner, _)| *owner == pid).peekable();
+    if own.peek().is_none() {
+        return Some(0);
+    }
+    let bytes = own.filter_map(|&(_, bytes)| bytes).reduce(|a, b| a + b)?;
+    Some(bytes as u64)
 }
 
 /// How many this computer has.
@@ -486,9 +506,14 @@ mod tests {
 
     /// Measures the helpers instead of Roblox.
     fn gauge() -> Gauge {
+        Gauge::new(own_name())
+    }
+
+    /// The file name of this program and so of every `Helper`.
+    fn own_name() -> &'static str {
         let path = env::current_exe().unwrap();
-        let name = path.file_name().unwrap().to_str().unwrap().to_string();
-        Gauge::new(name.leak())
+        let name = path.file_name().unwrap().to_str().unwrap();
+        name.to_string().leak()
     }
 
     fn pids(reading: &Reading) -> Vec<u32> {
@@ -514,6 +539,8 @@ mod tests {
         // Another process with the same id.
         assert_eq!(time(8, 108, 4).percent_since(&before, 16), None);
         assert_eq!(time(7, 100, 0).percent_since(&before, 16), None);
+        // The computer slept in between.
+        assert_eq!(time(7, 108, 3600).percent_since(&before, 16), None);
     }
 
     #[test]
@@ -562,6 +589,20 @@ mod tests {
         assert_eq!(busiest(&engines, 4), Some(0.0));
     }
 
+    #[test]
+    fn the_memory_on_all_graphics_cards_counts() {
+        let memory = vec![
+            (1, Some(300.0)),
+            (2, Some(7.0)),
+            (1, Some(20.0)),
+            (1, None),
+            (3, None),
+        ];
+        assert_eq!(sum(&memory, 1), Some(320));
+        assert_eq!(sum(&memory, 3), None);
+        assert_eq!(sum(&memory, 4), Some(0));
+    }
+
     /// Fails if Windows takes memory away from the helper because RAM is short.
     #[test]
     fn a_real_program_is_measured() {
@@ -576,6 +617,10 @@ mod tests {
         assert_eq!(client.pid, helper.pid());
         let share = client.ram as f64 / BALLAST as f64;
         assert!((0.8..1.2).contains(&share), "{client:?}");
+        // The rest is shared with other programs, like parts of Windows.
+        let process = Process::open(client.pid, own_name(), PROCESS_ACCESS_RIGHTS(0)).unwrap();
+        let in_ram = process.memory().unwrap().WorkingSetSize as u64;
+        assert!(client.ram < in_ram, "{client:?} {in_ram}");
         assert!(client.reserved >= BALLAST, "{client:?}");
         // One thread is busy, or less if others are too. It can seem to be more,
         // because Windows counts in steps of 16 ms and this test may be held up.
@@ -589,11 +634,11 @@ mod tests {
         // Others can keep it from running, but not for so long.
         let began = Instant::now();
         let mut cpu = client.cpu;
-        while cpu == 0.0 && began.elapsed() < Duration::from_secs(20) {
+        while cpu < one / 4.0 && began.elapsed() < Duration::from_secs(20) {
             thread::sleep(SECOND_LOOK_AFTER);
             cpu = gauge.measure(&[helper.pid()]).unwrap().clients[0].cpu;
         }
-        assert!(cpu > 0.0);
+        assert!(cpu >= one / 4.0, "{cpu} of {one}");
     }
 
     #[test]
@@ -632,11 +677,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_meter_answers() {
-        // No client of the person has this id, because it is this program's.
-        let ours = std::process::id();
-        let reading = Meter::start().read(vec![ours]).await.unwrap();
-        assert!(reading.clients.is_empty() && reading.free > 0);
+    async fn two_questions_at_once_get_the_same_answer() {
+        let helper = Helper::start("small");
+        let meter = Meter::of_program(own_name());
+
+        let ask = || meter.read(vec![helper.pid()]);
+        let (first, second) = tokio::join!(ask(), ask());
+
+        let first = first.unwrap();
+        assert_eq!(pids(&first), [helper.pid()]);
+        assert_eq!(second, Some(first));
     }
 
     /// `cargo test what_a_reading_costs -- --ignored --nocapture`

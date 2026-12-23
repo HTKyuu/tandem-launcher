@@ -73,6 +73,7 @@ export type Snapshot = {
 export type Usage = {
   userId: number;
   cpu: number;
+  /** Without what it shares with other programs, like "Memory" in Task Manager. */
   ram: number;
   /** What Windows keeps free for it, in RAM or in the swap file. */
   reserved: number;

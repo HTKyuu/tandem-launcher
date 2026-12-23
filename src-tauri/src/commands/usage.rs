@@ -2,6 +2,7 @@
 //! the same.
 
 use serde::Serialize;
+use windows::Win32::Foundation::RECT;
 
 use crate::meter::Reading;
 
@@ -47,6 +48,15 @@ pub struct WindowSize {
     pub height: u32,
 }
 
+impl WindowSize {
+    pub fn of(area: RECT) -> Option<WindowSize> {
+        Some(WindowSize {
+            width: u32::try_from(area.right - area.left).ok()?,
+            height: u32::try_from(area.bottom - area.top).ok()?,
+        })
+    }
+}
+
 impl Load {
     /// `clients` are the accounts with their process ids. Leaves out those that
     /// weren't measured.
@@ -65,7 +75,12 @@ impl Load {
         let accounts: Vec<Usage> = clients.iter().filter_map(measured).collect();
         let reserved: Vec<u64> = accounts.iter().map(|usage| usage.reserved).collect();
         Load {
-            total_cpu: accounts.iter().map(|usage| usage.cpu).sum(),
+            // Each is rounded a little, so the sum could be more.
+            total_cpu: accounts
+                .iter()
+                .map(|usage| usage.cpu)
+                .sum::<f64>()
+                .min(100.0),
             total_ram: accounts.iter().map(|usage| usage.ram).sum(),
             room_for: room_for(reading.free, &reserved),
             accounts,
@@ -139,6 +154,20 @@ mod tests {
     }
 
     #[test]
+    fn the_total_is_never_more_than_the_whole_computer() {
+        let busy = |pid| ClientUse {
+            cpu: 60.0,
+            ..client(pid, GB)
+        };
+        let reading = Reading {
+            clients: vec![busy(10), busy(20)],
+            free: 8 * GB,
+        };
+        let load = Load::new(&[(1, 10), (2, 20)], &reading);
+        assert_eq!(load.total_cpu, 100.0);
+    }
+
+    #[test]
     fn the_json_is_what_the_page_expects() {
         let reading = Reading {
             clients: vec![ClientUse {
@@ -156,13 +185,15 @@ mod tests {
             json!({ "accounts": [usage], "totalCpu": 1.25, "totalRam": 300, "roomFor": 2 });
         assert_eq!(serde_json::to_value(load).unwrap(), expected);
 
-        let size = WindowSize {
-            width: 816,
-            height: 638,
+        let area = RECT {
+            left: -900,
+            top: 40,
+            right: -84,
+            bottom: 678,
         };
         let details = Details {
             pid: 10,
-            window: Some(size),
+            window: WindowSize::of(area),
         };
         let expected = json!({ "pid": 10, "window": { "width": 816, "height": 638 } });
         assert_eq!(serde_json::to_value(details).unwrap(), expected);

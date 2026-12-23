@@ -22,12 +22,13 @@ use tauri::async_runtime::{spawn, spawn_blocking};
 use tauri::{AppHandle, Emitter, Manager, Window, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
 use tokio::sync::{Notify, mpsc, watch};
+use windows::Win32::Foundation::RECT;
 
 use crate::lock::{Lock, LockState};
 use crate::login;
 use crate::meter::Meter;
 use crate::model::Settings;
-use crate::quiet::Client;
+use crate::quiet::{Client, WindowArea};
 use crate::requests::Requests;
 use crate::sessions::roblox::RobloxStarter;
 use crate::storage::Store;
@@ -193,6 +194,18 @@ fn launcher(app: &AppHandle) -> Arc<Launcher<RobloxStarter, ThisComputer>> {
     app.state::<App>().launcher.clone()
 }
 
+/// The size of the screen the middle of this area is on, without the taskbar.
+/// Blocks until the main thread has answered.
+fn screen_with(app: &AppHandle, area: RECT) -> Option<WindowSize> {
+    let x = f64::from(area.left).midpoint(f64::from(area.right));
+    let y = f64::from(area.top).midpoint(f64::from(area.bottom));
+    let size = app.monitor_from_point(x, y).ok()??.work_area().size;
+    Some(WindowSize {
+        width: size.width,
+        height: size.height,
+    })
+}
+
 #[tauri::command]
 pub async fn get_state(app: AppHandle) -> Result<Snapshot, &'static str> {
     app.state::<App>().page_listens.notify_one();
@@ -279,8 +292,11 @@ pub async fn details(app: AppHandle, user_id: u64) -> Option<Details> {
     let clients = app.state::<App>().clients();
     let (_, pid) = clients.into_iter().find(|&(user, _)| user == user_id)?;
     let look = move || {
-        let size = Client::open(pid)?.window_size();
-        let window = size.map(|(width, height)| WindowSize { width, height });
+        let window = match Client::open(pid)?.window_area() {
+            Some(WindowArea::Exact(area)) => WindowSize::of(area),
+            Some(WindowArea::Maximized(before)) => screen_with(&app, before),
+            None => None,
+        };
         Some(Details { pid, window })
     };
     spawn_blocking(look).await.ok()?
