@@ -64,25 +64,33 @@ pub enum Notice {
 /// A client that was opened.
 #[derive(Debug)]
 pub struct Started {
-    pub pid: u32,
+    /// Names the client for `Starter::close`, also when an update replaced it.
+    pub handle: u64,
     pub events: mpsc::Receiver<LogEvent>,
     /// Comes when the client is gone, with an error if an update ended it and it
     /// couldn't be opened again.
     pub ended: oneshot::Receiver<Result<(), PlayError>>,
+    /// True while an update replaces the client.
+    pub updating: watch::Receiver<bool>,
 }
+
+/// Tells where to go right now. None if that isn't known yet.
+pub type Route = Arc<dyn Fn() -> Option<Target> + Send + Sync>;
 
 /// Opens and closes Roblox.
 pub trait Starter: Send + Sync {
-    /// Opens Roblox for the account. Dropping the future cancels that, and then
-    /// the starter itself closes what still opens.
+    /// Opens Roblox for the account. Asks the `route` right before that, and
+    /// again if an update makes it open once more. None if the route didn't
+    /// know: then nothing was opened. Dropping the future cancels the start,
+    /// and the starter itself closes what still opens.
     fn start(
         &self,
         user_id: u64,
-        target: &Target,
-    ) -> impl Future<Output = Result<Started, PlayError>> + Send;
+        route: Route,
+    ) -> impl Future<Output = Result<Option<Started>, PlayError>> + Send;
 
-    /// Closes a client by the process id in its `Started`.
-    fn close(&self, pid: u32) -> impl Future<Output = ()> + Send;
+    /// Closes a client by the `handle` in its `Started`.
+    fn close(&self, handle: u64) -> impl Future<Output = ()> + Send;
 }
 
 pub struct Sessions<S> {
@@ -111,24 +119,80 @@ struct Entry {
     run: u64,
     running: Running,
     /// Set once its Roblox is open.
-    pid: Option<u32>,
+    handle: Option<u64>,
     /// It is being closed, so nobody follows it anymore.
     closing: bool,
+    /// An update ended its client, and the next one isn't open yet.
+    updating: bool,
+    /// The game id its client was opened with.
+    sent_to: Option<String>,
+    /// How long others wait for its game id.
+    wait_until: Instant,
+}
+
+impl Entry {
+    /// The game id if it is in this place or on its way there.
+    fn server_in(&self, place_id: u64) -> Option<&String> {
+        match self.running.phase {
+            Phase::Starting => self.sent_to.as_ref(),
+            Phase::Joining | Phase::InGame => self
+                .running
+                .game_id
+                .as_ref()
+                .filter(|_| self.running.place_id == Some(place_id)),
+            Phase::InApp | Phase::Failed(_) => None,
+        }
+    }
+
+    fn set_updating(&mut self, updating: bool) {
+        self.updating = updating;
+        if updating {
+            self.running.phase = Phase::Starting;
+            self.running.game_id = None;
+            self.sent_to = None;
+        } else {
+            self.wait_until = Instant::now() + GAME_ID_WITHIN;
+            if self.running.place_id.is_none() {
+                self.running.phase = Phase::InApp;
+            }
+        }
+    }
+
+    /// Whether its log may still tell a game id of this place.
+    fn may_tell(&self, place_id: u64) -> bool {
+        self.running.place_id == Some(place_id) && Instant::now() < self.wait_until
+    }
 }
 
 /// The accounts of one `play`, and where they go.
 struct Group {
     place_id: Option<u64>,
     same_server: bool,
-    /// The first one's game id didn't get known, so the rest joins any server.
+    members: Mutex<Members>,
+}
+
+#[derive(Default)]
+struct Members {
+    /// The runs whose Roblox was opened, and the one from before that they
+    /// joined.
+    runs: Vec<u64>,
+    /// No game id got known in time, so the rest joins any server.
     gave_up: bool,
-    server: Option<String>,
-    /// The runs that are in that server or on their way. Without a server it is
-    /// the first one, whose game id the others wait for.
-    there: Vec<u64>,
-    wait_until: Instant,
-    /// Someone was started after giving up.
-    maybe_different: bool,
+}
+
+/// Removes the accounts of a `play` that weren't started when it ends, also if
+/// it is broken off.
+struct Unstarted<'a, S> {
+    inner: &'a Inner<S>,
+    runs: Vec<u64>,
+}
+
+impl<S> Drop for Unstarted<'_, S> {
+    fn drop(&mut self) {
+        self.inner.change(|entries| {
+            entries.retain(|entry| entry.handle.is_some() || !self.runs.contains(&entry.run));
+        });
+    }
 }
 
 impl<S: Starter + 'static> Sessions<S> {
@@ -158,18 +222,19 @@ impl<S: Starter + 'static> Sessions<S> {
     ) -> Vec<Notice> {
         let inner = &self.inner;
         let (accepted, mut notices) = inner.accept(users, place_id);
+        let _unstarted = Unstarted {
+            inner,
+            runs: accepted.iter().map(|&(run, _)| run).collect(),
+        };
         let _one_group = inner.one_group.lock().await;
-        let mut group = Group {
+        let group = Arc::new(Group {
             place_id,
             same_server,
-            gave_up: false,
-            server: None,
-            there: Vec::new(),
-            wait_until: Instant::now(),
-            maybe_different: false,
-        };
+            members: Mutex::default(),
+        });
         let late_timeouts = inner.late_timeouts.load(Ordering::SeqCst);
         let mut timed_out = false;
+        let mut maybe_different = false;
         for (run, user_id) in accepted {
             if timed_out {
                 if inner.remove(run).is_some() {
@@ -181,23 +246,17 @@ impl<S: Starter + 'static> Sessions<S> {
             if inner.is_gone(run) {
                 continue;
             }
-            let start = async {
-                let game_id = inner.server_for(&mut group).await;
-                if inner.late_timeouts.load(Ordering::SeqCst) != late_timeouts {
-                    return Err(PlayError::TimedOut);
-                }
-                let target = Target { place_id, game_id };
-                inner.starter.start(user_id, &target).await
-            };
             let result = tokio::select! {
                 biased;
-                result = start => result,
+                result = inner.start(&group, run, user_id, late_timeouts) => result,
                 () = inner.gone(run) => continue,
             };
             match result {
                 Ok(started) => {
                     if inner.clone().opened(run, started).await {
-                        group.opened(run);
+                        let mut members = locked(&group.members);
+                        members.runs.push(run);
+                        maybe_different |= members.gave_up;
                     }
                 }
                 Err(error) => {
@@ -208,7 +267,7 @@ impl<S: Starter + 'static> Sessions<S> {
                 }
             }
         }
-        if group.maybe_different {
+        if maybe_different {
             notices.push(Notice::MaybeDifferentServers);
         }
         notices
@@ -222,22 +281,22 @@ impl<S: Starter + 'static> Sessions<S> {
 
     /// Closes the account's Roblox, or cancels its start.
     pub async fn close(&self, user_id: u64) {
-        let pid = self.inner.change(|entries| {
+        let handle = self.inner.change(|entries| {
             let index = entries
                 .iter()
                 .position(|entry| entry.running.user_id == user_id)?;
             let entry = &mut entries[index];
             entry.closing = true;
-            if entry.pid.is_none() {
+            if entry.handle.is_none() {
                 // `play` notices that it is gone.
                 entries.remove(index);
                 return None;
             }
             // This one goes when its client has ended.
-            entry.pid
+            entry.handle
         });
-        if let Some(pid) = pid {
-            self.inner.starter.close(pid).await;
+        if let Some(handle) = handle {
+            self.inner.starter.close(handle).await;
         }
     }
 
@@ -253,23 +312,13 @@ impl<S: Starter + 'static> Sessions<S> {
     }
 }
 
-impl Group {
-    /// The account's Roblox is open.
-    fn opened(&mut self, run: u64) {
-        if self.gave_up {
-            self.maybe_different = true;
-            return;
-        }
-        if self.there.is_empty() {
-            self.wait_until = Instant::now() + GAME_ID_WITHIN;
-        }
-        self.there.push(run);
-    }
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl<S> Inner<S> {
     fn entries(&self) -> MutexGuard<'_, Vec<Entry>> {
-        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+        locked(&self.entries)
     }
 
     fn change<R>(&self, f: impl FnOnce(&mut Vec<Entry>) -> R) -> R {
@@ -299,8 +348,11 @@ impl<S> Inner<S> {
                         phase: Phase::Starting,
                         since_ms: now_ms(),
                     },
-                    pid: None,
+                    handle: None,
                     closing: false,
+                    updating: false,
+                    sent_to: None,
+                    wait_until: Instant::now(),
                 });
             }
         });
@@ -325,72 +377,125 @@ impl<S> Inner<S> {
         let _ = changes.wait_for(|_| self.is_gone(run)).await;
     }
 
-    /// The game id for the next account of the group. None if it is the first
-    /// one there, or if it just joins any server.
-    async fn server_for(&self, group: &mut Group) -> Option<String> {
-        let place_id = group.place_id?;
-        let mut changes = self.changes.subscribe();
-        while group.same_server && !group.gave_up {
-            if !group.there.iter().any(|&run| self.is_open(run)) {
-                let (run, server) = self.longest_in(place_id).unzip();
-                group.there = run.into_iter().collect();
-                group.server = server;
-                return group.server.clone();
+    /// Where the account goes now: to the server another one of its group is in
+    /// or on its way to. If that isn't known yet, it gives the time until which
+    /// to wait for it, or no time if an update has to be over first.
+    fn choose(&self, group: &Group, run: u64) -> Result<Target, Option<Instant>> {
+        let mut members = locked(&group.members);
+        let mut entries = self.entries();
+        let me = entries.iter().find(|entry| entry.run == run).ok_or(None)?;
+        // An update ended its client, and now it is opened once more.
+        let again = me.handle.is_some();
+        let game_id = match group.place_id {
+            Some(place_id) if group.same_server && !members.gave_up => {
+                let game_id = server_for(&entries, &mut members, place_id, run, again)?;
+                if members.gave_up && again {
+                    // `play` may have returned already.
+                    let _ = self.late_notices.send(Notice::MaybeDifferentServers);
+                }
+                game_id
             }
-            if group.server.is_some() {
-                return group.server.clone();
-            }
-
-            let first = group.there[0];
-            let known = changes.wait_for(|_| !self.is_open(first) || self.went_to(first).is_some());
-            let in_time = timeout_at(group.wait_until, known).await.is_ok();
-            match self.went_to(first) {
-                Some((Some(place), game_id)) if place == place_id => group.server = Some(game_id),
-                // A game id of another place is of no use here.
-                Some(_) => group.gave_up = true,
-                None if !in_time => group.gave_up = true,
-                // It ended, so the next one leads.
-                None => {}
-            }
+            _ => None,
+        };
+        if let Some(me) = entries.iter_mut().find(|entry| entry.run == run) {
+            me.sent_to = game_id.clone();
         }
-        None
-    }
-
-    fn is_open(&self, run: u64) -> bool {
-        let entries = self.entries();
-        entries
-            .iter()
-            .any(|entry| entry.run == run && !entry.closing)
-    }
-
-    /// The place and game id an open account went to, if it is known.
-    fn went_to(&self, run: u64) -> Option<(Option<u64>, String)> {
-        let entries = self.entries();
-        let entry = entries.iter().find(|e| e.run == run && !e.closing)?;
-        Some((entry.running.place_id, entry.running.game_id.clone()?))
-    }
-
-    /// The run and game id of the account that is in this place the longest.
-    fn longest_in(&self, place_id: u64) -> Option<(u64, String)> {
-        let entries = self.entries();
-        entries
-            .iter()
-            .filter(|entry| !entry.closing && entry.running.phase == Phase::InGame)
-            .filter(|entry| entry.running.place_id == Some(place_id))
-            .find_map(|entry| Some((entry.run, entry.running.game_id.clone()?)))
+        Ok(Target {
+            place_id: group.place_id,
+            game_id,
+        })
     }
 }
 
+/// The game id for this account. None if it leads, or if waiting for one didn't
+/// work out.
+fn server_for(
+    entries: &[Entry],
+    members: &mut Members,
+    place_id: u64,
+    run: u64,
+    again: bool,
+) -> Result<Option<String>, Option<Instant>> {
+    let others: Vec<&Entry> = entries
+        .iter()
+        .filter(|entry| entry.run != run && !entry.closing && members.runs.contains(&entry.run))
+        .collect();
+    if let Some(game_id) = others.iter().find_map(|entry| entry.server_in(place_id)) {
+        return Ok(Some(game_id.clone()));
+    }
+    if others.is_empty() {
+        // The one that is in this place the longest leads.
+        let longest = entries
+            .iter()
+            .filter(|entry| entry.run != run && !entry.closing)
+            .filter(|entry| entry.running.phase == Phase::InGame)
+            .find_map(|entry| Some((entry.run, entry.server_in(place_id)?.clone())));
+        return Ok(longest.map(|(run, game_id)| {
+            members.runs.push(run);
+            game_id
+        }));
+    }
+    if let Some(entry) = others
+        .iter()
+        .find(|entry| !entry.updating && entry.may_tell(place_id))
+    {
+        return Err(Some(entry.wait_until));
+    }
+    if others.iter().any(|entry| entry.updating) {
+        // Two that were ended by an update don't wait for each other.
+        return if again { Ok(None) } else { Err(None) };
+    }
+    members.gave_up = true;
+    Ok(None)
+}
+
 impl<S: Starter + 'static> Inner<S> {
+    /// Starts the account as soon as it is known where to.
+    async fn start(
+        self: &Arc<Self>,
+        group: &Arc<Group>,
+        run: u64,
+        user_id: u64,
+        late_timeouts: u64,
+    ) -> Result<Started, PlayError> {
+        let route: Route = {
+            let (inner, group) = (self.clone(), group.clone());
+            Arc::new(move || inner.choose(&group, run).ok())
+        };
+        let mut changes = self.changes.subscribe();
+        loop {
+            changes.mark_unchanged();
+            let chosen = self.choose(group, run);
+            if self.late_timeouts.load(Ordering::SeqCst) != late_timeouts {
+                return Err(PlayError::TimedOut);
+            }
+            match chosen {
+                Ok(_) => {
+                    // The route may have changed when its turn comes.
+                    if let Some(started) = self.starter.start(user_id, route.clone()).await? {
+                        return Ok(started);
+                    }
+                }
+                Err(Some(until)) => {
+                    let _ = timeout_at(until, changes.changed()).await;
+                }
+                Err(None) => {
+                    let _ = changes.changed().await;
+                }
+            }
+        }
+    }
+
     /// Notes that the account's Roblox is open, and follows it from now on. If
     /// the account was closed meanwhile, it closes that Roblox and is false.
     async fn opened(self: Arc<Self>, run: u64, started: Started) -> bool {
-        let pid = started.pid;
+        let handle = started.handle;
         let listed = self.change(|entries| {
             let Some(entry) = entries.iter_mut().find(|entry| entry.run == run) else {
                 return false;
             };
-            entry.pid = Some(pid);
+            entry.handle = Some(handle);
+            entry.wait_until = Instant::now() + GAME_ID_WITHIN;
             entry.running.since_ms = now_ms();
             if entry.running.place_id.is_none() {
                 entry.running.phase = Phase::InApp;
@@ -400,7 +505,7 @@ impl<S: Starter + 'static> Inner<S> {
         if listed {
             tokio::spawn(self.follow(run, started));
         } else {
-            self.starter.close(pid).await;
+            self.starter.close(handle).await;
         }
         listed
     }
@@ -410,6 +515,7 @@ impl<S: Starter + 'static> Inner<S> {
         let Started {
             mut events,
             mut ended,
+            mut updating,
             ..
         } = started;
         // The place and game id it went to last, unless it left there.
@@ -425,12 +531,20 @@ impl<S: Starter + 'static> Inner<S> {
                         LogEvent::Joining { .. } => join_until = Some(Instant::now() + JOIN_WITHIN),
                         LogEvent::Joined | LogEvent::Left => join_until = None,
                     }
-                    self.update(run, |running| hear(running, &mut server, event));
+                    self.update(run, |entry| hear(&mut entry.running, &mut server, event));
+                }
+                // After the events, which are still about the ended client.
+                Ok(()) = updating.changed() => {
+                    let updating = *updating.borrow_and_update();
+                    if updating {
+                        (server, join_until) = (None, None);
+                    }
+                    self.update(run, |entry| entry.set_updating(updating));
                 }
                 () = sleep_until(join_until.unwrap_or_else(Instant::now)), if join_until.is_some() => {
                     join_until = None;
-                    self.update(run, |running| {
-                        running.phase = Phase::Failed("Couldn't join".to_string());
+                    self.update(run, |entry| {
+                        entry.running.phase = Phase::Failed("Couldn't join".to_string());
                     });
                 }
             }
@@ -452,10 +566,10 @@ impl<S: Starter + 'static> Inner<S> {
         }
     }
 
-    fn update(&self, run: u64, f: impl FnOnce(&mut Running)) {
+    fn update(&self, run: u64, f: impl FnOnce(&mut Entry)) {
         self.change(|entries| {
             if let Some(entry) = entries.iter_mut().find(|entry| entry.run == run) {
-                f(&mut entry.running);
+                f(entry);
             }
         });
     }
@@ -533,9 +647,9 @@ mod tests {
         errors: HashMap<u64, PlayError>,
         /// When the log tells the game id, after Roblox opened.
         joins_after: Option<Duration>,
-        /// The clients by process id, which is the user id plus 100.
-        clients: HashMap<u32, Client>,
-        closed: Vec<u32>,
+        /// The clients by handle, which is the user id plus 100.
+        clients: HashMap<u64, Client>,
+        closed: Vec<u64>,
     }
 
     struct Client {
@@ -558,14 +672,14 @@ mod tests {
         }
 
         async fn say(&self, user_id: u64, event: LogEvent) {
-            let events = self.state().clients[&pid(user_id)].events.clone();
+            let events = self.state().clients[&handle(user_id)].events.clone();
             events.send(event).await.unwrap();
             // Time for it to be read.
             sleep(Duration::from_millis(1)).await;
         }
 
         async fn end(&self, user_id: u64, how: Result<(), PlayError>) {
-            let client = self.state().clients.remove(&pid(user_id)).unwrap();
+            let client = self.state().clients.remove(&handle(user_id)).unwrap();
             client.ended.send(how).unwrap();
             sleep(Duration::from_millis(1)).await;
         }
@@ -584,12 +698,15 @@ mod tests {
         }
     }
 
-    fn pid(user_id: u64) -> u32 {
-        user_id as u32 + 100
+    fn handle(user_id: u64) -> u64 {
+        user_id + 100
     }
 
     impl Starter for Fake {
-        async fn start(&self, user_id: u64, target: &Target) -> Result<Started, PlayError> {
+        async fn start(&self, user_id: u64, route: Route) -> Result<Option<Started>, PlayError> {
+            let Some(target) = route() else {
+                return Ok(None);
+            };
             let (error, joins_after) = {
                 let mut state = self.state();
                 assert!(!state.starting, "two starts at once");
@@ -620,19 +737,20 @@ mod tests {
                 events: sender,
                 ended: end,
             };
-            self.state().clients.insert(pid(user_id), client);
-            Ok(Started {
-                pid: pid(user_id),
+            self.state().clients.insert(handle(user_id), client);
+            Ok(Some(Started {
+                handle: handle(user_id),
                 events,
                 ended,
-            })
+                updating: watch::channel(false).1,
+            }))
         }
 
-        async fn close(&self, pid: u32) {
+        async fn close(&self, handle: u64) {
             sleep(SECOND).await;
             let mut state = self.state();
-            state.closed.push(pid);
-            state.clients.remove(&pid);
+            state.closed.push(handle);
+            state.clients.remove(&handle);
         }
     }
 
@@ -788,7 +906,7 @@ mod tests {
         fake.end(2, Ok(())).await;
         let closing = async {
             sleep(SECOND / 2).await;
-            let client = fake.state().clients.remove(&pid(3)).unwrap();
+            let client = fake.state().clients.remove(&handle(3)).unwrap();
             client.ended.send(Err(PlayError::NoConnection)).unwrap();
         };
         tokio::join!(sessions.close(3), closing);
@@ -1015,11 +1133,11 @@ mod tests {
         sessions.close(1).await;
         sleep(SECOND).await;
 
-        assert_eq!(fake.state().closed, [pid(1)]);
+        assert_eq!(fake.state().closed, [handle(1)]);
         assert_eq!(users(&sessions), [2]);
         // Nothing happens for an account that isn't running.
         sessions.close(1).await;
-        assert_eq!(fake.state().closed, [pid(1)]);
+        assert_eq!(fake.state().closed, [handle(1)]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1045,14 +1163,31 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_client_that_opens_just_after_closing_is_closed() {
         let (sessions, fake) = sessions(None);
-        let started = fake.start(1, &Target::default()).await.unwrap();
+        let started = fake.start(1, Arc::new(|| Some(Target::default()))).await;
+        let started = started.unwrap().unwrap();
 
         // No such run is listed anymore.
         let listed = sessions.inner.clone().opened(7, started).await;
 
         assert!(!listed);
-        assert_eq!(fake.state().closed, [pid(1)]);
+        assert_eq!(fake.state().closed, [handle(1)]);
         assert_eq!(sessions.running(), []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn breaking_play_off_forgets_who_has_not_started() {
+        let (sessions, fake) = sessions(Some(SECOND));
+        let playing = play(&sessions, &[1, 2, 3]);
+        sleep(OPENING + 2 * SECOND).await;
+        assert_eq!(users(&sessions), [1, 2, 3]);
+
+        playing.abort();
+        assert!(playing.await.unwrap_err().is_cancelled());
+
+        assert_eq!(users(&sessions), [1]);
+        assert_eq!(sessions.play(&[2, 3], Some(PLACE), true).await, []);
+        assert_eq!(users(&sessions), [1, 2, 3]);
+        assert!(fake.state().closed.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

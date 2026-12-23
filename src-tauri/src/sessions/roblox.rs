@@ -10,12 +10,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 use std::{env, fs, io, thread};
 
-use tokio::sync::{Notify, OwnedMutexGuard, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedMutexGuard, mpsc, oneshot, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, sleep, timeout_at};
 
-use super::{PlayError, Started, Starter, now_ms};
-use crate::link::{Target, launch_link};
+use super::{PlayError, Route, Started, Starter, now_ms};
+use crate::link::launch_link;
 use crate::log_reader::{LogEvent, find_log, follow};
 use crate::model::Secret;
 use crate::processes::{self, Opened, StartError};
@@ -29,8 +29,9 @@ const LOG_WITHIN: Duration = Duration::from_secs(15);
 /// didn't join yet. An outdated one ends 2 to 3 seconds after it was found. If two did that at
 /// once, nobody could tell whose client the update opens again.
 const SETTLES_WITHIN: Duration = Duration::from_secs(5);
-/// Without a place, a client that lived longer didn't end for an update.
+/// A client that lived longer didn't end for an update.
 const EARLY: Duration = Duration::from_secs(15);
+const EARLY_WITH_PLACE: Duration = Duration::from_secs(60);
 /// The installer may appear just after the client has ended.
 const SIGNS_WITHIN: Duration = Duration::from_secs(2);
 const UPDATE_WITHIN: Duration = Duration::from_secs(120);
@@ -173,9 +174,10 @@ struct Inner<W> {
     turn: Arc<tokio::sync::Mutex<HashSet<PathBuf>>>,
     /// Counts the clients that didn't come in time.
     timeouts: AtomicU64,
-    /// By the process id in their `Started`. It keeps naming the client when an
-    /// update replaced it by another one.
-    clients: Mutex<HashMap<u32, Client>>,
+    /// By the handle in their `Started`.
+    clients: Mutex<HashMap<u64, Client>>,
+    /// Counts the handles. Windows reuses process ids, so those won't do.
+    handles: AtomicU64,
 }
 
 /// Only who has this may open a client or look for its log, or two could get
@@ -193,16 +195,10 @@ struct Client {
 struct Found {
     pid: u32,
     directly: bool,
+    began: Instant,
     /// Its log isn't older than this.
     since: SystemTime,
     at: Instant,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Progress {
-    Nothing,
-    Joining,
-    Joined,
 }
 
 /// How it goes on after an update.
@@ -233,13 +229,14 @@ impl<W> RobloxStarter<W> {
                 turn: Arc::default(),
                 timeouts: AtomicU64::new(0),
                 clients: Mutex::default(),
+                handles: AtomicU64::new(0),
             }),
         }
     }
 }
 
 impl<W: System + 'static> Starter for RobloxStarter<W> {
-    async fn start(&self, user_id: u64, target: &Target) -> Result<Started, PlayError> {
+    async fn start(&self, user_id: u64, route: Route) -> Result<Option<Started>, PlayError> {
         let timeouts = self.inner.timeouts.load(Ordering::SeqCst);
         let turn = self.inner.turn.clone().lock_owned().await;
         if self.inner.timeouts.load(Ordering::SeqCst) != timeouts {
@@ -251,19 +248,19 @@ impl<W: System + 'static> Starter for RobloxStarter<W> {
         let (accept, accepted) = oneshot::channel();
         // On its own, so that cancelling this breaks nothing off halfway.
         let run = self.inner.clone();
-        tokio::spawn(run.run(user_id, target.clone(), turn, answer, accepted));
+        tokio::spawn(run.run(user_id, route, turn, answer, accepted));
         let result = result.await.unwrap_or(Err(PlayError::Other));
         let _ = accept.send(());
         result
     }
 
-    async fn close(&self, pid: u32) {
-        self.inner.close(pid).await;
+    async fn close(&self, handle: u64) {
+        self.inner.close(handle).await;
     }
 }
 
 impl<W> Inner<W> {
-    fn clients(&self) -> MutexGuard<'_, HashMap<u32, Client>> {
+    fn clients(&self) -> MutexGuard<'_, HashMap<u64, Client>> {
         self.clients.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -273,16 +270,16 @@ impl<W> Inner<W> {
         PlayError::TimedOut
     }
 
-    fn is_closing(&self, name: u32) -> bool {
+    fn is_closing(&self, handle: u64) -> bool {
         self.clients()
-            .get(&name)
+            .get(&handle)
             .is_some_and(|client| client.closing)
     }
 
     /// Notes which client there is now. True if it has to be closed.
-    fn set_client(&self, name: u32, pid: Option<u32>) -> bool {
+    fn set_client(&self, handle: u64, pid: Option<u32>) -> bool {
         let mut clients = self.clients();
-        clients.get_mut(&name).is_some_and(|client| {
+        clients.get_mut(&handle).is_some_and(|client| {
             client.pid = pid;
             client.closing
         })
@@ -295,95 +292,99 @@ impl<W: System + 'static> Inner<W> {
     async fn run(
         self: Arc<Self>,
         user_id: u64,
-        target: Target,
-        turn: Turn,
-        answer: oneshot::Sender<Result<Started, PlayError>>,
+        route: Route,
+        mut turn: Turn,
+        answer: oneshot::Sender<Result<Option<Started>, PlayError>>,
         accepted: oneshot::Receiver<()>,
     ) {
-        let opened = self.open(user_id, &target, || answer.is_closed()).await;
-        let mut client = match opened {
-            Ok(Some(client)) => client,
-            Ok(None) => return,
+        let cancelled = || answer.is_closed();
+        let opened = self.open(user_id, &route, &mut turn, cancelled).await;
+        let (mut client, with_place) = match opened {
+            Ok(Some(opened)) => opened,
+            Ok(None) => {
+                let _ = answer.send(Ok(None));
+                return;
+            }
             Err(error) => {
                 let _ = answer.send(Err(error));
                 return;
             }
         };
-        let name = client.pid;
+        let handle = self.handles.fetch_add(1, Ordering::Relaxed);
         let new = Client {
-            pid: Some(name),
+            pid: Some(client.pid),
             closing: false,
         };
-        self.clients().insert(name, new);
+        self.clients().insert(handle, new);
         let (events, receiver) = mpsc::channel(16);
         let (ended, end) = oneshot::channel();
-        let _ = answer.send(Ok(Started {
-            pid: name,
+        let (updating, is_updating) = watch::channel(false);
+        let _ = answer.send(Ok(Some(Started {
+            handle,
             events: receiver,
             ended: end,
-        }));
+            updating: is_updating,
+        })));
         if accepted.await.is_err() {
-            self.close(name).await;
+            self.close(handle).await;
         }
 
         let mut turn = Some(turn);
         let mut again = false;
         let result = loop {
             let known = self.system.clients().await;
-            let progress = self.watch(&client, &mut turn, &events).await;
-            self.set_client(name, None);
+            let joined = self.watch(&client, &mut turn, &events).await;
+            self.set_client(handle, None);
             let end = End {
                 directly: client.directly,
                 again,
-                with_place: target.place_id.is_some(),
-                joined: progress == Progress::Joined,
-                lived: client.at.elapsed(),
+                with_place,
+                joined,
+                lived: client.began.elapsed(),
                 installer_runs: false,
                 new_version: false,
             };
             let ended_at = SystemTime::now();
-            if !self.was_update(name, end, client.since).await {
+            if !self.was_update(handle, end, client.since).await {
                 break Ok(());
             }
-            if progress == Progress::Joining {
-                // Nothing comes of that join anymore.
-                let _ = events.send(LogEvent::Left).await;
-            }
+            updating.send_replace(true);
             // Also if it is being closed: the update may still open a client.
             let next = match known {
                 Some(known) => self.wait_for_update(known, &mut turn).await,
                 None => None,
             };
-            client = match next {
-                None => break Err(self.timed_out()),
-                Some(Next::Use(pid)) => Found {
+            client = match (next, &mut turn) {
+                (Some(Next::Use(pid)), _) => Found {
                     pid,
                     directly: false,
+                    began: Instant::now(),
                     since: ended_at,
                     at: Instant::now(),
                 },
-                Some(Next::StartAgain) => {
-                    let closing = || self.is_closing(name);
-                    match self.open(user_id, &target, closing).await {
+                (Some(Next::StartAgain), Some(turn)) => {
+                    match self.open_again(handle, user_id, &route, turn).await {
                         Ok(Some(client)) => client,
                         Ok(None) => break Ok(()),
                         Err(error) => break Err(error),
                     }
                 }
+                _ => break Err(self.timed_out()),
             };
             again = true;
-            if self.set_client(name, Some(client.pid)) {
+            updating.send_replace(false);
+            if self.set_client(handle, Some(client.pid)) {
                 self.system.close(client.pid).await;
             }
         };
-        self.clients().remove(&name);
+        self.clients().remove(&handle);
         let _ = ended.send(result);
     }
 
-    async fn close(&self, name: u32) {
+    async fn close(&self, handle: u64) {
         let current = {
             let mut clients = self.clients();
-            let Some(client) = clients.get_mut(&name) else {
+            let Some(client) = clients.get_mut(&handle) else {
                 return;
             };
             client.closing = true;
@@ -394,39 +395,72 @@ impl<W: System + 'static> Inner<W> {
         }
     }
 
-    /// Opens a client with a fresh ticket. None if it was cancelled before.
+    /// Opens a client once more, as soon as it is known where it goes. None if
+    /// it is being closed.
+    async fn open_again(
+        &self,
+        handle: u64,
+        user_id: u64,
+        route: &Route,
+        turn: &mut Turn,
+    ) -> Result<Option<Found>, PlayError> {
+        let closing = || self.is_closing(handle);
+        while !closing() {
+            if route().is_some()
+                && let Some((client, _)) = self.open(user_id, route, turn, closing).await?
+            {
+                return Ok(Some(client));
+            }
+            sleep(LOOK_EVERY).await;
+        }
+        Ok(None)
+    }
+
+    /// Opens a client with a fresh ticket, and tells whether it goes to a place.
+    /// None if it was cancelled before, or if the route isn't known yet.
     async fn open(
         &self,
         user_id: u64,
-        target: &Target,
+        route: &Route,
+        taken: &mut Turn,
         cancelled: impl Fn() -> bool,
-    ) -> Result<Option<Found>, PlayError> {
+    ) -> Result<Option<(Found, bool)>, PlayError> {
         let ticket = self.system.ticket(user_id).await?;
+        // The logs there are now belong to other clients, also if those ended
+        // before their log was found.
+        let folder = self.folder.join("logs");
+        let logs = spawn_blocking(move || files_in(&folder)).await;
+        taken.extend(logs.unwrap_or_default());
         if cancelled() {
             return Ok(None);
         }
-        let link = launch_link(&ticket, target, tracker(), now_ms());
-        let since = SystemTime::now();
+        let Some(target) = route() else {
+            return Ok(None);
+        };
+        let link = launch_link(&ticket, &target, tracker(), now_ms());
+        let (since, began) = (SystemTime::now(), Instant::now());
         let opened = self.system.open(&link).await.map_err(|error| match error {
             StartError::NotInstalled => PlayError::NotInstalled,
             StartError::TimedOut => self.timed_out(),
         })?;
-        Ok(Some(Found {
+        let client = Found {
             pid: opened.pid,
             directly: opened.directly,
+            began,
             since,
             at: Instant::now(),
-        }))
+        };
+        Ok(Some((client, target.place_id.is_some())))
     }
 
     /// Passes on what the client's log says until the client is gone. Gives the
-    /// turn away once the next one can start.
+    /// turn away once the next one can start. Returns whether it joined a game.
     async fn watch(
         &self,
         client: &Found,
         turn: &mut Option<Turn>,
         events: &mpsc::Sender<LogEvent>,
-    ) -> Progress {
+    ) -> bool {
         let (sender, mut log) = mpsc::channel(16);
         let joined = Notify::new();
         let settle = async {
@@ -444,21 +478,15 @@ impl<W: System + 'static> Inner<W> {
         let ended = self.system.ended(client.pid);
         tokio::pin!(settle, ended);
         let mut settled = false;
-        let mut progress = Progress::Nothing;
+        let mut has_joined = false;
         loop {
             tokio::select! {
                 biased;
-                () = &mut ended => return progress,
+                () = &mut ended => return has_joined,
                 Some(event) = log.recv() => {
-                    match event {
-                        LogEvent::Joined => {
-                            progress = Progress::Joined;
-                            joined.notify_one();
-                        }
-                        LogEvent::Joining { .. } if progress == Progress::Nothing => {
-                            progress = Progress::Joining;
-                        }
-                        _ => {}
+                    if event == LogEvent::Joined {
+                        has_joined = true;
+                        joined.notify_one();
                     }
                     let _ = events.send(event).await;
                 }
@@ -484,7 +512,7 @@ impl<W: System + 'static> Inner<W> {
         }
     }
 
-    async fn was_update(&self, name: u32, mut end: End, since: SystemTime) -> bool {
+    async fn was_update(&self, handle: u64, mut end: End, since: SystemTime) -> bool {
         let until = Instant::now() + SIGNS_WITHIN;
         while end.could_be_update() {
             let versions = self.folder.join("Versions");
@@ -494,7 +522,7 @@ impl<W: System + 'static> Inner<W> {
             if end.is_update() {
                 return true;
             }
-            if self.is_closing(name) || Instant::now() >= until {
+            if self.is_closing(handle) || Instant::now() >= until {
                 return false;
             }
             sleep(LOOK_EVERY).await;
@@ -574,23 +602,31 @@ impl End {
 
     fn could_be_update(&self) -> bool {
         let early = if self.with_place {
-            !self.joined
+            !self.joined && self.lived <= EARLY_WITH_PLACE
         } else {
-            self.lived < EARLY
+            self.lived <= EARLY
         };
         self.directly && !self.again && early
     }
 }
 
-/// Whether a version of Roblox was installed since then.
+/// Whether a version of the Roblox player was installed since then. Studio's
+/// versions are in the same folder.
 fn newer_version(versions: &Path, since: SystemTime) -> bool {
-    let Ok(entries) = fs::read_dir(versions) else {
-        return false;
+    files_in(versions).iter().any(|version| {
+        let created = version.metadata().and_then(|version| version.created());
+        created.is_ok_and(|at| at >= since)
+            && version.join("RobloxPlayerBeta.exe").is_file()
+            && !version.join("RobloxStudioBeta.exe").exists()
+    })
+}
+
+/// The paths of what is in the folder.
+fn files_in(folder: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return Vec::new();
     };
-    entries
-        .flatten()
-        .filter_map(|entry| entry.metadata().ok())
-        .any(|version| version.is_dir() && version.created().is_ok_and(|at| at >= since))
+    entries.flatten().map(|entry| entry.path()).collect()
 }
 
 /// A random number with twelve digits.
@@ -611,7 +647,9 @@ mod tests {
     use wiremock::matchers::any;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    use crate::link::Target;
     use crate::model::Account;
+    use crate::sessions::{Notice, Phase, Sessions};
 
     const SECOND: Duration = Duration::from_secs(1);
     const USER: u64 = 1000001;
@@ -637,6 +675,8 @@ mod tests {
         ticket_takes: Duration,
         /// When a client was opened, in seconds.
         opened: Vec<u64>,
+        /// The game id each of them was sent to.
+        sent_to: Vec<Option<String>>,
         opening: bool,
         closed: Vec<u32>,
     }
@@ -694,6 +734,10 @@ mod tests {
                 assert!(link.expose().contains(&ticket));
                 let after = world.began.elapsed().as_secs();
                 world.opened.push(after);
+                let game_id = link.expose().split_once("gameId%3D");
+                world
+                    .sent_to
+                    .push(game_id.map(|(_, id)| id[..36].to_string()));
             }
             if self.world().times_out {
                 sleep(120 * SECOND).await;
@@ -749,6 +793,7 @@ mod tests {
             tickets: 0,
             ticket_takes: Duration::ZERO,
             opened: Vec::new(),
+            sent_to: Vec::new(),
             opening: false,
             closed: Vec::new(),
         };
@@ -756,11 +801,22 @@ mod tests {
         (RobloxStarter::with(fake.clone(), folder), fake)
     }
 
-    fn place() -> Target {
-        Target {
-            place_id: Some(1818),
-            game_id: None,
-        }
+    fn place() -> Route {
+        Arc::new(|| {
+            Some(Target {
+                place_id: Some(1818),
+                game_id: None,
+            })
+        })
+    }
+
+    fn no_place() -> Route {
+        Arc::new(|| Some(Target::default()))
+    }
+
+    async fn start(starter: &RobloxStarter<Fake>, user_id: u64) -> Result<Started, PlayError> {
+        let started = starter.start(user_id, place()).await?;
+        Ok(started.expect("the route is known"))
     }
 
     fn is_over(started: &mut Started) -> bool {
@@ -770,13 +826,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn each_client_gets_its_own_log() {
         let (starter, fake) = starter(false);
-        let target = Target::default();
-        let (mut a, mut b) =
-            tokio::try_join!(starter.start(1, &target), starter.start(2, &target)).unwrap();
-        assert_ne!(a.pid, b.pid);
+        let (a, b) =
+            tokio::try_join!(starter.start(1, no_place()), starter.start(2, no_place())).unwrap();
+        let (mut a, mut b) = (a.unwrap(), b.unwrap());
+        assert_ne!(a.handle, b.handle);
 
-        fake.write(a.pid, JOINING);
-        fake.write(b.pid, JOINED);
+        fake.write(2, JOINING);
+        fake.write(3, JOINED);
 
         assert!(matches!(
             a.events.recv().await,
@@ -785,7 +841,7 @@ mod tests {
         assert_eq!(b.events.recv().await, Some(LogEvent::Joined));
         // Its end is told, and one that was opened by Fishstrap stays closed.
         fake.world().installer_runs = true;
-        fake.end(a.pid);
+        fake.end(2);
         a.ended.await.unwrap().unwrap();
         assert!(!is_over(&mut b));
         assert_eq!(fake.world().opened.len(), 2);
@@ -794,15 +850,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_client_without_a_log_never_gets_another_ones() {
         let (starter, fake) = starter(false);
-        let first = starter.start(1, &place()).await.unwrap();
-        fake.write(first.pid, JOINED);
+        let _first = start(&starter, 1).await.unwrap();
+        fake.write(2, JOINED);
 
         let opening = async {
             sleep(SECOND).await;
             fs::remove_file(fake.log(3)).unwrap();
         };
-        let target = place();
-        let (second, ()) = tokio::join!(starter.start(2, &target), opening);
+        let (second, ()) = tokio::join!(start(&starter, 2), opening);
         sleep(60 * SECOND).await;
 
         assert!(second.unwrap().events.try_recv().is_err());
@@ -813,9 +868,8 @@ mod tests {
         let (starter, fake) = starter(false);
         fake.world().ticket_takes = 5 * SECOND;
 
-        let target = place();
-        let start = tokio::time::timeout(SECOND, starter.start(1, &target));
-        assert!(start.await.is_err());
+        let first = tokio::time::timeout(SECOND, start(&starter, 1));
+        assert!(first.await.is_err());
         sleep(60 * SECOND).await;
 
         assert_eq!(fake.world().tickets, 1);
@@ -826,24 +880,22 @@ mod tests {
     async fn a_start_cancelled_while_opening_closes_the_client() {
         let (starter, fake) = starter(false);
 
-        let target = place();
-        let start = tokio::time::timeout(SECOND, starter.start(1, &target));
-        assert!(start.await.is_err());
+        let first = tokio::time::timeout(SECOND, start(&starter, 1));
+        assert!(first.await.is_err());
         // The same account again has to wait until that client is gone.
-        let again = starter.start(1, &target).await.unwrap();
+        let _again = start(&starter, 1).await.unwrap();
 
         assert_eq!(fake.world().closed, [2]);
-        assert_eq!(again.pid, 3);
         assert_eq!(fake.world().opened, [0, 3]);
         assert_eq!(fake.world().clients, [1, 3]);
     }
 
     /// Starts an outdated Roblox that ends after 3 seconds.
     async fn start_outdated(starter: &RobloxStarter<Fake>, fake: &Fake) -> Started {
-        let started = starter.start(1, &place()).await.unwrap();
+        let started = start(starter, 1).await.unwrap();
         sleep(3 * SECOND).await;
         fake.world().installer_runs = true;
-        fake.end(started.pid);
+        fake.end(2);
         started
     }
 
@@ -903,8 +955,7 @@ mod tests {
 
         // Its client may be there without being seen, so the next one can't
         // start now either.
-        let target = place();
-        let (ended, waiting) = tokio::join!(started.ended, starter.start(2, &target));
+        let (ended, waiting) = tokio::join!(started.ended, start(&starter, 2));
 
         assert_eq!(ended.unwrap(), Err(PlayError::TimedOut));
         assert_eq!(waiting.unwrap_err(), PlayError::TimedOut);
@@ -915,17 +966,16 @@ mod tests {
     async fn a_timeout_also_fails_the_starts_that_wait() {
         let (starter, fake) = starter(false);
         fake.world().times_out = true;
-        let target = place();
-        let start = tokio::time::timeout(SECOND, starter.start(1, &target));
-        assert!(start.await.is_err());
+        let first = tokio::time::timeout(SECOND, start(&starter, 1));
+        assert!(first.await.is_err());
 
         // The cancelled client may still open while this one would start.
-        let waiting = starter.start(2, &target).await;
+        let waiting = start(&starter, 2).await;
         assert_eq!(waiting.unwrap_err(), PlayError::TimedOut);
         assert_eq!(fake.world().opened, [0]);
 
         fake.world().times_out = false;
-        assert!(starter.start(2, &target).await.is_ok());
+        assert!(start(&starter, 2).await.is_ok());
     }
 
     #[tokio::test(start_paused = true)]
@@ -945,7 +995,7 @@ mod tests {
             assert_eq!(started.events.recv().await, Some(LogEvent::Joined));
 
             // It is closed by the process id of the first client.
-            starter.close(started.pid).await;
+            starter.close(started.handle).await;
             assert_eq!(fake.world().closed, [appeared]);
             started.ended.await.unwrap().unwrap();
             assert_eq!(fake.world().clients, [1]);
@@ -962,49 +1012,172 @@ mod tests {
                 sleep(20 * SECOND).await;
                 world().installer_runs = false;
             };
-            let target = Target::default();
-            tokio::join!(starter.start(2, &target), finish).0
+            tokio::join!(starter.start(2, no_place()), finish).0
         });
 
         // The first account is back before the second one is opened.
         assert_eq!(fake.world().opened.len(), 3);
-        assert_eq!((first.pid, second.unwrap().pid), (2, 4));
+        assert_ne!(first.handle, second.unwrap().unwrap().handle);
         assert_eq!(fake.world().clients, [1, 3, 4]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn another_accounts_client_is_not_taken_after_an_update() {
         let (starter, fake) = starter(true);
-        let first = starter.start(1, &place()).await.unwrap();
-        let second = starter.start(2, &place()).await.unwrap();
+        let first = start(&starter, 1).await.unwrap();
+        let _second = start(&starter, 2).await.unwrap();
         sleep(10 * SECOND).await;
 
         fake.world().installer_runs = true;
-        fake.end(first.pid);
+        fake.end(2);
         sleep(5 * SECOND).await;
         fake.world().installer_runs = false;
         sleep(10 * SECOND).await;
 
         assert_eq!(fake.world().opened.len(), 3);
-        starter.close(first.pid).await;
-        assert_eq!(fake.world().clients, [1, second.pid]);
+        starter.close(first.handle).await;
+        assert_eq!(fake.world().clients, [1, 3]);
+    }
+
+    const OTHER_GAME_ID: &str = "0a1b2c3d-4e5f-6789-abcd-ef0123456789";
+    const GAME_ID: &str = "c3f1a7e2-91d4-4c1b-9a55-0123456789ab";
+
+    type Playing = tokio::task::JoinHandle<Vec<Notice>>;
+
+    /// Two accounts started together in the same server. The Roblox of the first
+    /// is outdated.
+    async fn play_outdated() -> (Arc<Sessions<RobloxStarter<Fake>>>, Playing, Fake) {
+        let (starter, fake) = starter(true);
+        let sessions = Arc::new(Sessions::new(starter));
+        let ours = sessions.clone();
+        let playing = tokio::spawn(async move { ours.play(&[1, 2], Some(1818), true).await });
+        sleep(SECOND).await;
+        (sessions, playing, fake)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn others_get_the_game_id_from_after_an_update() {
+        for began_to_join in [false, true] {
+            let (sessions, playing, fake) = play_outdated().await;
+            if began_to_join {
+                fake.write(2, JOINING);
+            }
+            sleep(4 * SECOND).await;
+            fake.world().installer_runs = true;
+            fake.end(2);
+            // Longer than the others wait for a client that is open.
+            sleep(80 * SECOND).await;
+            // It is on its way again, so the join that broke off didn't fail.
+            assert_eq!(sessions.running()[0].phase, Phase::Starting);
+            fake.world().installer_runs = false;
+            sleep(10 * SECOND).await;
+            assert_eq!(fake.world().sent_to, [None, None]);
+            fake.write(3, &JOINING.replace(GAME_ID, OTHER_GAME_ID));
+
+            assert_eq!(playing.await.unwrap(), []);
+            assert_eq!(
+                fake.world().sent_to,
+                [None, None, Some(OTHER_GAME_ID.to_string())]
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_an_update_it_goes_where_the_others_are() {
+        for arrived in [true, false] {
+            let (_sessions, playing, fake) = play_outdated().await;
+            fake.write(2, JOINING);
+            // It hangs while joining, and the second one is sent there.
+            assert_eq!(playing.await.unwrap(), []);
+            if arrived {
+                fake.write(3, JOINING);
+                fake.write(3, JOINED);
+            }
+            sleep(SECOND).await;
+            fake.world().installer_runs = true;
+            fake.end(2);
+            sleep(5 * SECOND).await;
+            fake.world().installer_runs = false;
+            sleep(10 * SECOND).await;
+
+            let server = Some(GAME_ID.to_string());
+            assert_eq!(fake.world().sent_to, [None, server.clone(), server]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_that_were_updated_meet_again() {
+        let (_sessions, playing, fake) = play_outdated().await;
+        fake.write(2, JOINING);
+        assert_eq!(playing.await.unwrap(), []);
+        fake.world().installer_runs = true;
+        fake.end(2);
+        fake.end(3);
+        sleep(5 * SECOND).await;
+        fake.world().installer_runs = false;
+        sleep(10 * SECOND).await;
+        fake.write(4, &JOINING.replace(GAME_ID, OTHER_GAME_ID));
+        sleep(20 * SECOND).await;
+
+        let servers = [None, Some(GAME_ID), None, Some(OTHER_GAME_ID)];
+        assert_eq!(
+            fake.world().sent_to,
+            servers.map(|id| id.map(str::to_string))
+        );
+        assert_eq!(fake.world().clients, [1, 4, 5]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reused_process_id_is_not_mixed_up() {
+        let (starter, fake) = starter(true);
+        let first = start_outdated(&starter, &fake).await;
+        sleep(SECOND).await;
+        fake.world().installer_runs = false;
+        sleep(20 * SECOND).await;
+        assert_eq!(fake.world().clients, [1, 3]);
+
+        // The second account's client gets the process id the first one had.
+        fake.world().next_pid = 2;
+        let second = start(&starter, 2).await.unwrap();
+        starter.close(first.handle).await;
+        assert_eq!(fake.world().clients, [1, 2]);
+        starter.close(second.handle).await;
+        assert_eq!(fake.world().clients, [1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_log_of_a_client_that_ended_at_once_is_not_taken_for_the_next() {
+        let (starter, fake) = starter(false);
+        start(&starter, 1).await.unwrap();
+        // Before its log is looked for.
+        fake.end(2);
+        fake.write(2, JOINED);
+
+        let opening = async {
+            sleep(SECOND).await;
+            fs::remove_file(fake.log(3)).unwrap();
+        };
+        let (second, ()) = tokio::join!(start(&starter, 2), opening);
+        sleep(20 * SECOND).await;
+
+        assert!(second.unwrap().events.try_recv().is_err());
     }
 
     #[tokio::test(start_paused = true)]
     async fn closed_during_an_update_it_does_not_come_back() {
         for (appears, cancelled) in [(false, false), (true, false), (true, true)] {
             let (starter, fake) = starter(true);
-            let target = place();
             let mut started = None;
             if cancelled {
                 // Its first client is closed at once, and the update goes on.
                 fake.world().installer_runs = true;
-                let start = tokio::time::timeout(SECOND, starter.start(1, &target));
-                assert!(start.await.is_err());
+                let first = tokio::time::timeout(SECOND, start(&starter, 1));
+                assert!(first.await.is_err());
             } else {
-                started = Some(start_outdated(&starter, &fake).await);
+                let outdated = start_outdated(&starter, &fake).await;
                 sleep(5 * SECOND).await;
-                starter.close(2).await;
+                starter.close(outdated.handle).await;
+                started = Some(outdated);
             }
             sleep(10 * SECOND).await;
             if appears {
@@ -1025,12 +1198,12 @@ mod tests {
     async fn the_next_one_waits_until_an_update_is_ruled_out() {
         for joins in [false, true] {
             let (starter, fake) = starter(true);
-            let first = starter.start(1, &place()).await.unwrap();
+            let _first = start(&starter, 1).await.unwrap();
             if joins {
-                fake.write(first.pid, JOINED);
+                fake.write(2, JOINED);
             }
 
-            starter.start(2, &place()).await.unwrap();
+            start(&starter, 2).await.unwrap();
 
             // The first one is found after 2 seconds.
             let after = fake.world().opened[1];
@@ -1041,9 +1214,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_end_without_signs_of_an_update_is_final() {
         let (starter, fake) = starter(true);
-        let mut started = starter.start(1, &place()).await.unwrap();
+        let mut started = start(&starter, 1).await.unwrap();
 
-        fake.end(started.pid);
+        fake.end(2);
         sleep(SIGNS_WITHIN + SECOND).await;
 
         assert!(is_over(&mut started));
@@ -1052,17 +1225,18 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_unfinished_join_is_over_during_an_update() {
+    async fn an_update_is_told() {
         let (starter, fake) = starter(true);
-        let mut started = starter.start(1, &place()).await.unwrap();
-        fake.write(started.pid, JOINING);
-        let event = started.events.recv().await;
-        assert!(matches!(event, Some(LogEvent::Joining { .. })));
+        let mut started = start_outdated(&starter, &fake).await;
+        assert!(!*started.updating.borrow());
 
-        fake.world().installer_runs = true;
-        fake.end(started.pid);
+        started.updating.changed().await.unwrap();
+        assert!(*started.updating.borrow_and_update());
 
-        assert_eq!(started.events.recv().await, Some(LogEvent::Left));
+        fake.world().installer_runs = false;
+        started.updating.changed().await.unwrap();
+        assert!(!*started.updating.borrow());
+        assert_eq!(fake.world().clients, [1, 3]);
     }
 
     #[test]
@@ -1120,10 +1294,17 @@ mod tests {
             ),
             (
                 End {
-                    lived: 60 * SECOND,
+                    lived: 59 * SECOND,
                     ..update
                 },
                 true,
+            ),
+            (
+                End {
+                    lived: 61 * SECOND,
+                    ..update
+                },
+                false,
             ),
             (without_place, true),
             (
@@ -1140,15 +1321,31 @@ mod tests {
     }
 
     #[test]
-    fn sees_a_version_that_was_just_installed() {
+    fn sees_a_player_that_was_just_installed() {
         let dir = tempdir().unwrap();
-        fs::create_dir(dir.path().join("version-a")).unwrap();
-        fs::write(dir.path().join("file"), "").unwrap();
+        let install = |version: &str, programs: &[&str]| {
+            let folder = dir.path().join(version);
+            fs::create_dir(&folder).unwrap();
+            for program in programs {
+                fs::write(folder.join(program), "").unwrap();
+            }
+        };
         let now = SystemTime::now();
+        let before = now - 60 * SECOND;
+        assert!(!newer_version(&dir.path().join("missing"), before));
 
-        assert!(newer_version(dir.path(), now - 60 * SECOND));
+        install("version-a", &["RobloxStudioBeta.exe"]);
+        install(
+            "version-b",
+            &["RobloxStudioBeta.exe", "RobloxPlayerBeta.exe"],
+        );
+        install("version-c", &[]);
+        fs::write(dir.path().join("RobloxPlayerBeta.exe"), "").unwrap();
+        assert!(!newer_version(dir.path(), before));
+
+        install("version-d", &["RobloxPlayerBeta.exe"]);
+        assert!(newer_version(dir.path(), before));
         assert!(!newer_version(dir.path(), now + 60 * SECOND));
-        assert!(!newer_version(&dir.path().join("missing"), now));
     }
 
     fn logins(dir: &Path, server: &MockServer) -> Logins {
@@ -1286,8 +1483,7 @@ mod tests {
         let store = logins.store.clone();
         let starter = RobloxStarter::with(logins, dir.path().into());
 
-        let target = place();
-        let start = starter.start(USER, &target);
+        let start = starter.start(USER, place());
         let cancelled = tokio::time::timeout(Duration::from_millis(50), start).await;
         assert!(cancelled.is_err());
 
