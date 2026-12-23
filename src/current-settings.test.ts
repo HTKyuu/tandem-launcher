@@ -162,3 +162,36 @@ test("a call that breaks doesn't block the next one", async () => {
   await settled();
   expect(saves).toHaveLength(1);
 });
+
+test("a change on trial shows, but isn't saved", async () => {
+  page.trySettings({ transparency: 20 });
+  page.trySettings({ transparency: 30 });
+  expect(shown.map(({ transparency }) => transparency)).toEqual([0, 20, 30]);
+  await settled();
+  expect(saves).toEqual([]);
+});
+
+test("nothing from Rust undoes a change on trial", async () => {
+  page.trySettings({ transparency: 1 });
+  page.changeSettings({ transparency: 1 });
+  page.trySettings({ transparency: 30 });
+  await settled();
+  send({ ...start, transparency: 1, selected: [1] }, 6);
+  await saves[0].answer({ ...start, transparency: 1, selected: [1] }, 6);
+  expect(now()).toEqual({ ...start, transparency: 30, selected: [1] });
+  expect(shown.map(({ transparency }) => transparency)).toEqual([0, 1, 30, 30]);
+});
+
+test("saving ends the trial of that setting and no other", async () => {
+  page.trySettings({ transparency: 30 });
+  page.changeSettings({ theme: "dark" });
+  expect(now()).toEqual({ ...start, theme: "dark", transparency: 30 });
+  await settled();
+  // It isn't saved along with another one.
+  expect(saves[0].settings).toEqual({ ...start, theme: "dark" });
+  await saves[0].answer({ ...start, theme: "dark" }, 6);
+  page.changeSettings({ transparency: 40 });
+  await settled();
+  await saves[1].answer({ ...start, theme: "dark", transparency: 50 }, 7);
+  expect(now().transparency).toBe(50);
+});

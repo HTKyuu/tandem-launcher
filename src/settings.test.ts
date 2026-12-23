@@ -3,6 +3,7 @@ import type { Account, Settings, Snapshot } from "./state";
 
 vi.mock("./state", () => ({
   addAccount: vi.fn(),
+  openTransparencySettings: vi.fn(),
   removeAccount: vi.fn(),
   saveSettings: vi.fn(),
   setAutostart: vi.fn(),
@@ -44,6 +45,7 @@ beforeEach(async () => {
   theme = await import("./theme");
   current = await import("./current-settings");
   vi.mocked(api.addAccount).mockReset().mockResolvedValue();
+  vi.mocked(api.openTransparencySettings).mockReset().mockResolvedValue();
   vi.mocked(api.removeAccount).mockReset().mockResolvedValue();
   vi.mocked(api.setAutostart).mockReset().mockResolvedValue();
   vi.mocked(api.saveSettings).mockReset().mockImplementation(async (settings) => settings);
@@ -128,6 +130,14 @@ function mounted(change: Change = {}) {
     isOn: (name: string) => onOff(name).getAttribute("aria-checked") === "true",
     lineOf: (name: string) =>
       document.getElementById(onOff(name).getAttribute("aria-describedby")!)!.textContent,
+    lineBelow: (name: string) =>
+      document.getElementById(group(name).getAttribute("aria-describedby")!)!.textContent,
+    thumb: all("[role=slider]")[0],
+    /** What stands below the slider, null if nothing does. */
+    note: () => {
+      const note = all(".note")[0];
+      return note.hidden ? null : note.textContent;
+    },
     rows,
     button,
     /** The questions that can be seen. */
@@ -460,4 +470,116 @@ test("a held Enter that removed the last account doesn't open the login window",
   expect(clicks({ key: "Enter", repeat: true })).toBe(false);
   expect(clicks({ key: "Enter" })).toBe(true);
   expect(clicks({ key: "Tab", repeat: true })).toBe(true);
+});
+
+const BLUR = "Turn on transparency effects in Windows to blur what's behind.";
+
+/** A key on the slider. */
+async function slide(thumb: HTMLElement, key: string, type: "keydown" | "keyup" = "keydown") {
+  thumb.dispatchEvent(new KeyboardEvent(type, { key, bubbles: true, cancelable: true }));
+  await settled();
+}
+/** The transparencies Rust was asked to save. */
+const saved = () => vi.mocked(api.saveSettings).mock.calls.map(([{ transparency }]) => transparency);
+
+test("the slider shows the transparency", () => {
+  const { thumb, send } = mounted({ settings: { transparency: 40 } });
+  expect(document.getElementById(thumb.getAttribute("aria-labelledby")!)!.textContent).toBe("Transparency");
+  expect(thumb.getAttribute("aria-valuenow")).toBe("40");
+  send({ settings: { transparency: 70 } });
+  expect(thumb.getAttribute("aria-valuenow")).toBe("70");
+});
+
+test("the page follows every step, and only the last one is saved", async () => {
+  const { thumb } = mounted({ settings: { transparency: 40 } });
+  thumb.focus();
+  for (let i = 0; i < 30; i++) await slide(thumb, "ArrowRight");
+  expect(chosen.transparency).toBe(70);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(saved()).toEqual([]);
+  await slide(thumb, "ArrowRight", "keyup");
+  expect(saved()).toEqual([70]);
+});
+
+test("Rust hears at once when the window has to change, and then when it is let go", async () => {
+  const { thumb } = mounted();
+  thumb.focus();
+  await slide(thumb, "ArrowRight");
+  expect(saved()).toEqual([1]);
+  for (let i = 0; i < 9; i++) await slide(thumb, "PageUp");
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(saved()).toEqual([1]);
+  expect(chosen.transparency).toBe(91);
+  await slide(thumb, "End");
+  expect(saved()).toEqual([1, 100]);
+  await slide(thumb, "End", "keyup");
+  expect(saved()).toEqual([1, 100, 100]);
+});
+
+test("back and forth at the end, Rust hears of it at most ten times a second", async () => {
+  const { thumb } = mounted();
+  thumb.focus();
+  for (let i = 0; i < 40; i++) {
+    await slide(thumb, i % 2 ? "ArrowLeft" : "ArrowRight");
+    await vi.advanceTimersByTimeAsync(25);
+  }
+  await slide(thumb, "ArrowRight");
+  await vi.advanceTimersByTimeAsync(100);
+  expect(saved().length).toBeGreaterThan(1);
+  expect(saved().length).toBeLessThanOrEqual(12);
+  // The last word is right.
+  expect(saved().pop()).toBe(1);
+});
+
+test("without Windows' transparency effects, a line says how to get the blur", () => {
+  const { note, send } = mounted({ windowsTransparency: false });
+  expect(note()).toBeNull();
+  send({ settings: { transparency: 1 } });
+  expect(note()).toBe(`${BLUR}Open Windows settings`);
+  send({ settings: { transparency: 100 } });
+  expect(note()).not.toBeNull();
+  send({ windowsTransparency: true });
+  expect(note()).toBeNull();
+  send({ windowsTransparency: false, settings: { transparency: 0 } });
+  expect(note()).toBeNull();
+});
+
+test("screen readers are told that line only while it is there", () => {
+  const { thumb, send } = mounted({ windowsTransparency: false });
+  expect(thumb.hasAttribute("aria-describedby")).toBe(false);
+  send({ settings: { transparency: 30 } });
+  expect(document.getElementById(thumb.getAttribute("aria-describedby")!)!.textContent).toBe(BLUR);
+});
+
+test("its button opens Windows' settings, and leaves the focus at the slider when it goes", () => {
+  const { element, thumb, send } = mounted({ windowsTransparency: false, settings: { transparency: 30 } });
+  const button = element.querySelector<HTMLElement>(".note button")!;
+  button.focus();
+  button.click();
+  expect(api.openTransparencySettings).toHaveBeenCalledOnce();
+  // The person switched it on and comes back.
+  send({ windowsTransparency: true });
+  expect(document.activeElement).toBe(thumb);
+});
+
+test("Roblox windows can be hidden, all but the main one or none", () => {
+  const { labels, checked, choose, lineBelow } = mounted();
+  expect(labels("Roblox windows")).toEqual(["Hide all", "Only main shown", "Show all"]);
+  expect(checked("Roblox windows")).toEqual(["Hide all"]);
+  expect(lineBelow("Roblox windows")).toBe("What you see of accounts you start next");
+  choose("Roblox windows", "Only main shown");
+  expect(chosen.windows).toBe("onlyMain");
+  choose("Roblox windows", "Show all");
+  expect(chosen.windows).toBe("showAll");
+  expect(checked("Roblox windows")).toEqual(["Show all"]);
+});
+
+test("rejoining after an idle kick is off until it is switched on", () => {
+  const { onOff, isOn, lineOf } = mounted();
+  const REJOIN = "Rejoin after an idle kick";
+  expect(isOn(REJOIN)).toBe(false);
+  expect(lineOf(REJOIN)).toBe("Joins the same game again, but only after a kick for idling");
+  onOff(REJOIN).click();
+  expect(chosen.rejoin).toBe(true);
+  expect(isOn(REJOIN)).toBe(true);
 });

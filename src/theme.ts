@@ -40,6 +40,14 @@ export function showTheme(newTheme: Theme, newStyle: Style): void {
   applyTheme(theme, style, systemTheme().matches);
 }
 
-// Rust forces a chosen theme on the window, title bar included, and then this
-// gives that one. Back at "system", it changes to the one of Windows again.
+/** From 0, the solid window, to 100, where only text and lines are left. */
+export function showTransparency(percent: number): void {
+  const { dataset, style } = document.documentElement;
+  if (percent > 0) dataset.glass = "";
+  else delete dataset.glass;
+  style.setProperty("--clear", String(percent / 100));
+}
+
+// Rust forces a chosen theme on the window, and then this gives that one. Back at
+// "system", it changes to the one of Windows again.
 const systemTheme = () => matchMedia("(prefers-color-scheme: light)");

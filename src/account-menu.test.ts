@@ -99,6 +99,15 @@ test("a click outside closes the menu, one inside doesn't", () => {
   expect(document.activeElement).toBe(button);
 });
 
+test("pressing the title bar closes the menu, though no click follows", () => {
+  const { button, outside, isOpen } = mounted(accounts(2));
+  button.click();
+  // Like the slider and the dropdown, it may keep the press for itself.
+  outside.addEventListener("pointerdown", (event) => event.stopPropagation());
+  outside.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+  expect(isOpen()).toBe(false);
+});
+
 test("moving the focus on closes the menu and leaves the focus there", () => {
   const { button, outside, isOpen } = mounted(accounts(2));
   button.click();

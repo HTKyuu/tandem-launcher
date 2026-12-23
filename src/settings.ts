@@ -1,14 +1,25 @@
 import { MOST_ACCOUNTS } from "./account-menu";
-import { changeSettings, watchSettings } from "./current-settings";
+import { changeSettings, trySettings, watchSettings } from "./current-settings";
 import { avatar, h } from "./dom";
 import { setText } from "./home";
 import { addAccountButton, openLogin, watchLogin } from "./login";
 import { rowList } from "./rows";
-import { removeAccount, setAutostart, type Account, type Settings, type Snapshot } from "./state";
+import { slider } from "./slider";
+import {
+  openTransparencySettings,
+  removeAccount,
+  setAutostart,
+  type Account,
+  type Settings,
+  type Snapshot,
+} from "./state";
 import { watchLight } from "./theme";
 
 /** The state with the new autostart comes within this time after the answer. */
 const REPORTED_MS = 500;
+
+/** So often Rust hears of a slider that moves, at most. */
+const TELL_MS = 100;
 
 /** Empty until the first state. */
 export function settingsPage() {
@@ -31,7 +42,16 @@ export function settingsPage() {
     style.setLabel("tone", isLight ? "Silver" : "Graphite");
   });
 
+  const transparency = transparencySlider();
+  const windows = choice<Settings["windows"]>(
+    "Roblox windows",
+    { hideAll: "Hide all", onlyMain: "Only main shown", showAll: "Show all" },
+    (windows) => void changeSettings({ windows }),
+  );
+  windows.setLine("What you see of accounts you start next");
+
   const sameServer = onOff("Same server", (sameServer) => void changeSettings({ sameServer }));
+  const rejoin = onOff("Rejoin after an idle kick", (rejoin) => void changeSettings({ rejoin }));
   const fishstrap = onOff(
     "Start Roblox through Fishstrap",
     (useFishstrap) => void changeSettings({ useFishstrap }),
@@ -47,7 +67,10 @@ export function settingsPage() {
     h("div", { class: "hd" }, h("h2", {}, "Settings")),
     theme.element,
     style.element,
+    transparency.element,
+    windows.element,
     sameServer.element,
+    rejoin.element,
     fishstrap.element,
     autostart.element,
     h("div", { class: "hd" }, h("h2", {}, "Accounts"), count, add),
@@ -84,10 +107,13 @@ export function settingsPage() {
 
   function draw(): void {
     if (!state || !settings) return;
-    const { fishstrapInstalled } = state;
+    const { fishstrapInstalled, windowsTransparency } = state;
     theme.show(settings.theme);
     style.show(settings.style);
+    transparency.show(settings.transparency, windowsTransparency);
+    windows.show(settings.windows);
     sameServer.show(settings.sameServer, "Accounts started together join the same server");
+    rejoin.show(settings.rejoin, "Joins the same game again, but only after a kick for idling");
     // Only shown as off. What is saved counts again once it is installed.
     fishstrap.show(
       fishstrapInstalled && settings.useFishstrap,
@@ -129,6 +155,65 @@ function setting(name: string) {
     labels: { "aria-labelledby": id, "aria-describedby": line.id },
   };
 }
+
+/** The page follows every step at once. */
+function transparencySlider() {
+  const id = `setting-${++lastId}`;
+  const { element: control, thumb, show: showValue } = slider(id, move, letGo);
+  const line = h("p", { id: `${id}-line` }, "Turn on transparency effects in Windows to blur what's behind.");
+  const button = h(
+    "button",
+    { type: "button", class: "btn", onclick: () => void openTransparencySettings().catch(console.error) },
+    "Open Windows settings",
+  );
+  const note = h("div", { class: "note", hidden: true }, line, button);
+  const element = h("div", { class: "li" }, h("b", { id, class: "t" }, "Transparency"), control, note);
+
+  let now = 0;
+  /** What Rust knows while the slider moves, otherwise null. */
+  let told: number | null = null;
+  let waiting = 0;
+
+  function move(transparency: number): void {
+    told ??= now;
+    trySettings({ transparency });
+    tellRust();
+  }
+
+  /** Every time Rust writes a file, so it only hears of steps that change the
+   * window itself. */
+  function tellRust(): void {
+    if (told === null || waiting || behindPage(now) === behindPage(told)) return;
+    told = now;
+    void changeSettings({ transparency: now });
+    waiting = window.setTimeout(() => {
+      waiting = 0;
+      tellRust();
+    }, TELL_MS);
+  }
+
+  function letGo(transparency: number): void {
+    told = null;
+    void changeSettings({ transparency });
+  }
+
+  function show(transparency: number, windowsTransparency: boolean): void {
+    now = transparency;
+    showValue(transparency);
+    const isSharp = transparency > 0 && !windowsTransparency;
+    // The button is about to go.
+    if (!isSharp && note.contains(document.activeElement)) thumb.focus();
+    note.hidden = !isSharp;
+    if (isSharp) thumb.setAttribute("aria-describedby", line.id);
+    else thumb.removeAttribute("aria-describedby");
+  }
+
+  return { element, show };
+}
+
+/** What Rust puts behind the page: see `dress` in window.rs. */
+const behindPage = (transparency: number) =>
+  transparency === 0 ? "color" : transparency === 100 ? "nothing" : "glass";
 
 /** One of a few, as buttons next to each other. The arrow keys choose too. */
 function choice<Value extends string>(

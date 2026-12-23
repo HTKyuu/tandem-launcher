@@ -10,6 +10,10 @@ const paths = {
   copy: "M11 9h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-7a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2zM15 9V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h3",
   check: "m5 12.5 4.5 4.5L19 7.5",
   x: "M7 7l10 10M17 7 7 17",
+  minimize: "M6 12h12",
+  maximize: "M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z",
+  restore:
+    "M7 9h6a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2zM9.5 5H17a2 2 0 0 1 2 2v7.5",
   up: "m6 15 6-6 6 6",
   down: "m6 9 6 6 6-6",
   /** Filled, see styles.css. */

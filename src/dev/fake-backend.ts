@@ -2,6 +2,7 @@
 // http://localhost:1420/ with, for example, ?t=light&s=plain&tab=games&n=10&menu
 //   t=dark|light   theme, without it the system's
 //   s=plain|tone   style
+//   clear=…        transparency, 0 without it
 //   tab=…          home, games or settings
 //   n=…            number of accounts, 5 without it
 //   menu           opens the account menu
@@ -141,7 +142,7 @@ const state: Snapshot & { revision: number } = {
     selected: ids("sel", "3,4"),
     lastPlace: lastPlace === "" ? null : Number(lastPlace),
     windows: (query.get("windows") as Settings["windows"] | null) ?? "hideAll",
-    transparency: 0,
+    transparency: Number(query.get("clear") ?? 0),
     rejoin: false,
   },
   autostart: false,

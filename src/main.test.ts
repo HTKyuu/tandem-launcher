@@ -2,6 +2,10 @@ import { beforeEach, expect, test, vi } from "vitest";
 import { examples } from "./state.example";
 
 vi.mock("./state", () => ({
+  closeWindow: vi.fn(),
+  minimize: vi.fn(),
+  toggleMaximize: vi.fn(),
+  watchMaximized: vi.fn(),
   watchNotices: vi.fn(),
   watchState: vi.fn(),
   windowReady: vi.fn(),
@@ -19,6 +23,7 @@ beforeEach(async () => {
   window.matchMedia = vi.fn(() => ({ matches: false, addEventListener: vi.fn() }) as never);
   vi.spyOn(console, "error").mockImplementation(() => {});
   state = await import("./state");
+  vi.mocked(state.watchMaximized).mockReset().mockResolvedValue();
   vi.mocked(state.watchNotices).mockReset().mockResolvedValue();
   vi.mocked(state.watchState).mockReset().mockResolvedValue();
   vi.mocked(state.windowReady).mockReset().mockResolvedValue();
@@ -31,7 +36,7 @@ test("a normal start shows the window and no notice", async () => {
 });
 
 // Vitest fails by itself if a rejection isn't handled.
-test.each(["watchNotices", "watchState"] as const)(
+test.each(["watchMaximized", "watchNotices", "watchState"] as const)(
   "if %s fails at the start, a notice says so and the window still comes",
   async (name) => {
     vi.mocked(state[name]).mockRejectedValue("no answer");
@@ -54,6 +59,20 @@ test("Select in Games puts the game into the play bar", async () => {
   expect(field.value).toBe("1819");
   // And the bar tells Games.
   expect(select.map((button) => button.textContent)).toEqual(["Select", "Selected"]);
+});
+
+test("the title bar knows when the window is maximized", async () => {
+  vi.mocked(state.watchMaximized).mockImplementation(async (show) => show(true));
+  await import("./main");
+  await vi.waitFor(() => expect(document.querySelector(".top [aria-label=Restore]")).not.toBeNull());
+});
+
+test("the saved transparency is shown", async () => {
+  const [snapshot] = examples;
+  vi.mocked(state.watchState).mockImplementation(async (show) => show(snapshot));
+  await import("./main");
+  const { style } = document.documentElement;
+  await vi.waitFor(() => expect(style.getPropertyValue("--clear")).toBe("0.4"));
 });
 
 test("the window not answering is no unhandled rejection", async () => {

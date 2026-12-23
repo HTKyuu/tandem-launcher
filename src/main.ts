@@ -3,16 +3,19 @@ import { takeSettings, watchSettings } from "./current-settings";
 import { h } from "./dom";
 import { gamesPage } from "./games";
 import { homePage } from "./home";
-import { icon } from "./icons";
 import { notices, showNotice } from "./notices";
 import { playBar } from "./playbar";
 import { settingsPage } from "./settings";
-import { watchNotices, watchState, windowReady, type Snapshot } from "./state";
+import { watchMaximized, watchNotices, watchState, windowReady, type Snapshot } from "./state";
 import { tabs } from "./tabs";
-import { showTheme, startTheme } from "./theme";
+import { showTheme, showTransparency, startTheme } from "./theme";
+import { titleBar } from "./titlebar";
 
 startTheme();
-watchSettings(({ theme, style }) => showTheme(theme, style));
+watchSettings(({ theme, style, transparency }) => {
+  showTheme(theme, style);
+  showTransparency(transparency);
+});
 
 const home = homePage();
 const { nav, panels, open } = tabs((tab) => home.setVisible(tab === "home"));
@@ -22,10 +25,11 @@ panels.home.append(home.element);
 panels.games.append(games.element);
 panels.settings.append(settings.element);
 const accounts = accountMenu();
+const top = titleBar(accounts.element);
 const bar = playBar(() => open("home"), games.setChosen);
 
 document.body.append(
-  h("header", { class: "top" }, h("h1", {}, icon("logo"), "Tandem Launcher"), accounts.element),
+  top.element,
   nav,
   h("main", {}, ...Object.values(panels)),
   bar.element,
@@ -47,6 +51,7 @@ async function start(): Promise<void> {
     (await import("./dev/fake-backend")).install();
   }
   try {
+    await watchMaximized(top.showMaximized);
     await watchNotices(showNotice);
     await watchState(show);
   } catch (error) {

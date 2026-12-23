@@ -42,9 +42,13 @@ export function accountMenu() {
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && isOpen()) toggle(false, true);
   });
-  document.addEventListener("click", (event) => {
+  const closeOutside = (event: Event) => {
     if (isOpen() && !element.contains(event.target as Node)) toggle(false, false);
-  });
+  };
+  // Already the press: where that drags something, no click may follow. Before
+  // anything there keeps it for itself.
+  document.addEventListener("pointerdown", closeOutside, { capture: true });
+  document.addEventListener("click", closeOutside);
   // Nothing moves on a key, also if the mouse opened the menu.
   element.addEventListener("keydown", (event) => {
     if (event.key === "Tab") panel.toggleAttribute("data-instant", true);

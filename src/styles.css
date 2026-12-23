@@ -15,35 +15,86 @@
 /* The four color sets. applyTheme in theme.ts chooses one.
    fg text, mute quiet text, line and edge borders, soft a quiet area, sel a
    chosen item, act the main button (acth: under the pointer), over what lies
-   above the page. */
+   above the page. Rules use the names without "solid", which follow the
+   transparency. */
 :root {
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
 }
 :root,
 :root[data-colors="graphite"] {
   color-scheme: dark;
-  --bg: #141414; --fg: #f2f2f2; --mute: #a8a8a8; --line: #2a2a2a; --edge: #464646;
-  --soft: #1e1e1e; --sel: #363636; --hover: #282828; --act: #464646; --acth: #525252; --over: #262626;
+  --bg: #141414; --fg: #f2f2f2; --solid-mute: #a8a8a8; --solid-line: #2a2a2a; --solid-edge: #464646;
+  --solid-soft: #1e1e1e; --solid-sel: #363636; --solid-hover: #282828; --solid-act: #464646; --solid-acth: #525252; --over: #262626;
 }
 :root[data-colors="black"] {
   color-scheme: dark;
-  --bg: #000; --fg: #fff; --mute: #a3a3a3; --line: #262626; --edge: #404040;
-  --soft: #141414; --sel: #303030; --hover: #1c1c1c; --act: #3d3d3d; --acth: #4b4b4b; --over: #1a1a1a;
+  --bg: #000; --fg: #fff; --solid-mute: #a3a3a3; --solid-line: #262626; --solid-edge: #404040;
+  --solid-soft: #141414; --solid-sel: #303030; --solid-hover: #1c1c1c; --solid-act: #3d3d3d; --solid-acth: #4b4b4b; --over: #1a1a1a;
 }
 :root[data-colors="white"] {
   color-scheme: light;
-  --bg: #fff; --fg: #000; --mute: #616161; --line: #e4e4e4; --edge: #bdbdbd;
-  --soft: #f5f5f5; --sel: #dcdcdc; --hover: #ededed; --act: #c9c9c9; --acth: #bababa; --over: #fff;
+  --bg: #fff; --fg: #000; --solid-mute: #616161; --solid-line: #e4e4e4; --solid-edge: #bdbdbd;
+  --solid-soft: #f5f5f5; --solid-sel: #dcdcdc; --solid-hover: #ededed; --solid-act: #c9c9c9; --solid-acth: #bababa; --over: #fff;
 }
 :root[data-colors="silver"] {
   color-scheme: light;
-  --bg: #dcdcdc; --fg: #141414; --mute: #474747; --line: #c4c4c4; --edge: #9e9e9e;
-  --soft: #d0d0d0; --sel: #bcbcbc; --hover: #c7c7c7; --act: #a9a9a9; --acth: #9b9b9b; --over: #e4e4e4;
+  --bg: #dcdcdc; --fg: #141414; --solid-mute: #474747; --solid-line: #c4c4c4; --solid-edge: #9e9e9e;
+  --solid-soft: #d0d0d0; --solid-sel: #bcbcbc; --solid-hover: #c7c7c7; --solid-act: #a9a9a9; --solid-acth: #9b9b9b; --over: #e4e4e4;
+}
+
+/* The same colors on solid ground: the page at 0 % transparency, and at every
+   value whatever lies above it. */
+:root, .pop, .list, .notice {
+  --float: color-mix(in srgb, var(--over) 97%, transparent);
+  --glass: var(--bg);
+  --mute: var(--solid-mute); --faint: var(--solid-mute);
+  --line: var(--solid-line); --edge: var(--solid-edge);
+  --soft: var(--solid-soft); --sel: var(--solid-sel); --hover: var(--solid-hover);
+  --act: var(--solid-act); --acth: var(--solid-acth); --off: var(--solid-hover);
+  --lit: color-mix(in srgb, var(--fg) 34%, transparent);
+  --shine: color-mix(in srgb, var(--fg) 9%, transparent);
+  --rim: 0 0 transparent; --rim-on: 0 0 transparent;
+  --halo: transparent; --glow: none; --icon-glow: none; --line-glow: 0 0 transparent;
+}
+/* Above 0 % the page is glass. theme.ts sets --clear, from 0 to 1. Every area gets
+   thinner until only text and lines are left. For that the areas get a line of
+   their own (rim, and rim-on around a chosen one), and lines turn to a gray that
+   can be seen on black and on white. Quiet text gets as strong as the rest, and
+   everything glows softly in the color of the background, so that it can be read
+   over any desktop. */
+:root[data-glass] {
+  --left: calc((1 - var(--clear)) * 100%);
+  --gone: calc(var(--clear) * 100%);
+  /* Halfway the glass itself can be such a gray, so the lines wait. */
+  --late: calc(var(--clear) * var(--clear) * var(--clear) * 100%);
+  --halo: color-mix(in srgb, var(--bg) var(--gone), transparent);
+  --glass: color-mix(in srgb, var(--bg) var(--left), transparent);
+  --mute: color-mix(in srgb, var(--fg) calc(var(--clear) * 200%), var(--solid-mute));
+  --line: color-mix(in srgb, #808080a0 var(--late), var(--solid-line));
+  --edge: color-mix(in srgb, #808080 var(--late), var(--solid-edge));
+  --lit: color-mix(in srgb, #808080 var(--late), color-mix(in srgb, var(--fg) 34%, transparent));
+  --shine: color-mix(in srgb, #80808060 var(--late), color-mix(in srgb, var(--fg) 9%, transparent));
+  --soft: color-mix(in srgb, var(--solid-soft) var(--left), transparent);
+  --sel: color-mix(in srgb, var(--solid-sel) var(--left), transparent);
+  --act: color-mix(in srgb, var(--solid-act) var(--left), transparent);
+  --off: color-mix(in srgb, var(--solid-hover) var(--left), transparent);
+  /* Something is always left under the pointer. */
+  --hover: color-mix(in srgb, var(--solid-hover) var(--left), #80808040);
+  --acth: color-mix(in srgb, var(--solid-acth) var(--left), #80808040);
+  --line-glow: 0 0 4px var(--halo);
+  --rim: inset 0 0 0 1px color-mix(in srgb, var(--line) var(--gone), transparent);
+  --rim-on: inset 0 0 0 1px color-mix(in srgb, var(--fg) calc(var(--clear) * 80%), transparent), var(--line-glow);
+  /* One shadow alone is far too thin around letters. */
+  --glow:
+    0 0 2px var(--halo), 0 0 2px var(--halo), 0 0 2px var(--halo), 0 0 2px var(--halo),
+    0 0 3px var(--halo), 0 0 3px var(--halo), 0 0 3px var(--halo), 0 0 3px var(--halo),
+    0 0 4px var(--halo), 0 0 4px var(--halo), 0 0 8px var(--halo);
+  --icon-glow: drop-shadow(0 0 1px var(--halo)) drop-shadow(0 0 1px var(--halo)) drop-shadow(0 0 2px var(--halo));
 }
 
 /* Basics */
 * { box-sizing: border-box; margin: 0; }
-html { background: var(--bg); }
+html { background: var(--glass); }
 /* A thin line without a track. `scrollbar-width` and `scrollbar-color` would
    switch this off; they give arrows and nothing under the pointer. */
 ::-webkit-scrollbar { width: 10px; height: 10px; }
@@ -60,13 +111,13 @@ html { background: var(--bg); }
 body {
   height: 100vh;
   overflow: hidden;
-  background: var(--bg);
   color: var(--fg);
+  text-shadow: var(--glow);
   font: 400 13px/1.4 Onest, "Segoe UI", sans-serif;
   display: grid;
   grid: "top top" 50px "nav main" 1fr "dock dock" auto / 156px 1fr;
 }
-button, input { font: inherit; color: inherit; }
+button, input { font: inherit; color: inherit; text-shadow: inherit; }
 button {
   border: 0;
   background: none;
@@ -77,6 +128,8 @@ button {
 /* Not when pressed with a key. `:where`, so that a button that is off can say no. */
 button:active:where(:not(:focus-visible)) { transform: scale(0.97); }
 :focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
+/* Fields, lists and rows have a frame of their own. */
+:root[data-glass] :focus-visible:not(.fld, .list, .li) { box-shadow: 0 0 0 5px var(--halo); }
 ul { list-style: none; padding: 0; }
 .i {
   width: 15px;
@@ -88,9 +141,11 @@ ul { list-style: none; padding: 0; }
   stroke-width: 1.8;
   stroke-linecap: round;
   stroke-linejoin: round;
+  filter: var(--icon-glow);
 }
 .num { font-variant-numeric: tabular-nums; }
-.name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Cut off, but not the glow around it. */
+.name { min-width: 0; overflow: clip; overflow-clip-margin: 8px; text-overflow: ellipsis; white-space: nowrap; }
 /* Only for screen readers. */
 .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .add {
@@ -100,11 +155,12 @@ ul { list-style: none; padding: 0; }
   padding: 9px 12px;
   border-radius: 8px;
   background: var(--soft);
+  box-shadow: var(--rim);
   font-weight: 500;
   text-align: left;
 }
 .add:hover { background: var(--hover); }
-.add[aria-disabled="true"] { background: var(--soft); color: var(--mute); cursor: default; transform: none; }
+.add[aria-disabled="true"] { background: var(--soft); color: var(--faint); cursor: default; transform: none; }
 .av {
   width: 28px;
   height: 28px;
@@ -113,11 +169,13 @@ ul { list-style: none; padding: 0; }
   place-items: center;
   overflow: hidden;
   border-radius: 50%;
-  background: var(--sel);
+  background: var(--solid-sel);
   font-size: 12px;
   font-weight: 600;
   line-height: 1;
 }
+/* Pictures stay solid at every transparency. */
+.av, .th { --icon-glow: none; text-shadow: none; }
 .av img { display: block; width: 100%; height: 100%; object-fit: cover; }
 
 /* Frame */
@@ -127,11 +185,16 @@ ul { list-style: none; padding: 0; }
   z-index: 5;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 0 14px 0 18.5px;
+  gap: 8px;
+  padding: 0 10px 0 18.5px;
+  cursor: default;
+  user-select: none;
 }
-.top h1 { display: flex; align-items: center; gap: 9px; font-size: 14.5px; font-weight: 600; }
+.top h1 { flex: 1; display: flex; align-items: center; gap: 9px; font-size: 14.5px; font-weight: 600; }
 .top h1 .i { width: 19px; height: 19px; margin-top: 1px; }
+/* Centered, so far from the edge at the top, which resizes the window. */
+.win { display: flex; gap: 2px; }
+.win .x { width: 32px; height: 30px; }
 .tabs { grid-area: nav; display: flex; flex-direction: column; gap: 2px; padding: 4px 10px; }
 .tabs button {
   display: flex;
@@ -144,7 +207,7 @@ ul { list-style: none; padding: 0; }
   text-align: left;
 }
 .tabs button:hover { color: var(--fg); }
-.tabs button[aria-selected="true"] { background: var(--sel); color: var(--fg); }
+.tabs button[aria-selected="true"] { background: var(--sel); box-shadow: var(--rim-on); color: var(--fg); }
 main { grid-area: main; min-width: 0; min-height: 0; }
 /* The scrollbar has its place in the space on the right, also while there is none. */
 .page { height: 100%; overflow: hidden auto; scrollbar-gutter: stable; padding: 4px 8px 14px 12px; }
@@ -165,6 +228,7 @@ h2, h3 { font-size: 14px; font-weight: 600; }
   padding: 6px 5px 6px 8px;
   border-radius: 9px;
   background: var(--soft);
+  box-shadow: var(--rim);
 }
 .m .name { flex: 1; font-weight: 500; }
 .m small { flex: none; color: var(--mute); }
@@ -184,11 +248,12 @@ h2, h3 { font-size: 14px; font-weight: 600; }
   border-radius: 6px;
 }
 .cp:hover { background: var(--hover); }
-.cp[aria-disabled="true"] { background: none; color: var(--mute); cursor: default; transform: none; }
+.cp[aria-disabled="true"] { background: none; color: var(--faint); cursor: default; transform: none; }
 /* Both icons lie on top of each other, and one of them can be seen. */
-.sw { display: grid; }
+.sw { display: grid; filter: var(--icon-glow); }
 .sw .i {
   grid-area: 1 / 1;
+  filter: none;
   transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out), filter 160ms var(--ease-out);
 }
 .sw .i:last-child, .cp[data-done] .sw .i:first-child { opacity: 0; transform: scale(0.8); filter: blur(2px); }
@@ -236,7 +301,7 @@ h2, h3 { font-size: 14px; font-weight: 600; }
   place-items: center;
   overflow: hidden;
   border-radius: 8px;
-  background: var(--sel);
+  background: var(--solid-sel);
   font-weight: 600;
 }
 .th img { display: block; width: 100%; height: 100%; object-fit: cover; }
@@ -249,46 +314,61 @@ h2, h3 { font-size: 14px; font-weight: 600; }
   font-weight: 500;
 }
 .btn:hover { background: var(--hover); }
-.btn[data-chosen] { background: var(--sel); }
-.btn[aria-disabled="true"] { background: none; color: var(--mute); cursor: default; transform: none; }
+.btn[data-chosen] { background: var(--sel); box-shadow: var(--rim-on); }
+.btn[aria-disabled="true"] { background: none; color: var(--faint); cursor: default; transform: none; }
 /* Its text ends where the line above does. */
 .quiet { flex: none; min-height: 30px; margin-right: -8px; padding: 0 8px; border-radius: 8px; color: var(--mute); font-weight: 500; }
 .quiet:hover { background: var(--hover); color: var(--fg); }
 .quiet:focus-visible { outline-offset: -2px; }
 
-/* The field stays in view above a long list. */
-#page-games { scroll-padding-top: 62px; }
-.addg {
-  position: sticky;
-  top: -4px;
-  z-index: 1;
-  display: flex;
-  gap: 8px;
-  padding: 10px 0 12px;
-  background: var(--bg);
+/* Only the list scrolls. It can't go below the field, which may be see-through. */
+#page-games { padding: 4px 0 0 12px; overflow: hidden; scrollbar-gutter: auto; }
+#page-games > div { display: flex; flex-direction: column; height: 100%; }
+#page-games .hd, .addg { margin-right: 18px; }
+#page-games ul {
+  min-height: 0;
+  /* On the left there is room for the light of a row. */
+  margin-left: -8px;
+  padding: 0 8px 14px;
+  overflow: hidden auto;
+  scrollbar-gutter: stable;
 }
+.addg { display: flex; gap: 8px; padding: 10px 0 12px; }
 .addg .btn { min-width: 116px; }
 #page-games .li .btn { width: 88px; padding: 0; }
 #page-games .quiet { margin-left: -4px; }
 
-.seg { flex: none; display: flex; padding: 3px; border-radius: 9px; background: var(--soft); }
+.seg { flex: none; display: flex; padding: 3px; border-radius: 9px; background: var(--soft); box-shadow: var(--rim); }
 .seg button { min-height: 28px; padding: 0 11px; border-radius: 7px; color: var(--mute); font-weight: 500; }
-.seg button[aria-checked="true"] { background: var(--sel); color: var(--fg); }
+.seg button[aria-checked="true"] { background: var(--sel); box-shadow: var(--rim-on); color: var(--fg); }
+/* The thumb is as big as in slider.ts and as in the switches. */
+.slider { flex: none; display: flex; align-items: center; }
+.slider .num { width: 46px; text-align: right; }
+.control { width: 168px; height: 28px; cursor: pointer; }
+.track { top: 12px; height: 4px; border-radius: 2px; background: var(--edge); box-shadow: var(--line-glow); }
+.range { height: 100%; border-radius: 2px; background: var(--mute); }
+.thumb { top: 6px; width: 16px; height: 16px; border-radius: 50%; background: var(--fg); box-shadow: var(--line-glow); }
+/* Below both. The slider stays where it is when it comes. */
+.li:has(> .slider) { flex-wrap: wrap; }
+.note { width: 100%; display: flex; align-items: center; gap: 10px; }
+.note p { flex: 1; min-width: 0; }
+.note .btn { height: 30px; padding: 0 10px; border-radius: 8px; }
 .switch { cursor: pointer; user-select: none; }
 .switch:has([aria-disabled="true"]) { cursor: default; }
 /* The switch is drawn 22 high, but 28 of it can be hit. */
 .tg { position: relative; flex: none; width: 38px; height: 28px; border-radius: 99px; }
 .tg::before, .tg::after { content: ""; position: absolute; border-radius: 99px; }
-.tg::before { inset: 3px 0; background: var(--sel); }
+.tg::before { inset: 3px 0; background: var(--sel); box-shadow: var(--rim); }
 .tg::after {
   left: 3px;
   top: 6px;
   width: 16px;
   height: 16px;
-  background: var(--mute);
+  background: var(--faint);
+  box-shadow: var(--line-glow);
   transition: transform 160ms var(--ease-out);
 }
-.tg[aria-checked="true"]::before { background: var(--act); }
+.tg[aria-checked="true"]::before { background: var(--act); box-shadow: var(--rim-on); }
 .tg[aria-checked="true"]::after { background: var(--fg); transform: translateX(16px); }
 .tg[data-instant]::after { transition: none; }
 .tg[aria-disabled="true"] { opacity: 0.5; cursor: default; transform: none; }
@@ -312,7 +392,7 @@ h2, h3 { font-size: 14px; font-weight: 600; }
 .item[data-out] { opacity: 0; transform: scale(0.98); transition-duration: 130ms; }
 
 /* Play bar */
-.dock { grid-area: dock; min-width: 0; margin: 0 12px 12px; padding: 12px; border-radius: 12px; background: var(--soft); }
+.dock { grid-area: dock; min-width: 0; margin: 0 12px 12px; padding: 12px; border-radius: 12px; background: var(--soft); box-shadow: var(--rim); }
 .dock:empty { display: none; }
 .busy { margin-bottom: 10px; font-weight: 500; }
 /* Still there, or the sentence isn't read out when it comes. */
@@ -333,15 +413,17 @@ h2, h3 { font-size: 14px; font-weight: 600; }
 }
 .fd:hover, .dock .all:hover, .dock .add:not([aria-disabled="true"]):hover { background: var(--hover); }
 .faces { flex: none; display: flex; }
-.faces .av { width: 24px; height: 24px; font-size: 11px; box-shadow: 0 0 0 2px var(--soft); }
+.faces .av { width: 24px; height: 24px; font-size: 11px; }
 .faces .av + .av { margin-left: -8px; }
+/* Each has room for the next one cut out: a ring would have to be solid. */
+.faces .av:not(:last-child) { mask: radial-gradient(circle at 28px 50%, #0000 13.5px, #000 14.5px); }
 .faces:empty { display: none; }
 .fd:has(.faces:empty) { margin-left: -9px; padding-left: 9px; }
 .fd .i { transition: transform 200ms var(--ease-out); }
 .fd[aria-expanded="true"] .i { transform: rotate(180deg); }
 .all { flex: none; min-height: 30px; padding: 0 10px; border-radius: 8px; font-weight: 500; }
 .fd[aria-expanded="false"] ~ .all { visibility: hidden; }
-.dock .add { margin: 0 -9px; padding: 6px 9px; gap: 9px; background: none; }
+.dock .add { margin: 0 -9px; padding: 6px 9px; gap: 9px; background: none; box-shadow: none; }
 
 /* The page above takes the space the players leave, so here the height itself
    has to move. A transition, so that it can turn around halfway. */
@@ -362,7 +444,6 @@ h2, h3 { font-size: 14px; font-weight: 600; }
 .players { display: flex; flex-wrap: wrap; gap: 6px; max-height: 108px; margin-top: 10px; overflow: auto; scrollbar-gutter: stable; }
 
 .ac {
-  --under: var(--soft);
   position: relative;
   display: flex;
   align-items: center;
@@ -370,20 +451,22 @@ h2, h3 { font-size: 14px; font-weight: 600; }
   max-width: 220px;
   padding: 4px 11px 4px 4px;
   border-radius: 99px;
-  background: var(--under);
+  background: var(--soft);
+  box-shadow: var(--rim);
   color: var(--mute);
   font-weight: 500;
 }
-.ac:not([aria-disabled="true"]):hover { --under: var(--hover); }
-.ac[aria-pressed="true"] { --under: var(--sel); color: var(--fg); }
+.ac:not([aria-disabled="true"]):hover { background: var(--hover); }
+.ac[aria-pressed="true"] { background: var(--sel); box-shadow: var(--rim-on); color: var(--fg); }
 /* The list cuts off what is outside of it. */
 .ac:focus-visible { outline-offset: -2px; }
 .ac .av { width: 24px; height: 24px; font-size: 11px; }
-.ac[aria-pressed="true"] .av { background: var(--act); }
+.ac[aria-pressed="true"] .av { background: var(--solid-act); }
 .ac small { flex: none; font-size: 12px; color: var(--fg); text-decoration: underline; text-underline-offset: 2px; }
 .ac[aria-disabled="true"] { cursor: default; transform: none; }
-.ac[aria-disabled="true"] small { color: var(--mute); text-decoration: none; }
-/* Running: a dot at the picture. */
+.ac[aria-disabled="true"] small { color: var(--faint); text-decoration: none; }
+/* Running: a dot at the picture, with a gap cut out around it. */
+.ac[data-running] .av { mask: radial-gradient(circle at 21px 21px, #0000 5.5px, #000 6.5px); }
 .ac[data-running]::after {
   content: "";
   position: absolute;
@@ -393,7 +476,6 @@ h2, h3 { font-size: 14px; font-weight: 600; }
   height: 8px;
   border-radius: 50%;
   background: var(--fg);
-  box-shadow: 0 0 0 2px var(--under);
 }
 
 .go { display: flex; align-items: end; gap: 8px; margin-top: 10px; }
@@ -412,18 +494,18 @@ h2, h3 { font-size: 14px; font-weight: 600; }
   padding: 0 11px;
   border: 1px solid var(--line);
   border-radius: 10px;
-  background: var(--bg);
+  background: var(--glass);
   color: var(--fg);
   font-size: 13.5px;
   text-overflow: ellipsis;
 }
-.fld::placeholder { color: var(--mute); opacity: 1; }
+.fld::placeholder { color: var(--faint); opacity: 1; }
 .fld:hover { border-color: var(--edge); }
 /* A soft glow in place of the frame. An open dropdown keeps it. */
 .fld:focus-visible, .fld[data-state="open"] {
   outline: none;
-  border-color: color-mix(in srgb, var(--fg) 34%, transparent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--fg) 9%, transparent);
+  border-color: var(--lit);
+  box-shadow: 0 0 0 3px var(--shine);
 }
 
 /* Dropdown. Its list is as wide as the field, dropdown.ts puts it above. */
@@ -433,7 +515,7 @@ button.fld { display: flex; align-items: center; gap: 8px; line-height: normal; 
 button.fld:active { transform: none; }
 .fld .name { flex: 1; }
 .fld .i { width: 14px; height: 14px; color: var(--mute); }
-.fld[data-placeholder-shown] { color: var(--mute); }
+.fld[data-placeholder-shown] { color: var(--faint); }
 .fld[aria-disabled="true"] { cursor: default; }
 .fld[aria-disabled="true"]:not(:focus-visible) { border-color: var(--line); }
 .fld[aria-disabled="true"] .i { opacity: 0.5; }
@@ -450,8 +532,9 @@ button.fld:active { transform: none; }
   padding: 5px;
   border: 1px solid color-mix(in srgb, var(--fg) 11%, transparent);
   border-radius: 12px;
-  background: var(--over);
+  background: var(--float);
   box-shadow: 0 4px 24px #0004;
+  text-shadow: none;
   color: var(--fg);
   font-size: 13px;
   font-weight: 500;
@@ -497,31 +580,34 @@ button.fld:active { transform: none; }
   height: 38px;
   border-radius: 10px;
   background: var(--act);
+  box-shadow: var(--rim-on);
   font-size: 14px;
   font-weight: 600;
 }
 .play:hover { background: var(--acth); }
 .play .i { fill: currentColor; stroke: none; }
-.play[aria-disabled="true"] { background: var(--hover); color: var(--mute); cursor: default; transform: none; }
+.play[aria-disabled="true"] { background: var(--off); box-shadow: none; color: var(--faint); cursor: default; transform: none; }
 .dock [hidden] { display: none; }
 
 /* Account menu */
 .me { display: flex; padding: 3px; border-radius: 99px; }
 .me:hover { background: var(--hover); }
-.me .av { box-shadow: 0 0 0 2px var(--bg); }
 .me .av + .av { margin-left: -9px; }
+.me .av:not(:last-child) { mask: radial-gradient(circle at 33px 50%, #0000 15.5px, #000 16.5px); }
+.accounts { position: relative; }
 .pop {
   position: absolute;
-  right: 12px;
-  top: 50px;
+  right: 0;
+  top: calc(100% + 6px);
   width: 232px;
   max-height: calc(100vh - 62px);
   overflow: auto;
   padding: 6px;
   border: 1px solid var(--edge);
   border-radius: 12px;
-  background: var(--bg);
+  background: var(--float);
   box-shadow: 0 12px 32px #0005;
+  text-shadow: none;
   /* Grows from the avatars. */
   transform-origin: calc(100% - 18px) 0;
   opacity: 0;
@@ -566,8 +652,9 @@ button.fld:active { transform: none; }
   padding: 4px 5px 4px 13px;
   border: 1px solid var(--edge);
   border-radius: 10px;
-  background: var(--bg);
+  background: var(--float);
   box-shadow: 0 8px 24px #0004;
+  text-shadow: none;
   transition: opacity 200ms var(--ease-out), transform 200ms var(--ease-out);
 }
 .notice p { min-width: 0; overflow-wrap: anywhere; }
@@ -586,7 +673,7 @@ button.fld:active { transform: none; }
   color: var(--mute);
 }
 .x:hover { background: var(--hover); color: var(--fg); }
-.x[aria-disabled="true"] { background: none; color: var(--mute); opacity: 0.5; cursor: default; transform: none; }
+.x[aria-disabled="true"] { background: none; color: var(--faint); opacity: 0.5; cursor: default; transform: none; }
 
 /* Only fades. After everything else, so nothing above overrides it. */
 @media (prefers-reduced-motion: reduce) {
