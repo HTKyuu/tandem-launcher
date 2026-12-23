@@ -123,9 +123,9 @@ export function playBar() {
     const placeText = field.value;
     isStarting = true;
     try {
-      await play(selected().map((account) => account.userId), placeText);
-      // Then Rust has said so in a notice.
-      if (placeText.trim() !== "" && placeIn(placeText) === null) field.focus();
+      const accepted = await play(selected().map((account) => account.userId), placeText);
+      // A notice says why.
+      if (!accepted) field.focus();
     } catch (error) {
       console.error(error);
     } finally {

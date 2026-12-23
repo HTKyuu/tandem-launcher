@@ -38,7 +38,7 @@ beforeEach(async () => {
   playbar = await import("./playbar");
   current = await import("./current-settings");
   vi.mocked(api.addAccount).mockReset().mockResolvedValue();
-  vi.mocked(api.play).mockReset().mockResolvedValue();
+  vi.mocked(api.play).mockReset().mockResolvedValue(true);
   vi.mocked(api.saveSettings as unknown as (settings: Settings) => Promise<Settings>)
     .mockReset()
     .mockImplementation(async (settings) => settings);
@@ -331,14 +331,14 @@ test("a state keeps the focus and the elements", () => {
 });
 
 test("Play starts the selected accounts, and only once until it has returned", async () => {
-  let returned = () => {};
+  let returned = (_accepted: boolean) => {};
   const bar = mounted();
   vi.mocked(api.play).mockReturnValue(new Promise((done) => (returned = done)));
   bar.playButton.click();
   bar.playButton.click();
   bar.enter();
   expect(vi.mocked(api.play).mock.calls).toEqual([[[1, 2], "1818"]]);
-  returned();
+  returned(true);
   await settled();
   bar.playButton.click();
   expect(api.play).toHaveBeenCalledTimes(2);
@@ -375,14 +375,16 @@ test("with nobody selected Play is off", () => {
   expect(isOff(bar.playButton)).toBe(false);
 });
 
-test("a text that is no place is sent, stays and gets the focus", async () => {
+test("a text that Rust refuses stays and gets the focus", async () => {
   const bar = mounted();
-  bar.type("hello");
+  vi.mocked(api.play).mockResolvedValueOnce(false);
+  // Also one that looks fine to the page.
+  bar.type("1819");
   bar.playButton.focus();
   bar.playButton.click();
   await settled();
-  expect(api.play).toHaveBeenCalledWith([1, 2], "hello");
-  expect(bar.field.value).toBe("hello");
+  expect(api.play).toHaveBeenCalledWith([1, 2], "1819");
+  expect(bar.field.value).toBe("1819");
   expect(document.activeElement).toBe(bar.field);
 
   bar.type("1818");

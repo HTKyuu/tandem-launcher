@@ -4,6 +4,17 @@ import { notices, showNotice } from "./notices";
 const texts = () =>
   [...notices.querySelectorAll(".notice:not([data-out]) p")].map((p) => p.textContent);
 
+const cross = (text: string) =>
+  [...notices.querySelectorAll(".notice")]
+    .find((notice) => notice.textContent === text)!
+    .querySelector("button")!;
+
+/** Enter and Space also click, but without a click count. */
+const click = (button: HTMLElement, detail: number) => {
+  button.focus();
+  button.dispatchEvent(new MouseEvent("click", { bubbles: true, detail }));
+};
+
 /** The person goes to another window, or comes back. */
 function look(here: boolean): void {
   vi.mocked(document.hasFocus).mockReturnValue(here);
@@ -17,12 +28,17 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // A notice that is being read would stay for the next test.
+  (document.activeElement as HTMLElement).blur();
+  vi.restoreAllMocks();
   vi.runAllTimers();
   vi.useRealTimers();
 });
 
 test("a notice is read out, stays text and goes after 5 seconds", () => {
   expect(notices.getAttribute("aria-live")).toBe("polite");
+  // Otherwise the others are read out again with every new one.
+  expect(notices.getAttribute("aria-atomic")).toBe("false");
   showNotice("<b>Close NovaBuilds first.</b>");
   expect(texts()).toEqual(["<b>Close NovaBuilds first.</b>"]);
   vi.advanceTimersByTime(4900);
@@ -36,6 +52,46 @@ test("a notice is read out, stays text and goes after 5 seconds", () => {
 test("at most three, and the oldest goes first", () => {
   for (const text of ["1", "2", "3", "4"]) showNotice(text);
   expect(texts()).toEqual(["2", "3", "4"]);
+});
+
+test("a fourth closes the oldest that isn't being read", () => {
+  for (const text of ["1", "2", "3"]) showNotice(text);
+  cross("1").focus();
+  showNotice("4");
+  expect(texts()).toEqual(["1", "3", "4"]);
+  const matches = Element.prototype.matches;
+  const pointed = cross("3").parentElement!;
+  vi.spyOn(pointed, "matches").mockImplementation(
+    (selector) => selector === ":hover" || matches.call(pointed, selector),
+  );
+  showNotice("5");
+  expect(texts()).toEqual(["1", "3", "5"]);
+});
+
+test("closing with the keyboard goes on to the next notice, then back", () => {
+  const before = document.createElement("button");
+  document.body.append(before);
+  for (const text of ["1", "2", "3"]) showNotice(text);
+  before.focus();
+  click(cross("2"), 0);
+  expect(document.activeElement).toBe(cross("3"));
+  click(cross("3"), 0);
+  expect(document.activeElement).toBe(cross("1"));
+  click(cross("1"), 0);
+  expect(document.activeElement).toBe(before);
+  // Nothing moves on a key, so they are gone at once.
+  expect(notices.children).toHaveLength(0);
+});
+
+test("closing with the mouse goes back, or the next notice would stay", () => {
+  const before = document.createElement("button");
+  document.body.append(before);
+  for (const text of ["1", "2"]) showNotice(text);
+  before.focus();
+  click(cross("1"), 1);
+  expect(document.activeElement).toBe(before);
+  vi.advanceTimersByTime(5000);
+  expect(texts()).toEqual([]);
 });
 
 test("the same text isn't stacked, but stays longer", () => {

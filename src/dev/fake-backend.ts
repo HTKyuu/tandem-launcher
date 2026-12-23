@@ -98,10 +98,11 @@ async function answer(command: string, args: unknown): Promise<unknown> {
   }
 }
 
-async function play({ userIds, placeText }: { userIds: number[]; placeText: string }): Promise<void> {
+async function play({ userIds, placeText }: { userIds: number[]; placeText: string }): Promise<boolean> {
   const placeId = placeIn(placeText);
   if (placeId === null && placeText.trim() !== "") {
-    return emit("notice", { text: "That's not a place ID or game link." });
+    await emit("notice", { text: "That's not a place ID or game link." });
+    return false;
   }
   state.settings = { ...state.settings, selected: userIds, lastPlace: placeId };
   state.revision += 1;
@@ -114,6 +115,7 @@ async function play({ userIds, placeText }: { userIds: number[]; placeText: stri
     }
   }
   await emit("state", state);
+  return true;
 }
 
 /** Does what a person would do, so the page itself needs no parameters. */

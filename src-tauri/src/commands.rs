@@ -200,8 +200,8 @@ pub async fn set_autostart(app: AppHandle, on: bool) {
 }
 
 #[tauri::command]
-pub async fn play(app: AppHandle, user_ids: Vec<u64>, place_text: String) {
-    launcher(&app).play(&user_ids, &place_text).await;
+pub async fn play(app: AppHandle, user_ids: Vec<u64>, place_text: String) -> bool {
+    launcher(&app).play(&user_ids, &place_text).await
 }
 
 #[tauri::command]

@@ -34,8 +34,13 @@ async function start(): Promise<void> {
   if (import.meta.env.DEV && !("__TAURI_INTERNALS__" in window)) {
     (await import("./dev/fake-backend")).install();
   }
-  await watchNotices(showNotice);
-  await watchState(show);
+  try {
+    await watchNotices(showNotice);
+    await watchState(show);
+  } catch (error) {
+    console.error(error);
+    showNotice("Something went wrong. Restart Tandem Launcher.");
+  }
   // The hidden window draws too. Were it not so, Rust would show it anyway.
   await document.fonts.ready;
   await nextFrame();
@@ -45,4 +50,4 @@ async function start(): Promise<void> {
 
 const nextFrame = () => new Promise((done) => requestAnimationFrame(done));
 
-void start();
+start().catch(console.error);

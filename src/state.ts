@@ -112,9 +112,10 @@ export const saveSettings = async (settings: Settings) =>
 export const setAutostart = (on: boolean) => invoke<void>("set_autostart", { on });
 
 /** Starts the accounts, without a text only the Roblox app. Returns once they
- * are listed in `running`, not once they are open. */
+ * are listed in `running`, not once they are open. False if nothing was started,
+ * because the text is no place or Roblox was open before. */
 export const play = (userIds: number[], placeText: string) =>
-  invoke<void>("play", { userIds, placeText });
+  invoke<boolean>("play", { userIds, placeText });
 
 /** Closes the account's Roblox or cancels its start. Can take a few seconds. */
 export const closeRunning = (userId: number) => invoke<void>("close_running", { userId });

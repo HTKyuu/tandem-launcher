@@ -118,6 +118,23 @@ test("nothing moves when the menu is opened with the keyboard", () => {
   expect(panel.hasAttribute("data-instant")).toBe(false);
 });
 
+test("Tab closes at once also when the mouse opened the menu", () => {
+  const { button, panel, outside, isOpen } = mounted(accounts(1));
+  const open = () => button.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+  open();
+  press("Tab");
+  outside.focus();
+  expect(isOpen()).toBe(false);
+  expect(panel.hasAttribute("data-instant")).toBe(true);
+
+  open();
+  press("Tab");
+  outside.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+  outside.focus();
+  expect(isOpen()).toBe(false);
+  expect(panel.hasAttribute("data-instant")).toBe(false);
+});
+
 test("only one login window, and the button shows that it is open", async () => {
   let closed = () => {};
   vi.mocked(addAccount).mockReturnValue(new Promise((done) => (closed = done)));

@@ -386,21 +386,26 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
     }
 
     /// Starts the accounts. Returns once they are listed as running; the rest
-    /// goes on by itself.
-    pub async fn play(self: &Arc<Self>, users: &[u64], place_text: &str) {
+    /// goes on by itself. False if the text wasn't accepted or Roblox was open
+    /// before. The notice says why.
+    pub async fn play(self: &Arc<Self>, users: &[u64], place_text: &str) -> bool {
         if *self.computer.lock().borrow() == LockState::Busy {
-            return self.tell(notices::CLOSE_ROBLOX_FIRST);
+            self.tell(notices::CLOSE_ROBLOX_FIRST);
+            return false;
         }
         let place_id = match parse_place(place_text) {
             Ok(place_id) => place_id,
-            Err(error) => return self.tell(notices::of_place(error)),
+            Err(error) => {
+                self.tell(notices::of_place(error));
+                return false;
+            }
         };
 
         let _one_at_a_time = self.one_at_a_time.lock().await;
         let saved = self.on_store(Store::saved).await;
         let selected = known(&saved, users);
         if selected.is_empty() {
-            return;
+            return true;
         }
         let users = selected.clone();
         self.save(move |store| {
@@ -427,6 +432,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         {
             tokio::spawn(play);
         }
+        true
     }
 
     pub async fn close_running(&self, user_id: u64) {
@@ -870,7 +876,7 @@ mod tests {
         let mut test = Test::new();
         let began = tokio::time::Instant::now();
 
-        test.launcher.play(&[2, 1, 99, 2], " 1818 ").await;
+        assert!(test.launcher.play(&[2, 1, 99, 2], " 1818 ").await);
 
         assert_eq!(began.elapsed(), Duration::ZERO);
         assert_eq!(test.listed(), [2, 1]);
@@ -910,14 +916,14 @@ mod tests {
                 "Private server links don't work here yet.",
             ),
         ] {
-            test.launcher.play(&[1], text).await;
+            assert!(!test.launcher.play(&[1], text).await);
             assert_eq!(test.told(), [notice]);
         }
-        test.launcher.play(&[99], "1818").await;
+        assert!(test.launcher.play(&[99], "1818").await);
         assert!(test.told().is_empty());
 
         test.launcher.computer.lock.send_replace(LockState::Busy);
-        test.launcher.play(&[1], "1818").await;
+        assert!(!test.launcher.play(&[1], "1818").await);
         assert_eq!(
             test.told(),
             ["Close Roblox first, then start your accounts here."]

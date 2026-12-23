@@ -45,6 +45,11 @@ export function accountMenu() {
   document.addEventListener("click", (event) => {
     if (isOpen() && !element.contains(event.target as Node)) toggle(false, false);
   });
+  // Nothing moves on a key, also if the mouse opened the menu.
+  element.addEventListener("keydown", (event) => {
+    if (event.key === "Tab") panel.toggleAttribute("data-instant", true);
+  });
+  document.addEventListener("pointerdown", () => panel.removeAttribute("data-instant"));
   // Tab, or a click on something else that takes the focus: it stays there.
   element.addEventListener("focusout", ({ relatedTarget }) => {
     if (!isOpen() || !relatedTarget || element.contains(relatedTarget as Node)) return;
