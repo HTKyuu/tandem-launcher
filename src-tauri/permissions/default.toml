@@ -1,0 +1,7 @@
+# Because this file exists, Tauri refuses every command of this app that a
+# window has no permission for. Without it, a page of the app that is embedded in
+# the login window could call all of them. A new command goes into `commands` in
+# build.rs, and its `allow-...` permission into capabilities/default.json.
+[default]
+description = "Allows no commands"
+permissions = []

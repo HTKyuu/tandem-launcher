@@ -22,7 +22,7 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 /// The waits before the three repeats of a request Roblox had too many of.
 const WAITS: [u64; 3] = [2, 5, 10];
 const LONGEST_WAIT: u64 = 30;
-const SESSION_COOKIE: &str = ".ROBLOSECURITY";
+pub(crate) const SESSION_COOKIE: &str = ".ROBLOSECURITY";
 const CSRF_HEADER: &str = "x-csrf-token";
 const TICKET_HEADER: &str = "rbx-authentication-ticket";
 

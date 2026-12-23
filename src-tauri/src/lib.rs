@@ -1,4 +1,5 @@
 pub mod lock;
+pub mod login;
 pub mod model;
 pub mod storage;
 pub mod web;
@@ -8,6 +9,7 @@ use lock::{Lock, ROBLOX_LOCK};
 pub fn run() {
     // Taken before the window opens, so Roblox can't get there first.
     let lock = Lock::spawn(ROBLOX_LOCK);
+    login::delete_leftovers();
 
     tauri::Builder::default()
         .manage(lock)
