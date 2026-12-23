@@ -248,7 +248,7 @@ h2, h3 { font-size: 14px; font-weight: 600; }
   font-weight: 500;
 }
 .btn:hover { background: var(--hover); }
-.btn[aria-pressed="true"] { background: var(--sel); }
+.btn[data-chosen] { background: var(--sel); }
 .btn[aria-disabled="true"] { background: none; color: var(--mute); cursor: default; transform: none; }
 /* Its text ends where the line above does. */
 .quiet { flex: none; min-height: 30px; margin-right: -8px; padding: 0 8px; border-radius: 8px; color: var(--mute); font-weight: 500; }

@@ -73,6 +73,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.runAllTimers();
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -387,6 +388,34 @@ test("a double-click neither removes nor asks again", () => {
   mouse(button(0, "Remove"), 2);
   expect(questions()).toEqual([]);
   expect(api.removeAccount).toHaveBeenCalledOnce();
+});
+
+test("a double-click on the Remove in the question doesn't open the login window", () => {
+  const { button } = mounted({ accounts: [account(1, { needsLogin: true })] });
+  mouse(button(0, "Remove"));
+  mouse(button(0, "Remove"));
+  expect(api.removeAccount).toHaveBeenCalledOnce();
+  // It is there again, under the pointer.
+  mouse(button(0, "Log in again"), 2);
+  expect(api.addAccount).not.toHaveBeenCalled();
+  mouse(button(0, "Log in again"));
+  expect(api.addAccount).toHaveBeenCalledOnce();
+});
+
+test("a held Enter neither opens nor closes the question again", () => {
+  const { button } = mounted();
+  /** Whether the browser would click. */
+  const clicks = (repeat: boolean) =>
+    document.activeElement!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", repeat, bubbles: true, cancelable: true }),
+    );
+  button(0, "Remove").focus();
+  expect(clicks(false)).toBe(true);
+  expect(clicks(true)).toBe(false);
+  button(0, "Remove").click();
+  expect(document.activeElement).toBe(button(0, "Cancel"));
+  expect(clicks(true)).toBe(false);
+  expect(clicks(false)).toBe(true);
 });
 
 test("a state from Rust keeps the question, the focus and the rows", () => {

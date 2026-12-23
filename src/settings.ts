@@ -228,7 +228,7 @@ function newRow(userId: number, asks: (close: () => void) => void) {
   const names = h("p", { class: "t name" }, name, " ", handle);
   const login = h(
     "button",
-    { type: "button", class: "btn", onclick: () => void openLogin() },
+    { type: "button", class: "btn", onclick: clickLogin },
     "Log in again",
   );
   const remove = h("button", { type: "button", class: "quiet", onclick: ask }, "Remove");
@@ -284,6 +284,11 @@ function newRow(userId: number, asks: (close: () => void) => void) {
     login.setAttribute("aria-disabled", String(isOpen));
   }
 
+  function clickLogin(event: MouseEvent): void {
+    // The second click of a double-click on the `Remove` in the question.
+    if (event.detail <= 1) void openLogin();
+  }
+
   function ask(event: MouseEvent): void {
     // The second click of a double-click on the `Remove` in the question.
     if (event.detail > 1) return;
@@ -319,6 +324,8 @@ function newRow(userId: number, asks: (close: () => void) => void) {
 
   function onkeydown(event: KeyboardEvent): void {
     if (event.key === "Escape" && !question.hidden) back();
+    // Otherwise a held Enter opens and closes the question again and again.
+    if (event.key === "Enter" && event.repeat) event.preventDefault();
   }
 
   function onfocusout({ relatedTarget }: FocusEvent): void {

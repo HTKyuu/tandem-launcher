@@ -1,4 +1,5 @@
 import { beforeEach, expect, test, vi } from "vitest";
+import { examples } from "./state.example";
 
 vi.mock("./state", () => ({
   watchNotices: vi.fn(),
@@ -39,6 +40,21 @@ test.each(["watchNotices", "watchState"] as const)(
     expect(texts()).toEqual(["Something went wrong. Restart Tandem Launcher."]);
   },
 );
+
+test("Select in Games puts the game into the play bar", async () => {
+  const [snapshot] = examples;
+  const settings = { ...snapshot.settings, lastPlace: null };
+  vi.mocked(state.watchState).mockImplementation(async (show) => show({ ...snapshot, settings }));
+  await import("./main");
+  await vi.waitFor(() => expect(document.querySelectorAll("#page-games li")).toHaveLength(2));
+  const select = [...document.querySelectorAll<HTMLElement>("#page-games li .btn")];
+  const field = document.querySelector<HTMLInputElement>(".go input")!;
+  expect(field.value).toBe("");
+  select[1].click();
+  expect(field.value).toBe("1819");
+  // And the bar tells Games.
+  expect(select.map((button) => button.textContent)).toEqual(["Select", "Selected"]);
+});
 
 test("the window not answering is no unhandled rejection", async () => {
   vi.mocked(state.windowReady).mockRejectedValue("no answer");

@@ -169,7 +169,7 @@ function newRow(placeId: number, choose: (placeId: number) => void) {
     const label = isChosen ? "Selected" : "Select";
     setText(select, label);
     select.setAttribute("aria-label", `${label} ${game.name}`);
-    select.setAttribute("aria-pressed", String(isChosen));
+    select.toggleAttribute("data-chosen", isChosen);
   }
 
   function clickRemove(event: MouseEvent): void {

@@ -22,6 +22,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.runAllTimers();
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -257,6 +258,41 @@ test("after removing, the focus goes to the next row, then to the one before, th
   expect(document.activeElement).toBe(rows()[0]);
   send([]);
   expect(document.activeElement).toBe(field);
+});
+
+/** Whether a press there would take the focus. */
+const takesFocus = (element: Element, detail: number) =>
+  element.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, detail }));
+
+test("the second press on a row that goes doesn't take the focus from the next one", () => {
+  const { button, send, element, rows, empty } = mounted();
+  mouse(button(0, "Remove"));
+  send([game(2), game(3)]);
+  expect(document.activeElement).toBe(rows()[0]);
+  // The row on its way out is inert, so the list gets the press.
+  const list = element.querySelector("ul")!;
+  expect(takesFocus(list, 1)).toBe(false);
+  expect(takesFocus(list, 2)).toBe(false);
+  // Or the row that came up, or what comes after the last one.
+  vi.advanceTimersByTime(200);
+  expect(takesFocus(rows()[0].querySelector(".num")!, 2)).toBe(false);
+  expect(takesFocus(empty, 2)).toBe(false);
+  // Everything else works as always, like marking a place ID.
+  expect(takesFocus(rows()[0].querySelector(".num")!, 1)).toBe(true);
+  vi.advanceTimersByTime(2000);
+  expect(takesFocus(rows()[0].querySelector(".num")!, 2)).toBe(true);
+});
+
+test("the button says only once that a game is selected", () => {
+  const { setChosen, rows } = mounted();
+  setChosen(2);
+  const buttons = rows().map((row) => row.querySelector("button")!);
+  expect(buttons.map((button) => button.getAttribute("aria-label"))).toEqual([
+    "Select Game 1",
+    "Selected Game 2",
+    "Select Game 3",
+  ]);
+  expect(buttons.some((button) => button.hasAttribute("aria-pressed"))).toBe(false);
 });
 
 test("a removed row fades out after the mouse and is gone at once after a key", () => {

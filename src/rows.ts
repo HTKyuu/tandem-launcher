@@ -1,6 +1,9 @@
 import { h } from "./dom";
 import { arrange, enter, LEAVING_MS } from "./home";
 
+/** The longest double-click Windows can be set to is 900 ms. */
+const DOUBLE_CLICK_MS = 1000;
+
 type Row<Item> = { element: HTMLElement; show: (item: Item) => void };
 
 /** A list that keeps its rows when a state comes, and with them the focus. The
@@ -16,7 +19,11 @@ export function rowList<Item, R extends Row<Item>>(
   after: HTMLElement,
   gone = () => {},
 ) {
-  const element = h("ul");
+  // A row on its way out is inert, so a press on it hits the list.
+  const onmousedown = (event: MouseEvent) => {
+    if (event.target === element) event.preventDefault();
+  };
+  const element = h("ul", { onmousedown });
   const rows = new Map<number, R>();
   /** The keys in the order they are shown, null until the first state. */
   let shown: number[] | null = null;
@@ -55,7 +62,20 @@ export function rowList<Item, R extends Row<Item>>(
     if (!isFirst && !instant) enter(added.map((key) => rows.get(key)!.element));
   }
 
+  /** The second press of a double-click on a row that goes would take the focus
+   * from the next one, whatever is under the pointer by then. */
+  function keepFocus(event: MouseEvent): void {
+    if (event.detail > 1) event.preventDefault();
+  }
+  let keeping = 0;
+
   function leave(going: HTMLElement): void {
+    document.addEventListener("mousedown", keepFocus);
+    clearTimeout(keeping);
+    keeping = window.setTimeout(
+      () => document.removeEventListener("mousedown", keepFocus),
+      DOUBLE_CLICK_MS,
+    );
     const remove = () => {
       going.remove();
       gone();
