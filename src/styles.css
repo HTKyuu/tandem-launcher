@@ -69,6 +69,21 @@ ul { list-style: none; padding: 0; }
   stroke-linejoin: round;
 }
 .num { font-variant-numeric: tabular-nums; }
+.name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Only for screen readers. */
+.unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.add {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--soft);
+  font-weight: 500;
+  text-align: left;
+}
+.add:hover { background: var(--hover); }
+.add[aria-disabled="true"] { background: var(--soft); color: var(--mute); cursor: default; transform: none; }
 .av {
   width: 28px;
   height: 28px;
@@ -112,8 +127,119 @@ ul { list-style: none; padding: 0; }
 main { grid-area: main; min-width: 0; min-height: 0; }
 .page { height: 100%; overflow: auto; padding: 4px 18px 14px 12px; scrollbar-width: thin; }
 .page[hidden] { display: none; }
-.dock { grid-area: dock; margin: 0 12px 12px; padding: 12px; border-radius: 12px; background: var(--soft); }
+
+/* Play bar */
+.dock { grid-area: dock; min-width: 0; margin: 0 12px 12px; padding: 12px; border-radius: 12px; background: var(--soft); }
 .dock:empty { display: none; }
+.busy { margin-bottom: 10px; font-weight: 500; }
+.busy:empty { display: none; }
+.ah { display: flex; align-items: center; justify-content: space-between; min-height: 30px; }
+.fd {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  max-width: 320px;
+  margin-left: -4px;
+  padding: 3px 9px 3px 4px;
+  border-radius: 8px;
+  font-weight: 500;
+}
+.fd:hover, .dock .all:hover, .dock .add:hover { background: var(--hover); }
+.faces { flex: none; display: flex; }
+.faces .av { width: 24px; height: 24px; font-size: 11px; box-shadow: 0 0 0 2px var(--soft); }
+.faces .av + .av { margin-left: -8px; }
+.faces:empty { display: none; }
+.fd:has(.faces:empty) { margin-left: -9px; padding-left: 9px; }
+.fd .i { transition: transform 200ms var(--ease-out); }
+.fd[aria-expanded="true"] .i { transform: rotate(180deg); }
+.all { flex: none; min-height: 30px; padding: 0 10px; border-radius: 8px; font-weight: 500; }
+.fd[aria-expanded="false"] ~ .all { visibility: hidden; }
+.dock .add { margin: 0 -9px; padding: 6px 9px; gap: 9px; background: none; }
+
+/* The page above takes the space the players leave, so here the height itself
+   has to move. A transition, so that it can turn around halfway. */
+.fold {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  overflow: hidden;
+  transition: grid-template-rows 200ms var(--ease-out), opacity 150ms var(--ease-out), visibility 0s 200ms;
+}
+.fold[data-open] { grid-template-rows: 1fr; opacity: 1; visibility: visible; transition-delay: 0s; }
+.dock[data-instant] .fold, .dock[data-instant] .fd .i { transition: none; }
+.fold > div { min-height: 0; overflow: hidden; }
+/* Up to three rows, then they scroll. */
+.players { display: flex; flex-wrap: wrap; gap: 6px; max-height: 108px; margin-top: 10px; overflow: auto; scrollbar-width: thin; }
+
+.ac {
+  --under: var(--soft);
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 220px;
+  padding: 4px 11px 4px 4px;
+  border-radius: 99px;
+  background: var(--under);
+  color: var(--mute);
+  font-weight: 500;
+}
+.ac:hover { --under: var(--hover); }
+.ac[aria-pressed="true"] { --under: var(--sel); color: var(--fg); }
+/* The list cuts off what is outside of it. */
+.ac:focus-visible { outline-offset: -2px; }
+.ac .av { width: 24px; height: 24px; font-size: 11px; }
+.ac[aria-pressed="true"] .av { background: var(--act); }
+.ac small { flex: none; font-size: 12px; color: var(--fg); text-decoration: underline; text-underline-offset: 2px; }
+.ac[aria-disabled="true"] { cursor: default; transform: none; }
+.ac[aria-disabled="true"] small { color: var(--mute); text-decoration: none; }
+/* Running: a dot at the picture. */
+.ac[data-running]::after {
+  content: "";
+  position: absolute;
+  left: 21px;
+  bottom: 3px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--fg);
+  box-shadow: 0 0 0 2px var(--under);
+}
+
+.go { display: flex; align-items: end; gap: 8px; margin-top: 10px; }
+.go label { flex: 1; min-width: 0; display: grid; gap: 4px; font-size: 12px; color: var(--mute); }
+.fld {
+  width: 100%;
+  height: 38px;
+  padding: 0 11px;
+  border: 1px solid var(--edge);
+  border-radius: 9px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 13.5px;
+  text-overflow: ellipsis;
+}
+.fld::placeholder { color: var(--mute); opacity: 1; }
+.play {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 132px;
+  padding: 0 14px;
+  height: 38px;
+  border-radius: 9px;
+  background: var(--act);
+  font-size: 14px;
+  font-weight: 600;
+}
+.play:hover { background: var(--acth); }
+.play .i { fill: currentColor; stroke: none; }
+.play[aria-disabled="true"] { background: var(--hover); color: var(--mute); cursor: default; transform: none; }
+.dock [hidden] { display: none; }
 
 /* Account menu */
 .me { display: flex; padding: 3px; border-radius: 99px; }
@@ -150,23 +276,11 @@ main { grid-area: main; min-width: 0; min-height: 0; }
 .pop[data-instant] { transition: none; }
 .pop li { display: flex; align-items: center; gap: 10px; padding: 5px 8px; }
 .pop li .av { width: 24px; height: 24px; font-size: 11px; }
-.pop .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pop .name { flex: 1; }
 .pop small { flex: none; font-size: 12px; color: var(--mute); }
 .pop .count { display: flex; justify-content: space-between; padding: 9px 8px; font-weight: 500; }
 .pop li:last-child, .pop .count { margin-bottom: 4px; }
-.pop .add {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 9px 12px;
-  border-radius: 8px;
-  background: var(--soft);
-  font-weight: 500;
-  text-align: left;
-}
-.pop .add:hover { background: var(--hover); }
-.pop .add[aria-disabled="true"] { background: var(--soft); color: var(--mute); cursor: default; transform: none; }
+.pop .add { width: 100%; }
 
 /* Notices, above the play bar */
 .notices {
@@ -212,6 +326,8 @@ main { grid-area: main; min-width: 0; min-height: 0; }
 /* Only fades. After everything else, so nothing above overrides it. */
 @media (prefers-reduced-motion: reduce) {
   button, button:active { transition: none; transform: none; }
+  .fold { transition-property: opacity; }
+  .fd .i { transition: none; }
   .pop, .pop[data-open], .notice, .notice[data-out] { transform: none; }
   @starting-style {
     .notice { transform: none; }

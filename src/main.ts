@@ -3,6 +3,7 @@ import { takeSettings, watchSettings } from "./current-settings";
 import { h } from "./dom";
 import { icon } from "./icons";
 import { notices, showNotice } from "./notices";
+import { playBar } from "./playbar";
 import { watchNotices, watchState, windowReady, type Snapshot } from "./state";
 import { tabs } from "./tabs";
 import { showTheme, startTheme } from "./theme";
@@ -12,20 +13,20 @@ watchSettings(({ theme, style }) => showTheme(theme, style));
 
 const { nav, panels } = tabs();
 const accounts = accountMenu();
-/** The place for the play bar. Not visible as long as it is empty. */
-const dock = h("footer", { class: "dock" });
+const bar = playBar();
 
 document.body.append(
   h("header", { class: "top" }, h("h1", {}, icon("logo"), "Tandem Launcher"), accounts.element),
   nav,
   h("main", {}, ...Object.values(panels)),
-  dock,
+  bar.element,
   notices,
 );
 
 function show(state: Snapshot): void {
   takeSettings(state.settings);
   accounts.show(state.accounts);
+  bar.show(state);
 }
 
 async function start(): Promise<void> {

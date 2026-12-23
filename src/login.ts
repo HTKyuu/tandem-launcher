@@ -1,3 +1,5 @@
+import { h } from "./dom";
+import { icon } from "./icons";
 import { addAccount } from "./state";
 
 let open = false;
@@ -21,6 +23,23 @@ export async function openLogin(): Promise<void> {
 export function watchLogin(show: (open: boolean) => void): void {
   watchers.push(show);
   show(open);
+}
+
+/** `Add account`. Says so while the login window is open. */
+export function addAccountButton(): HTMLButtonElement {
+  const label = h("span");
+  const button = h(
+    "button",
+    // Not `disabled` while the login window is open: that would drop the focus.
+    { type: "button", class: "add", onclick: () => void openLogin() },
+    icon("plus"),
+    label,
+  );
+  watchLogin((open) => {
+    label.textContent = open ? "Login window is open" : "Add account";
+    button.setAttribute("aria-disabled", String(open));
+  });
+  return button;
 }
 
 function setOpen(now: boolean): void {

@@ -8,6 +8,9 @@ const paths = {
   person: circle(12, 8.5, 3.5) + "M5 20q0-5 7-5t7 5",
   plus: "M12 5v14M5 12h14",
   x: "M7 7l10 10M17 7 7 17",
+  up: "m6 15 6-6 6 6",
+  /** Filled, see styles.css. */
+  play: "M7 4.6v14.8L19.4 12z",
 };
 
 /** 7 wide, with round corners. */

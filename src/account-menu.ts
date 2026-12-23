@@ -1,6 +1,6 @@
 import { avatar, h } from "./dom";
 import { icon } from "./icons";
-import { openLogin, watchLogin } from "./login";
+import { addAccountButton } from "./login";
 import type { Account } from "./state";
 
 const MOST_LISTED = 9;
@@ -26,14 +26,7 @@ export function accountMenu() {
     onclick: (event: MouseEvent) => toggle(!isOpen(), event.detail === 0),
   });
   const list = h("div");
-  const addLabel = h("span");
-  const add = h(
-    "button",
-    // Not `disabled` while the login window is open: that would drop the focus.
-    { type: "button", class: "add", onclick: () => void openLogin() },
-    icon("plus"),
-    addLabel,
-  );
+  const add = addAccountButton();
   const panel = h("div", { class: "pop", role: "dialog", "aria-label": "Your accounts" }, list, add);
   const element = h("div", { class: "accounts" }, button, panel);
 
@@ -57,11 +50,6 @@ export function accountMenu() {
     if (!isOpen() || !relatedTarget || element.contains(relatedTarget as Node)) return;
     panel.removeAttribute("data-open");
     button.setAttribute("aria-expanded", "false");
-  });
-
-  watchLogin((open) => {
-    addLabel.textContent = open ? "Login window is open" : "Add account";
-    add.setAttribute("aria-disabled", String(open));
   });
 
   let drawn = "";

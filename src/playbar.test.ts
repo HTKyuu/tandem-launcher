@@ -1,0 +1,442 @@
+import { beforeEach, expect, test, vi } from "vitest";
+import type { Account, Game, Running, Settings, Snapshot } from "./state";
+
+vi.mock("./state", () => ({ addAccount: vi.fn(), play: vi.fn(), saveSettings: vi.fn() }));
+
+const account = (userId: number, over: Partial<Account> = {}): Account => ({
+  userId,
+  name: `tester${userId}`,
+  displayName: `Tester${userId}`,
+  avatarUrl: null,
+  needsLogin: false,
+  ...over,
+});
+const expired = (userId: number) => account(userId, { needsLogin: true });
+const game = (placeId: number, name: string): Game => ({ placeId, universeId: 1, name, iconUrl: null });
+const running = (userId: number): Running => ({
+  userId,
+  placeId: 1818,
+  gameId: null,
+  gameName: null,
+  phase: "inGame",
+  message: null,
+  sinceMs: 0,
+});
+
+type Change = Partial<Omit<Snapshot, "settings">> & { settings?: Partial<Settings> };
+
+let state: Snapshot;
+let api: typeof import("./state");
+let playbar: typeof import("./playbar");
+let current: typeof import("./current-settings");
+/** The settings as the whole page has them now. */
+let chosen: Settings;
+
+beforeEach(async () => {
+  vi.resetModules();
+  api = await import("./state");
+  playbar = await import("./playbar");
+  current = await import("./current-settings");
+  vi.mocked(api.addAccount).mockReset().mockResolvedValue();
+  vi.mocked(api.play).mockReset().mockResolvedValue();
+  vi.mocked(api.saveSettings as unknown as (settings: Settings) => Promise<Settings>)
+    .mockReset()
+    .mockImplementation(async (settings) => settings);
+  current.watchSettings((settings) => (chosen = settings));
+  state = {
+    accounts: [account(1), account(2), account(3)],
+    games: [game(1818, "Crossroads"), game(1819, "Sky Obby")],
+    settings: {
+      theme: "system",
+      style: "tone",
+      sameServer: true,
+      useFishstrap: true,
+      playersOpen: true,
+      selected: [1, 2],
+      lastPlace: 1818,
+    },
+    autostart: false,
+    fishstrapInstalled: true,
+    lock: "held",
+    running: [],
+  };
+});
+
+/** The bar in a page, and what a person sees and does there. */
+function mounted(change: Change = {}) {
+  const bar = playbar.playBar();
+  document.body.replaceChildren(bar.element);
+  /** A state from Rust. */
+  const send = (change: Change = {}) => {
+    state = { ...state, ...change, settings: { ...state.settings, ...change.settings } };
+    current.takeSettings(state.settings);
+    bar.show(structuredClone(state));
+  };
+  send(change);
+
+  const $ = <T extends HTMLElement>(selector: string) => bar.element.querySelector<T>(selector)!;
+  const field = $<HTMLInputElement>("input");
+  const picker = $<HTMLSelectElement>("select");
+  return {
+    ...bar,
+    send,
+    field,
+    picker,
+    arrow: $("[aria-expanded]"),
+    players: $("#players"),
+    all: $(".all"),
+    playButton: $(".play"),
+    addButton: $(".add"),
+    busy: $("[role=status]"),
+    player: (name: string) =>
+      [...bar.element.querySelectorAll<HTMLElement>("#players button")].find((button) =>
+        button.textContent!.includes(name),
+      )!,
+    pressed: () =>
+      [...bar.element.querySelectorAll("#players [aria-pressed=true] .name")].map(
+        (name) => name.textContent,
+      ),
+    picked: () => picker.selectedOptions[0]?.textContent,
+    type: (text: string) => {
+      field.focus();
+      field.value = text;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    },
+    pick: (name: string) => {
+      picker.value = [...picker.options].find((option) => option.textContent === name)!.value;
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+    },
+    enter: (init: KeyboardEventInit = {}) =>
+      field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, ...init })),
+  };
+}
+
+const selectedNow = () => chosen.selected;
+const isOff = (button: HTMLElement) => button.getAttribute("aria-disabled") === "true";
+/** Until everything that waits for an answer has gone on. */
+const settled = () => new Promise((done) => setTimeout(done));
+
+test("playLabel says what Play does", () => {
+  const { playLabel } = playbar;
+  expect(playLabel(2, "1818")).toBe("Play with 2");
+  expect(playLabel(1, "1818")).toBe("Play");
+  expect(playLabel(2, "")).toBe("Open Roblox with 2");
+  expect(playLabel(1, "")).toBe("Open Roblox");
+  expect(playLabel(0, "1818")).toBe("Play");
+  expect(playLabel(0, "")).toBe("Open Roblox");
+  // Rust takes spaces for nothing.
+  expect(playLabel(1, "  ")).toBe("Open Roblox");
+});
+
+test("playersLabel says who is selected", () => {
+  const { playersLabel } = playbar;
+  expect(playersLabel([])).toBe("Choose players");
+  expect(playersLabel([account(1)])).toBe("Tester1");
+  expect(playersLabel([account(1), account(2)])).toBe("2 players selected");
+});
+
+test("nothing is there before the first state", () => {
+  const { element } = playbar.playBar();
+  expect(element.childNodes).toHaveLength(0);
+});
+
+test("the last game and players are there at the start", () => {
+  const bar = mounted();
+  expect(bar.pressed()).toEqual(["Tester1", "Tester2"]);
+  expect(bar.arrow.textContent).toContain("2 players selected");
+  expect(bar.field.value).toBe("1818");
+  expect(bar.picked()).toBe("Crossroads");
+  expect(bar.playButton.textContent).toBe("Play with 2");
+});
+
+test("without a last game the field is empty", () => {
+  const bar = mounted({ settings: { lastPlace: null } });
+  expect(bar.field.value).toBe("");
+  expect(bar.picked()).toBe("No game");
+});
+
+test("players fold in and out, and it is saved", async () => {
+  const bar = mounted({ settings: { playersOpen: false } });
+  expect(bar.arrow.getAttribute("aria-expanded")).toBe("false");
+  expect(bar.players.hasAttribute("inert")).toBe(true);
+  expect(bar.arrow.textContent).toContain("2 players selected");
+  bar.arrow.click();
+  expect(bar.arrow.getAttribute("aria-expanded")).toBe("true");
+  expect(bar.players.hasAttribute("inert")).toBe(false);
+  await settled();
+  expect(vi.mocked(api.saveSettings).mock.lastCall![0].playersOpen).toBe(true);
+});
+
+test("folding with the keyboard doesn't animate", () => {
+  const bar = mounted();
+  const click = (detail: number) =>
+    bar.arrow.dispatchEvent(new MouseEvent("click", { bubbles: true, detail }));
+  click(0);
+  expect(bar.element.hasAttribute("data-instant")).toBe(true);
+  click(1);
+  expect(bar.element.hasAttribute("data-instant")).toBe(false);
+});
+
+test("a click selects a player or takes them out, in the order of the accounts", async () => {
+  const bar = mounted({ settings: { selected: [2] } });
+  bar.player("Tester1").click();
+  expect(bar.pressed()).toEqual(["Tester1", "Tester2"]);
+  expect(selectedNow()).toEqual([1, 2]);
+  bar.player("Tester2").click();
+  expect(selectedNow()).toEqual([1]);
+  expect(bar.arrow.textContent).toContain("Tester1");
+  await settled();
+  expect(vi.mocked(api.saveSettings).mock.lastCall![0].selected).toEqual([1]);
+});
+
+test("Select all and Select none", () => {
+  const bar = mounted();
+  expect(bar.all.textContent).toBe("Select all");
+  bar.all.click();
+  expect(selectedNow()).toEqual([1, 2, 3]);
+  expect(bar.all.textContent).toBe("Select none");
+  bar.all.click();
+  expect(selectedNow()).toEqual([]);
+  expect(bar.arrow.textContent).toContain("Choose players");
+});
+
+test("an account that vanishes leaves the selection", () => {
+  const bar = mounted();
+  bar.send({ accounts: [account(2), account(3)] });
+  expect(bar.pressed()).toEqual(["Tester2"]);
+  expect(bar.playButton.textContent).toBe("Play");
+  bar.player("Tester3").click();
+  expect(selectedNow()).toEqual([2, 3]);
+});
+
+test("an account that has to log in again doesn't count, and a click opens the login", async () => {
+  const bar = mounted({ accounts: [account(1), expired(2), account(3)] });
+  expect(bar.pressed()).toEqual(["Tester1"]);
+  expect(bar.playButton.textContent).toBe("Play");
+  const second = bar.player("Tester2");
+  expect(second.textContent).toContain("Log in again");
+  expect(second.hasAttribute("aria-pressed")).toBe(false);
+
+  bar.all.click();
+  expect(selectedNow()).toEqual([1, 3]);
+  expect(bar.all.textContent).toBe("Select none");
+  second.click();
+  expect(api.addAccount).toHaveBeenCalledOnce();
+  expect(selectedNow()).toEqual([1, 3]);
+  bar.playButton.click();
+  expect(api.play).toHaveBeenCalledWith([1, 3], "1818");
+  await settled();
+
+  // Logged in: the same button selects it now.
+  bar.send({ accounts: [account(1), account(2), account(3)], settings: { selected: [1, 3] } });
+  expect(bar.player("Tester2")).toBe(second);
+  expect(second.textContent).not.toContain("Log in again");
+  second.click();
+  expect(second.getAttribute("aria-pressed")).toBe("true");
+  expect(api.addAccount).toHaveBeenCalledOnce();
+});
+
+test("with only logged out accounts there is nothing to select", () => {
+  const bar = mounted({ accounts: [expired(1)] });
+  expect(bar.all.hidden).toBe(true);
+  expect(isOff(bar.playButton)).toBe(true);
+});
+
+test("running accounts are marked and can still be selected", () => {
+  const bar = mounted({ running: [running(3)] });
+  const third = bar.player("Tester3");
+  expect(third.textContent).toContain("Running");
+  expect(bar.player("Tester1").textContent).not.toContain("Running");
+  third.click();
+  expect(selectedNow()).toEqual([1, 2, 3]);
+  bar.send({ running: [] });
+  expect(third.textContent).not.toContain("Running");
+});
+
+test("choosing a game fills in its place ID", () => {
+  const bar = mounted();
+  bar.pick("Sky Obby");
+  expect(bar.field.value).toBe("1819");
+  bar.pick("No game");
+  expect(bar.field.value).toBe("");
+  expect(bar.playButton.textContent).toBe("Open Roblox with 2");
+});
+
+test("the picker follows what is typed", () => {
+  const bar = mounted();
+  bar.type("1819");
+  expect(bar.picked()).toBe("Sky Obby");
+  bar.type("https://www.roblox.com/games/1818/Crossroads");
+  expect(bar.picked()).toBe("Crossroads");
+  expect(bar.field.value).toBe("https://www.roblox.com/games/1818/Crossroads");
+  bar.type("18");
+  expect(bar.picked()).toBe("Other game");
+  bar.type("hello");
+  expect(bar.picked()).toBe("Other game");
+  expect(bar.playButton.textContent).toBe("Play with 2");
+  bar.type(" ");
+  expect(bar.picked()).toBe("No game");
+  expect(bar.playButton.textContent).toBe("Open Roblox with 2");
+});
+
+test("Other game is only shown, never chosen", () => {
+  const other = [...mounted().picker.options].find((option) => option.textContent === "Other game")!;
+  expect(other.hidden && other.disabled).toBe(true);
+});
+
+test("the picker follows the saved games", () => {
+  const bar = mounted({ settings: { lastPlace: 5 } });
+  expect(bar.picked()).toBe("Other game");
+  bar.send({ games: [...state.games, game(5, "<b>New</b>")] });
+  expect(bar.picked()).toBe("<b>New</b>");
+  expect(bar.field.value).toBe("5");
+  bar.send({ games: [] });
+  expect(bar.picked()).toBe("Other game");
+});
+
+test("a state doesn't overwrite what is typed", () => {
+  const bar = mounted();
+  bar.type("18");
+  bar.send({ settings: { lastPlace: 1819 }, running: [running(1)] });
+  expect(bar.field.value).toBe("18");
+  bar.type("");
+  bar.send({ accounts: [account(1)] });
+  expect(bar.field.value).toBe("");
+});
+
+test("another part of the page can choose the game", () => {
+  const bar = mounted();
+  bar.choosePlace(1819);
+  expect(bar.field.value).toBe("1819");
+  expect(bar.picked()).toBe("Sky Obby");
+});
+
+test("a state keeps the focus and the elements", () => {
+  const bar = mounted();
+  for (const element of [bar.player("Tester2"), bar.all, bar.arrow, bar.picker, bar.field, bar.playButton]) {
+    element.focus();
+    bar.send({
+      accounts: [account(1), account(2, { displayName: "Tester2 new" }), account(3), account(4)],
+      games: [game(1819, "Sky Obby"), game(1818, "Crossroads")],
+      running: [running(2)],
+    });
+    expect(document.activeElement).toBe(element);
+    bar.send({ accounts: [account(4), account(3), account(2)], running: [], games: [] });
+    expect(document.activeElement).toBe(element);
+    bar.send({ accounts: [account(1), account(2), account(3)] });
+    expect(document.activeElement).toBe(element);
+  }
+  const names = [...bar.players.querySelectorAll(".name")].map((name) => name.textContent);
+  expect(names).toEqual(["Tester1", "Tester2", "Tester3"]);
+});
+
+test("Play starts the selected accounts, and only once until it has returned", async () => {
+  let returned = () => {};
+  const bar = mounted();
+  vi.mocked(api.play).mockReturnValue(new Promise((done) => (returned = done)));
+  bar.playButton.click();
+  bar.playButton.click();
+  bar.enter();
+  expect(vi.mocked(api.play).mock.calls).toEqual([[[1, 2], "1818"]]);
+  returned();
+  await settled();
+  bar.playButton.click();
+  expect(api.play).toHaveBeenCalledTimes(2);
+});
+
+test("Play works again after an error", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const bar = mounted();
+  vi.mocked(api.play).mockRejectedValueOnce("no answer");
+  bar.playButton.click();
+  await settled();
+  bar.playButton.click();
+  expect(api.play).toHaveBeenCalledTimes(2);
+});
+
+test("Enter in the place ID field plays, holding it doesn't repeat", async () => {
+  const bar = mounted();
+  bar.type("");
+  bar.enter();
+  await settled();
+  expect(vi.mocked(api.play).mock.calls).toEqual([[[1, 2], ""]]);
+  bar.enter({ repeat: true });
+  expect(api.play).toHaveBeenCalledOnce();
+});
+
+test("with nobody selected Play is off", () => {
+  const bar = mounted({ settings: { selected: [] } });
+  expect(isOff(bar.playButton)).toBe(true);
+  expect(bar.playButton.textContent).toBe("Play");
+  bar.playButton.click();
+  bar.enter();
+  expect(api.play).not.toHaveBeenCalled();
+  bar.player("Tester1").click();
+  expect(isOff(bar.playButton)).toBe(false);
+});
+
+test("a text that is no place is sent, stays and gets the focus", async () => {
+  const bar = mounted();
+  bar.type("hello");
+  bar.playButton.focus();
+  bar.playButton.click();
+  await settled();
+  expect(api.play).toHaveBeenCalledWith([1, 2], "hello");
+  expect(bar.field.value).toBe("hello");
+  expect(document.activeElement).toBe(bar.field);
+
+  bar.type("1818");
+  bar.playButton.focus();
+  bar.playButton.click();
+  await settled();
+  expect(document.activeElement).toBe(bar.playButton);
+});
+
+test("while the lock is busy the bar says so and Play is off", () => {
+  const bar = mounted({ lock: "busy" });
+  expect(bar.busy.textContent).toBe("Close Roblox once so several windows can work.");
+  expect(isOff(bar.playButton)).toBe(true);
+  bar.playButton.click();
+  bar.enter();
+  expect(api.play).not.toHaveBeenCalled();
+  bar.send({ lock: "held" });
+  expect(bar.busy.textContent).toBe("");
+  expect(isOff(bar.playButton)).toBe(false);
+});
+
+test("without accounts there is Add account in place of the players", async () => {
+  const bar = mounted({ accounts: [] });
+  expect(bar.addButton.hidden).toBe(false);
+  expect(bar.addButton.textContent).toBe("Add account");
+  expect(bar.arrow.hidden).toBe(true);
+  expect(bar.all.hidden).toBe(true);
+  expect(isOff(bar.playButton)).toBe(true);
+  bar.addButton.focus();
+  bar.addButton.click();
+  expect(api.addAccount).toHaveBeenCalledOnce();
+  await settled();
+
+  bar.send({ accounts: [account(1)] });
+  expect(bar.addButton.hidden).toBe(true);
+  expect(bar.arrow.hidden).toBe(false);
+  expect(document.activeElement).toBe(bar.arrow);
+});
+
+test("a name from Roblox stays text", () => {
+  const bar = mounted({ accounts: [account(1, { displayName: "<img src=x>" })] });
+  expect(bar.pressed()).toEqual(["<img src=x>"]);
+  expect(bar.arrow.textContent).toContain("<img src=x>");
+  expect(bar.element.querySelector("img")).toBeNull();
+});
+
+test("pictures are only loaded again when they change", () => {
+  const avatarUrl = "https://tr.rbxcdn.com/a";
+  const bar = mounted({ accounts: [account(1, { avatarUrl })], settings: { selected: [1] } });
+  const pictures = () => [...bar.element.querySelectorAll("img")];
+  const before = pictures();
+  expect(before).toHaveLength(2);
+  bar.send({ running: [running(1)] });
+  expect(pictures()).toEqual(before);
+  bar.send({ accounts: [account(1, { avatarUrl: "https://tr.rbxcdn.com/b" })] });
+  expect(pictures().map((picture) => picture.src)).toEqual(Array(2).fill("https://tr.rbxcdn.com/b"));
+});
