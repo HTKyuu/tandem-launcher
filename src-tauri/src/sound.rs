@@ -36,7 +36,7 @@ struct Wish {
 }
 
 impl Sound {
-    pub fn new() -> Sound {
+    pub fn of_roblox() -> Sound {
         Sound::of(ROBLOX)
     }
 

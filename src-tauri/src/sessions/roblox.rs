@@ -260,7 +260,7 @@ impl RobloxStarter {
         let system = Windows {
             store,
             logins,
-            sound: Sound::new(),
+            sound: Sound::of_roblox(),
         };
         RobloxStarter::with(system, folder, requests)
     }
