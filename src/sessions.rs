@@ -25,6 +25,8 @@ const GAME_ID_WITHIN: Duration = Duration::from_secs(60);
 /// itself. It does that mostly until it has been in the game for a while.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
 const LOOK_EVERY_EARLY: Duration = Duration::from_millis(250);
+/// Until its first window is there, or nobody would miss how it appears.
+const LOOK_EVERY_FIRST: Duration = Duration::from_millis(15);
 const EARLY: Duration = Duration::from_secs(30);
 /// How long a client has to hide its window before it is told again. One that
 /// hangs only collects what it is told.
@@ -84,6 +86,7 @@ pub struct Running {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlayError {
     LoginExpired,
+    /// Only if the app quits while it waits because of that.
     TooManyRequests,
     NoConnection,
     NotInstalled,
@@ -99,6 +102,9 @@ pub enum Notice {
     CloseFirst(u64),
     Failed(u64, PlayError),
     MaybeDifferentServers,
+    /// Roblox got too many requests, so all that are still to start wait so many
+    /// seconds.
+    Limited(u64),
     /// Roblox renewed the account's login, but it couldn't be saved.
     LoginNotSaved(u64),
     /// It fell out of its game, and joining again by itself didn't work.
@@ -276,6 +282,11 @@ impl Window {
             Some(at) => at.elapsed() < EARLY,
             None => !self.had_time_to_load(),
         }
+    }
+
+    fn waits_for_its_first(&self) -> bool {
+        let is_new = self.began_at.is_some_and(|at| at.elapsed() < EARLY);
+        is_new && !self.had_window
     }
 
     /// Only counts if it didn't join.
@@ -766,7 +777,10 @@ impl<S> Inner<S> {
             }
         }
         // One look covers them all, so they share the time of the next one.
-        let every = if hidden.iter().any(|(entry, _)| entry.window.is_early()) {
+        let any = |is: fn(&Window) -> bool| hidden.iter().any(|(entry, _)| is(&entry.window));
+        let every = if any(Window::waits_for_its_first) {
+            LOOK_EVERY_FIRST
+        } else if any(Window::is_early) {
             LOOK_EVERY_EARLY
         } else {
             LOOK_EVERY
@@ -2112,8 +2126,11 @@ mod tests {
     async fn a_window_that_comes_back_is_hidden_again() {
         let quick = Duration::from_millis(250);
         let (sessions, fake) = hidden(&[1]).await;
-        // Without a window there is nothing to hide yet.
-        assert_eq!(fake.looks_during(10 * SECOND).await, [250; 39]);
+        // Without a window there is nothing to hide yet, but the first one may come at
+        // any moment.
+        let looks = fake.looks_during(10 * SECOND).await;
+        assert!(looks.len() > 600);
+        assert!(looks.iter().all(|&after| after == 15), "{looks:?}");
         assert_eq!(fake.told(), []);
 
         // Also a second one right after the first.

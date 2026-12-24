@@ -1,5 +1,8 @@
 //! The real `Starter`: gets a ticket, opens Roblox, follows its log, and brings
 //! a client back that ended because Roblox updated itself.
+//!
+//! The first client starts alone, until it is clear that Roblox isn't outdated. The
+//! ones after it start quickly, one every second, without waiting for each other.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
@@ -19,7 +22,7 @@ use crate::IS_REAL;
 use crate::drawing::Drawing;
 use crate::light::{Light, Start};
 use crate::link::launch_link;
-use crate::log_reader::{LogEvent, find_log, follow};
+use crate::log_reader::{LogEvent, find_log, find_log_of, follow};
 use crate::model::Secret;
 use crate::processes::{self, StartError};
 use crate::quiet;
@@ -38,6 +41,22 @@ const SETTLES_WITHIN: Duration = Duration::from_secs(5);
 /// How long after it was opened a client has read the files that `Light` changes.
 /// Measured: 4 seconds were enough.
 const FILES_READ_WITHIN: Duration = Duration::from_secs(5);
+/// The same for one that starts quickly, from when its program was started. Several
+/// load at once then, so it gets more time.
+const FILES_READ_QUICKLY_WITHIN: Duration = Duration::from_secs(10);
+/// How long after the last client the next one may start quickly.
+const QUICK_FOR: Duration = Duration::from_secs(60);
+/// Between two that start quickly.
+const QUICK_EVERY: Duration = Duration::from_secs(1);
+/// How long one that started quickly has to name its account in its log.
+const ACCOUNT_WITHIN: Duration = Duration::from_secs(60);
+/// After the first "too many requests". Then twice as long each time.
+const FIRST_WAIT: Duration = Duration::from_secs(15);
+const LONGEST_WAIT: Duration = Duration::from_secs(300);
+/// Roblox may ask for more than that, but not for any time.
+const LONGEST_ASKED: Duration = Duration::from_secs(900);
+/// Without another one for so long after a wait, the waits begin anew.
+const LIMIT_FORGOTTEN_AFTER: Duration = Duration::from_secs(60);
 /// How long to go on if another program blocks them.
 const FILES_BACK_WITHIN: Duration = Duration::from_secs(30);
 /// A client that lived longer didn't end for an update.
@@ -51,6 +70,20 @@ const APPEARS_WITHIN: Duration = Duration::from_secs(5);
 /// How long a client that appeared has to live to count.
 const STAYS_FOR: Duration = Duration::from_secs(2);
 
+/// Why there is no ticket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoTicket {
+    /// Roblox got too many requests, and how long it wants to have a break.
+    TooMany(Option<Duration>),
+    Failed(PlayError),
+}
+
+impl From<PlayError> for NoTicket {
+    fn from(error: PlayError) -> NoTicket {
+        NoTicket::Failed(error)
+    }
+}
+
 /// What the starter needs from Roblox and Windows, so that tests can replace it.
 pub trait System: Send + Sync {
     /// A fresh ticket for the account.
@@ -58,14 +91,16 @@ pub trait System: Send + Sync {
         &self,
         user_id: u64,
         notices: &Notices,
-    ) -> impl Future<Output = Result<Secret, PlayError>> + Send;
-    /// Gives the process id. A `light` one needs less of the computer. If
-    /// `files_are_changed` then, `put_files_back` has to be called once it has started.
+    ) -> impl Future<Output = Result<Secret, NoTicket>> + Send;
+    /// A `light` one needs less of the computer. If `files_are_changed` then,
+    /// `put_files_back` has to be called once it has started. For `quickly` see
+    /// `processes::start_directly`.
     fn open(
         &self,
         link: &Secret,
         light: bool,
-    ) -> impl Future<Output = Result<u32, StartError>> + Send;
+        quickly: bool,
+    ) -> impl Future<Output = Result<processes::Client, StartError>> + Send;
     /// Whether Roblox's files are different for a client that starts.
     fn files_are_changed(&self) -> bool;
     fn put_files_back(&self) -> impl Future<Output = ()> + Send;
@@ -98,11 +133,16 @@ pub struct Windows {
 }
 
 impl System for Windows {
-    async fn ticket(&self, user_id: u64, notices: &Notices) -> Result<Secret, PlayError> {
+    async fn ticket(&self, user_id: u64, notices: &Notices) -> Result<Secret, NoTicket> {
         self.logins.ticket(user_id, notices).await
     }
 
-    async fn open(&self, link: &Secret, light: bool) -> Result<u32, StartError> {
+    async fn open(
+        &self,
+        link: &Secret,
+        light: bool,
+        quickly: bool,
+    ) -> Result<processes::Client, StartError> {
         let settings = self.store.saved().settings;
         let start = Start {
             vulkan: light,
@@ -120,7 +160,11 @@ impl System for Windows {
         } else {
             self.put_files_back().await;
         }
-        let opened = processes::start(link).await;
+        let opened = if quickly {
+            processes::start_directly(link).await
+        } else {
+            processes::start(link).await
+        };
         if opened.is_err() {
             self.put_files_back().await;
         }
@@ -230,13 +274,13 @@ struct Logins {
 impl Logins {
     /// Fails if the app is quitting. Never drop this halfway: Roblox may just be
     /// replacing the session.
-    async fn ticket(&self, user_id: u64, notices: &Notices) -> Result<Secret, PlayError> {
+    async fn ticket(&self, user_id: u64, notices: &Notices) -> Result<Secret, NoTicket> {
         let _under_way = self.requests.begin().ok_or(PlayError::Other)?;
         let store = self.store.clone();
         let session = spawn_blocking(move || store.session(user_id)).await;
         let Some(mut session) = session.ok().flatten() else {
             self.expired(user_id, None).await;
-            return Err(PlayError::LoginExpired);
+            return Err(PlayError::LoginExpired.into());
         };
         let reply = self.web.ticket(&session).await;
         // Before anything else, and also if the call failed: the old session
@@ -258,10 +302,10 @@ impl Logins {
             self.expired(user_id, Some(session)).await;
         }
         reply.value.map_err(|error| match error {
-            WebError::LoginExpired => PlayError::LoginExpired,
-            WebError::TooManyRequests => PlayError::TooManyRequests,
-            WebError::NoConnection => PlayError::NoConnection,
-            WebError::NotFound | WebError::Unexpected(_) => PlayError::Other,
+            WebError::LoginExpired => PlayError::LoginExpired.into(),
+            WebError::TooManyRequests(asked) => NoTicket::TooMany(asked),
+            WebError::NoConnection => PlayError::NoConnection.into(),
+            WebError::NotFound | WebError::Unexpected(_) => PlayError::Other.into(),
         })
     }
 
@@ -297,7 +341,10 @@ struct Inner<W> {
     folder: PathBuf,
     requests: Requests,
     /// See `Turn`.
-    turn: Arc<tokio::sync::Mutex<HashSet<PathBuf>>>,
+    turn: Arc<tokio::sync::Mutex<Line>>,
+    /// Who may still be reading Roblox's files. Held while a client is opened, and
+    /// while the files are put back after one that started quickly.
+    reading: tokio::sync::Mutex<Option<Reading>>,
     /// Counts the clients that didn't come in time.
     timeouts: AtomicU64,
     /// By the handle in their `Started`.
@@ -308,9 +355,51 @@ struct Inner<W> {
     logs: Mutex<HashMap<u64, PathBuf>>,
 }
 
-/// Only who has this may open a client or look for its log, or two could get
-/// the same one. It holds the logs that belong to a client already.
-type Turn = OwnedMutexGuard<HashSet<PathBuf>>;
+/// Only who has this may open a client. It is kept until the client has its log and
+/// can't be outdated anymore, or two could get the same one. One that starts quickly
+/// gives it away at once.
+type Turn = OwnedMutexGuard<Line>;
+
+#[derive(Default)]
+struct Line {
+    /// The logs that belong to a client already.
+    logs: HashSet<PathBuf>,
+    /// Until then clients may start quickly: Roblox isn't outdated, and its program
+    /// is the client itself.
+    quick_until: Option<Instant>,
+    /// When the next one may be opened.
+    next: Option<Instant>,
+    limit: Option<Limit>,
+}
+
+/// Roblox got too many requests.
+#[derive(Clone, Copy)]
+struct Limit {
+    /// How long the wait is without what Roblox asks for.
+    wait: Duration,
+    until: Instant,
+}
+
+impl Limit {
+    /// One more, after the `last` one.
+    fn after(last: Option<Limit>, asked: Option<Duration>) -> Limit {
+        let last = last.filter(|last| last.until.elapsed() < LIMIT_FORGOTTEN_AFTER);
+        let wait = last.map_or(FIRST_WAIT, |last| (last.wait * 2).min(LONGEST_WAIT));
+        let asked = asked.unwrap_or_default().min(LONGEST_ASKED);
+        Limit {
+            wait,
+            until: Instant::now() + wait.max(asked),
+        }
+    }
+}
+
+/// The last client that was opened. It reads Roblox's files, which `light` ones find
+/// changed.
+struct Reading {
+    light: bool,
+    began: Instant,
+    until: Instant,
+}
 
 struct Client {
     user_id: u64,
@@ -327,6 +416,10 @@ struct Found {
     pid: u32,
     /// An update opened it, not the launcher.
     by_update: bool,
+    /// See `processes::Client`.
+    is_direct: bool,
+    /// It doesn't hold up the next one. Then this has the logs that aren't its own.
+    quickly: Option<HashSet<PathBuf>>,
     /// See `System::open`.
     light: bool,
     began: Instant,
@@ -408,6 +501,7 @@ impl<W> RobloxStarter<W> {
                 folder,
                 requests,
                 turn: Arc::default(),
+                reading: Default::default(),
                 timeouts: AtomicU64::new(0),
                 clients: Mutex::default(),
                 handles: AtomicU64::new(0),
@@ -570,6 +664,10 @@ impl<W: System + 'static> Inner<W> {
         let (events, receiver) = mpsc::channel(16);
         let (ended, end) = oneshot::channel();
         let (updating, is_updating) = watch::channel(false);
+        if client.quickly.is_some() {
+            tokio::spawn(self.clone().files_back_after(client.began));
+        }
+        let mut turn = client.quickly.is_none().then_some(turn);
         let _ = answer.send(Ok(Some(Started {
             handle,
             events: receiver,
@@ -581,15 +679,14 @@ impl<W: System + 'static> Inner<W> {
         }
         drop(under_way);
 
-        let mut turn = Some(turn);
         let mut again = false;
         let result = loop {
             let known = self.system.clients().await;
             let joined = self.watch(user_id, &client, &mut turn, &events).await;
             self.set_client(handle, None);
-            if turn.is_some() && self.system.files_are_changed() {
+            if turn.is_some() {
                 // It ended before `watch` did it.
-                self.system.put_files_back().await;
+                self.files_back().await;
             }
             let end = End {
                 again,
@@ -609,11 +706,21 @@ impl<W: System + 'static> Inner<W> {
                 Some(known) => self.wait_for_update(known, &mut turn).await,
                 None => None,
             };
+            let next = match next {
+                // Several may have ended at once, and nobody can tell whose this is.
+                Some(Next::Use(pid)) if client.quickly.is_some() => {
+                    self.system.close(pid).await;
+                    Some(Next::StartAgain)
+                }
+                next => next,
+            };
             let mut under_way = None;
             client = match (next, &mut turn) {
                 (Some(Next::Use(pid)), _) => Found {
                     pid,
                     by_update: true,
+                    is_direct: false,
+                    quickly: None,
                     light: false,
                     began: Instant::now(),
                     since: ended_at,
@@ -690,20 +797,44 @@ impl<W: System + 'static> Inner<W> {
         user_id: u64,
         route: &Route,
         notices: &Notices,
-        taken: &mut Turn,
+        turn: &mut Turn,
         cancelled: impl Fn() -> bool,
     ) -> Result<Option<(Found, bool, UnderWay)>, PlayError> {
-        let ticket = self.system.ticket(user_id, notices).await?;
+        let Some(ticket) = self.ticket(user_id, notices, turn, &cancelled).await? else {
+            return Ok(None);
+        };
+        if let Some(next) = turn.next {
+            sleep_until(next).await;
+        }
         // The logs there are now belong to other clients, also if those ended
         // before their log was found.
         let folder = self.folder.join("logs");
         let logs = spawn_blocking(move || files_in(&folder)).await;
-        taken.extend(logs.unwrap_or_default());
-        if cancelled() {
-            return Ok(None);
-        }
-        let Some(target) = route() else {
-            return Ok(None);
+        turn.logs.extend(logs.unwrap_or_default());
+        let (target, quickly, mut reading) = loop {
+            if cancelled() {
+                return Ok(None);
+            }
+            let Some(target) = route() else {
+                return Ok(None);
+            };
+            // Its log only names the account if it goes to a place.
+            let quickly = target.place_id.is_some()
+                && turn.quick_until.is_some_and(|until| Instant::now() < until);
+            let reading = self.reading.lock().await;
+            // Without the account's name in it, its log could be taken for that of
+            // one that started quickly just before.
+            let until = reading.as_ref().and_then(|last| {
+                let has_to_wait = last.light != target.light || !quickly;
+                (has_to_wait && Instant::now() < last.until).then_some(last.until)
+            });
+            match until {
+                None => break (target, quickly, reading),
+                Some(until) => {
+                    drop(reading);
+                    sleep_until(until.min(Instant::now() + LOOK_EVERY)).await;
+                }
+            }
         };
         let link = launch_link(&ticket, &target, tracker(), now_ms());
         let (since, began) = (SystemTime::now(), Instant::now());
@@ -711,23 +842,92 @@ impl<W: System + 'static> Inner<W> {
         let Some(under_way) = self.requests.begin() else {
             return Err(PlayError::Other);
         };
-        let pid = self
+        let opened = self
             .system
-            .open(&link, target.light)
+            .open(&link, target.light, quickly)
             .await
             .map_err(|error| match error {
                 StartError::NotInstalled => PlayError::NotInstalled,
                 StartError::TimedOut => self.timed_out(),
             })?;
+        *reading = Some(Reading {
+            light: target.light,
+            began,
+            until: began + FILES_READ_QUICKLY_WITHIN,
+        });
+        if quickly {
+            turn.next = Some(began + QUICK_EVERY);
+            turn.quick_until = Some(began + QUICK_FOR);
+        }
         let client = Found {
-            pid,
+            pid: opened.pid,
             by_update: false,
+            is_direct: opened.is_direct,
+            quickly: quickly.then(|| turn.logs.clone()),
             light: target.light,
             began,
             since,
             at: Instant::now(),
         };
         Ok(Some((client, target.place_id.is_some(), under_way)))
+    }
+
+    /// Gets a ticket, however long that takes while Roblox gets too many requests.
+    /// All others wait for it, because they would only get the same answer. None if
+    /// it was cancelled.
+    async fn ticket(
+        &self,
+        user_id: u64,
+        notices: &Notices,
+        turn: &mut Turn,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<Secret>, PlayError> {
+        loop {
+            while let Some(limit) = turn.limit
+                && Instant::now() < limit.until
+            {
+                if cancelled() {
+                    return Ok(None);
+                }
+                if self.requests.is_closed() {
+                    return Err(PlayError::TooManyRequests);
+                }
+                sleep_until(limit.until.min(Instant::now() + LOOK_EVERY)).await;
+            }
+            match self.system.ticket(user_id, notices).await {
+                Ok(ticket) => return Ok(Some(ticket)),
+                Err(NoTicket::Failed(error)) => return Err(error),
+                Err(NoTicket::TooMany(asked)) => {
+                    let limit = Limit::after(turn.limit, asked);
+                    turn.limit = Some(limit);
+                    let wait = limit.until - Instant::now();
+                    // Fails only if nobody listens.
+                    let _ = notices.send(Notice::Limited(wait.as_secs_f64().round() as u64));
+                }
+            }
+        }
+    }
+
+    /// The last client has read the files.
+    async fn files_back(&self) {
+        let mut reading = self.reading.lock().await;
+        *reading = None;
+        if self.system.files_are_changed() {
+            self.system.put_files_back().await;
+        }
+    }
+
+    /// Puts the files back once the client that was opened then has read them, if no
+    /// other one was opened since.
+    async fn files_back_after(self: Arc<Self>, began: Instant) {
+        sleep_until(began + FILES_READ_QUICKLY_WITHIN).await;
+        let mut reading = self.reading.lock().await;
+        if reading.as_ref().is_some_and(|last| last.began == began) {
+            *reading = None;
+            if self.system.files_are_changed() {
+                self.system.put_files_back().await;
+            }
+        }
     }
 
     /// Passes on what the client's log says until the client is gone. Gives the
@@ -742,6 +942,13 @@ impl<W: System + 'static> Inner<W> {
         let (sender, mut log) = mpsc::channel(16);
         let joined = Notify::new();
         let settle = async {
+            if let Some(others) = &client.quickly {
+                if let Some(path) = self.log_of(user_id, client.since, others).await {
+                    self.logs().insert(user_id, path.clone());
+                    tokio::spawn(follow(path, sender));
+                }
+                return;
+            }
             if let Some(taken) = turn
                 && let Some(path) = self.log_since(client.since, taken).await
             {
@@ -754,7 +961,12 @@ impl<W: System + 'static> Inner<W> {
             }
             if self.system.files_are_changed() {
                 sleep_until(client.at + FILES_READ_WITHIN).await;
-                self.system.put_files_back().await;
+            }
+            self.files_back().await;
+            if let Some(turn) = turn
+                && client.is_direct
+            {
+                turn.quick_until = Some(Instant::now() + QUICK_FOR);
             }
             *turn = None;
         };
@@ -778,14 +990,35 @@ impl<W: System + 'static> Inner<W> {
         }
     }
 
+    /// The log of a client that started quickly, as soon as one names its account.
+    async fn log_of(
+        &self,
+        user_id: u64,
+        since: SystemTime,
+        others: &HashSet<PathBuf>,
+    ) -> Option<PathBuf> {
+        let until = Instant::now() + ACCOUNT_WITHIN;
+        while Instant::now() < until {
+            let folder = self.folder.join("logs");
+            let mut others = others.clone();
+            others.extend(self.logs().values().cloned());
+            let search = spawn_blocking(move || find_log_of(&folder, user_id, since, &others));
+            if let Some(log) = search.await.ok().flatten() {
+                return Some(log);
+            }
+            sleep(LOOK_EVERY).await;
+        }
+        None
+    }
+
     /// The log of a client that was just opened, as soon as there is one.
     async fn log_since(&self, since: SystemTime, taken: &mut Turn) -> Option<PathBuf> {
         let until = Instant::now() + LOG_WITHIN;
         loop {
-            let (folder, others) = (self.folder.join("logs"), HashSet::clone(taken));
+            let (folder, others) = (self.folder.join("logs"), taken.logs.clone());
             let search = spawn_blocking(move || find_log(&folder, since, &others));
             if let Some(log) = search.await.ok().flatten() {
-                taken.insert(log.clone());
+                taken.logs.insert(log.clone());
                 return Some(log);
             }
             if Instant::now() >= until {
@@ -818,6 +1051,9 @@ impl<W: System + 'static> Inner<W> {
     async fn wait_for_update(&self, mut known: Vec<u32>, turn: &mut Option<Turn>) -> Option<Next> {
         if turn.is_none() {
             *turn = Some(self.turn.clone().lock_owned().await);
+        }
+        if let Some(turn) = turn {
+            turn.quick_until = None;
         }
         let updated_by = Instant::now() + UPDATE_WITHIN;
         let mut updated: Option<Instant> = None;
@@ -952,6 +1188,13 @@ mod tests {
         list_fails: bool,
         ticket_error: Option<PlayError>,
         times_out: bool,
+        /// The program that is started is the client itself.
+        is_direct: bool,
+        /// How often Roblox still gets too many requests, and what it asks for.
+        limits: usize,
+        asked: Option<Duration>,
+        /// When somebody asked for a ticket, in seconds.
+        asked_at: Vec<u64>,
         tickets: usize,
         ticket_takes: Duration,
         /// Roblox renews the logins, and they can't be saved.
@@ -1008,24 +1251,38 @@ mod tests {
     }
 
     impl System for Fake {
-        async fn ticket(&self, user_id: u64, notices: &Notices) -> Result<Secret, PlayError> {
+        async fn ticket(&self, user_id: u64, notices: &Notices) -> Result<Secret, NoTicket> {
             let takes = self.world().ticket_takes;
             sleep(takes).await;
             let mut world = self.world();
+            let after = world.began.elapsed().as_secs();
+            world.asked_at.push(after);
+            if world.limits > 0 {
+                world.limits -= 1;
+                return Err(NoTicket::TooMany(world.asked));
+            }
             if world.loses_logins {
                 let _ = notices.send(Notice::LoginNotSaved(user_id));
             }
             if let Some(error) = world.ticket_error {
-                return Err(error);
+                return Err(error.into());
             }
             world.tickets += 1;
             Ok(Secret::new(format!("ticket-{}", world.tickets)))
         }
 
-        async fn open(&self, link: &Secret, light: bool) -> Result<u32, StartError> {
+        async fn open(
+            &self,
+            link: &Secret,
+            light: bool,
+            quickly: bool,
+        ) -> Result<processes::Client, StartError> {
             {
                 let mut world = self.world();
-                assert!(!world.files_changed, "the last one's files are still there");
+                assert!(
+                    !world.files_changed || quickly && light,
+                    "the last one's files are still there"
+                );
                 world.files_changed = light || world.potato_graphics;
                 assert!(!world.opening, "two are opened at once");
                 world.opening = true;
@@ -1046,13 +1303,18 @@ mod tests {
                 return Err(StartError::TimedOut);
             }
             let pid = self.appear();
-            sleep(2 * SECOND).await;
+            if !quickly {
+                sleep(2 * SECOND).await;
+            }
             let mut world = self.world();
             world.opening = false;
             if light {
                 world.light.push(pid);
             }
-            Ok(pid)
+            Ok(processes::Client {
+                pid,
+                is_direct: world.is_direct,
+            })
         }
 
         async fn ended(&self, pid: u32) {
@@ -1130,6 +1392,10 @@ mod tests {
             list_fails: false,
             ticket_error: None,
             times_out: false,
+            is_direct: false,
+            limits: 0,
+            asked: None,
+            asked_at: Vec::new(),
             tickets: 0,
             ticket_takes: Duration::ZERO,
             loses_logins: false,
@@ -1210,6 +1476,198 @@ mod tests {
         assert_eq!(starter.log(1), Some(fake.log(2)));
         assert!(!is_over(&mut b));
         assert_eq!(fake.world().opened.len(), 2);
+    }
+
+    /// What the log says once the account is on its way to a game.
+    fn names(user_id: u64) -> String {
+        format!(
+            "2026-12-24T10:46:19.515Z,1.515804,8ec0,6 [FLog::GameJoinLoadTime] Report \
+             game_join_loadtime: placeid:1818, join_time:0.2, universeid:13, referral_page:, \
+             sid:c3f1a7e2, clienttime:1798109179.5, userid:{user_id}, "
+        )
+    }
+
+    /// Starts them in this order, each as soon as the one before is open.
+    async fn start_all(starter: &RobloxStarter<Fake>, users: &[(u64, Route)]) -> Vec<Started> {
+        let mut all = Vec::new();
+        for (user_id, route) in users {
+            let started = starter.start(*user_id, route.clone(), &nobody()).await;
+            all.push(started.unwrap().unwrap());
+        }
+        all
+    }
+
+    /// Like that it is with the real Roblox.
+    fn direct_starter() -> (RobloxStarter<Fake>, Fake) {
+        let (starter, fake) = starter();
+        fake.world().is_direct = true;
+        (starter, fake)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_the_first_one_they_start_every_second() {
+        let (starter, fake) = direct_starter();
+        let users = [1, 2, 3, 4].map(|user_id| (user_id, place()));
+        let mut started = start_all(&starter, &users).await;
+        assert_eq!(fake.world().opened, [0, 7, 8, 9]);
+
+        // Whoever loads faster, each gets the log that names it.
+        for (pid, user_id) in [(5, 4), (4, 3), (3, 2)] {
+            assert_eq!(starter.log(user_id), None);
+            fake.write(pid, &names(user_id));
+            sleep(3 * SECOND).await;
+            assert_eq!(starter.log(user_id), Some(fake.log(pid)));
+        }
+        assert_eq!(starter.log(1), Some(fake.log(2)));
+        fake.write(4, JOINED);
+        assert_eq!(started[2].events.recv().await, Some(LogEvent::Joined));
+        assert!(started[1].events.try_recv().is_err());
+
+        // Roblox could be outdated by now.
+        sleep(60 * SECOND).await;
+        fake.world().opened.clear();
+        fake.world().tickets = 0;
+        fake.world().began = Instant::now();
+        start_all(&starter, &[(5, place()), (6, place())]).await;
+        assert_eq!(fake.world().opened, [0, 7]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn they_start_one_after_another_if_roblox_starts_through_another_program() {
+        let (starter, fake) = starter();
+        start_all(&starter, &[1, 2, 3].map(|user_id| (user_id, place()))).await;
+        assert_eq!(fake.world().opened, [0, 7, 14]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_files_stay_changed_until_the_last_light_one_has_read_them() {
+        let (starter, fake) = direct_starter();
+        let users = [1, 2, 3].map(|user_id| (user_id, hidden_place()));
+        let _light = start_all(&starter, &users).await;
+        assert_eq!(fake.world().opened, [0, 7, 8]);
+        // One that is shown must not find them.
+        let _shown = start_all(&starter, &[(4, place())]).await;
+        assert_eq!(fake.world().opened, [0, 7, 8, 18]);
+        assert_eq!(fake.world().files_back, [7, 18]);
+
+        // And it doesn't find those of the next one either.
+        let _light = start_all(&starter, &[(5, hidden_place())]).await;
+        assert_eq!(fake.world().opened[4], 28);
+        sleep(9 * SECOND).await;
+        assert!(fake.world().files_changed);
+        sleep(2 * SECOND).await;
+        assert_eq!(fake.world().files_back, [7, 18, 38]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_without_a_place_doesnt_get_the_log_of_one_that_started_quickly() {
+        let (starter, fake) = direct_starter();
+        let users = [(1, place()), (2, place()), (3, no_place())];
+        let _started = start_all(&starter, &users).await;
+        assert_eq!(fake.world().opened, [0, 7, 17]);
+        sleep(SECOND).await;
+        assert_eq!(starter.log(2), None);
+        assert_eq!(starter.log(3), Some(fake.log(4)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn several_that_end_because_of_an_update_all_come_back() {
+        for opens_one_itself in [false, true] {
+            let (starter, fake) = direct_starter();
+            let users = [1, 2, 3].map(|user_id| (user_id, place()));
+            let mut started = start_all(&starter, &users).await;
+            sleep(3 * SECOND).await;
+            fake.world().installer_runs = true;
+            fake.end(3);
+            fake.end(4);
+            sleep(20 * SECOND).await;
+            assert_eq!(fake.world().opened, [0, 7, 8]);
+            fake.world().installer_runs = false;
+            if opens_one_itself {
+                fake.appear();
+            }
+            sleep(60 * SECOND).await;
+
+            assert_eq!(fake.world().opened.len(), 5);
+            assert!(!started.iter_mut().any(is_over));
+            // Nobody can tell whose that one was.
+            let (closed, clients) = if opens_one_itself {
+                (vec![5], vec![1, 2, 6, 7])
+            } else {
+                (vec![], vec![1, 2, 5, 6])
+            };
+            assert_eq!(fake.world().closed, closed);
+            assert_eq!(fake.world().clients, clients);
+            // Each has one of its own.
+            for one in &started {
+                starter.close(one.handle).await;
+            }
+            assert_eq!(fake.world().clients, [1]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn all_wait_longer_and_longer_while_roblox_gets_too_many_requests() {
+        let (starter, fake) = direct_starter();
+        let (sender, mut notices) = mpsc::unbounded_channel();
+        starter.start(1, place(), &sender).await.unwrap();
+        fake.world().limits = 3;
+        let (second, third) = tokio::join!(
+            starter.start(2, place(), &sender),
+            starter.start(3, place(), &sender)
+        );
+        assert!(second.unwrap().is_some() && third.unwrap().is_some());
+
+        let world = fake.world();
+        assert_eq!(world.asked_at, [0, 7, 22, 52, 112, 119]);
+        // By then Roblox could be outdated.
+        assert_eq!(world.opened, [0, 112, 119]);
+        for wait in [15, 30, 60] {
+            assert_eq!(notices.try_recv(), Ok(Notice::Limited(wait)));
+        }
+        assert!(notices.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn it_waits_as_long_as_roblox_asks_for_but_not_forever() {
+        for (asked, waits) in [(5, 15), (100, 100), (100_000, 900)] {
+            let (starter, fake) = starter();
+            fake.world().limits = 1;
+            fake.world().asked = Some(asked * SECOND);
+            start(&starter, 1).await.unwrap();
+            assert_eq!(fake.world().asked_at, [0, waits]);
+        }
+        // Later on it begins with the shortest wait again.
+        let mut limit = Limit::after(None, None);
+        for wait in [30, 60, 120, 240, 300, 300] {
+            sleep_until(limit.until + 59 * SECOND).await;
+            limit = Limit::after(Some(limit), None);
+            assert_eq!(limit.until - Instant::now(), wait * SECOND);
+        }
+        sleep_until(limit.until + 61 * SECOND).await;
+        assert_eq!(Limit::after(Some(limit), None).wait, FIRST_WAIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_and_quitting_end_the_wait_for_roblox() {
+        let (starter, fake) = starter();
+        fake.world().limits = 1;
+        let first = tokio::time::timeout(3 * SECOND, start(&starter, 1));
+        assert!(first.await.is_err());
+        assert_eq!(fake.world().asked_at, [0]);
+
+        // The next one waits for the rest of it.
+        let requests = starter.inner.requests.clone();
+        let quit = async {
+            sleep(5 * SECOND).await;
+            requests.close();
+            Instant::now()
+        };
+        let (second, quit_at) = tokio::join!(start(&starter, 2), quit);
+        assert_eq!(second.unwrap_err(), PlayError::TooManyRequests);
+        assert!(quit_at.elapsed() <= SECOND);
+        assert_eq!(fake.world().asked_at, [0]);
+        assert!(fake.world().opened.is_empty());
     }
 
     /// The way of an account that starts hidden.
@@ -1582,6 +2040,29 @@ mod tests {
             tokio::spawn(async move { ours.play_through(&[1, 2], Some(1818), true).await });
         sleep(SECOND).await;
         (sessions, playing, fake)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_whole_group_follows_the_first_one_into_its_server() {
+        let (starter, fake) = direct_starter();
+        let sessions = Arc::new(Sessions::new(starter));
+        let ours = sessions.clone();
+        let users: Vec<u64> = (1..=20).collect();
+        let play = async move { ours.play_through(&users, Some(1818), true).await };
+        let playing = tokio::spawn(play);
+        sleep(10 * SECOND).await;
+        assert_eq!(fake.world().opened, [0]);
+        fake.write(2, JOINING);
+        fake.write(2, JOINED);
+
+        assert_eq!(playing.await.unwrap(), []);
+        let world = fake.world();
+        let first = world.opened[1];
+        assert!((10..=11).contains(&first), "{first}");
+        let expected: Vec<u64> = (first..first + 19).collect();
+        assert_eq!(world.opened[1..], expected);
+        assert_eq!(world.sent_to[1..], vec![Some(GAME_ID.to_string()); 19]);
+        assert_eq!(sessions.open(), 20);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1958,7 +2439,11 @@ mod tests {
             let server = server(status).await;
             let logins = logins(dir.path(), &server);
 
-            assert_eq!(logins.ticket(USER, &nobody()).await, Err(error), "{status}");
+            assert_eq!(
+                logins.ticket(USER, &nobody()).await,
+                Err(error.into()),
+                "{status}"
+            );
 
             let reopened = Store::open(dir.path());
             assert_eq!(reopened.session(USER), Some(Secret::new("renewed")));
@@ -1973,7 +2458,7 @@ mod tests {
         let logins = logins(dir.path(), &server);
 
         let ticket = logins.ticket(2, &nobody()).await;
-        assert_eq!(ticket, Err(PlayError::LoginExpired));
+        assert_eq!(ticket, Err(PlayError::LoginExpired.into()));
 
         assert_eq!(needs_login(&logins.store), [false, true]);
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -2063,7 +2548,7 @@ mod tests {
 
         assert_eq!(saved, Some(Secret::new("renewed")));
         assert!(took < SECOND, "{took:?}");
-        assert_eq!(ticket, Err(PlayError::TooManyRequests));
+        assert_eq!(ticket, Err(NoTicket::TooMany(Some(30 * SECOND))));
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
@@ -2098,7 +2583,7 @@ mod tests {
         let (sender, mut notices) = mpsc::unbounded_channel();
         let (ticket, ()) = tokio::join!(logins.ticket(USER, &sender), log_in);
 
-        assert_eq!(ticket, Err(PlayError::LoginExpired));
+        assert_eq!(ticket, Err(PlayError::LoginExpired.into()));
         assert_eq!(logins.store.session(USER), Some(Secret::new("newer")));
         assert!(notices.try_recv().is_err());
         assert_eq!(needs_login(&logins.store), [false, false]);
@@ -2106,11 +2591,16 @@ mod tests {
 
     /// Real tickets, but nothing can be opened.
     impl System for Logins {
-        async fn ticket(&self, user_id: u64, notices: &Notices) -> Result<Secret, PlayError> {
+        async fn ticket(&self, user_id: u64, notices: &Notices) -> Result<Secret, NoTicket> {
             Logins::ticket(self, user_id, notices).await
         }
 
-        async fn open(&self, _: &Secret, _: bool) -> Result<u32, StartError> {
+        async fn open(
+            &self,
+            _: &Secret,
+            _: bool,
+            _: bool,
+        ) -> Result<processes::Client, StartError> {
             panic!("it must not open anything");
         }
 

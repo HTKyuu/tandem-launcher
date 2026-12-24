@@ -44,6 +44,7 @@ If you show such an account, it keeps Vulkan and the cap. Choose **Rejoin server
 - Don't open Roblox yourself while an account is starting: the launcher could take that window for the account's.
 - Roblox is always started directly, not through Fishstrap or others like it.
 - With *Same server* on, if Roblox doesn't tell within a minute which server the first account is in, the others join any server. The launcher says so.
+- The first account starts alone for a few seconds, until it is clear that Roblox isn't outdated. The others follow every second. If Roblox says that's too many, all that are left wait, 15 seconds at first and then longer and longer, and then go on by themselves.
 - As many accounts at once as your PC has room for. **Performance** says about how many more fit, and Play asks before it starts too many.
 - A hidden account needs about 150 MB of memory, no graphics power and about an eighth of a processor core, but Windows reserves about 1 GB for each. So many accounts need a big page file. Each also keeps about 160 MB of video memory. While it joins, an account needs up to 3 GB for a moment. This was measured with one hidden account for a few minutes.
 - A window that was maximized comes back in its normal size if the account started hidden. Otherwise it would stay white.

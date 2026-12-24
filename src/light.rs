@@ -76,7 +76,7 @@ struct Cap {
 }
 
 /// How the next client starts.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Start {
     pub vulkan: bool,
     /// The lowest graphics there are.
@@ -90,8 +90,9 @@ pub struct Light {
     roblox: PathBuf,
     /// Is there as long as something is changed, or a client could still do it.
     note: PathBuf,
-    /// Whether a client starts that has to find the changed files.
-    starts: Mutex<bool>,
+    /// What the files are changed for, as long as clients start that have to find
+    /// them like that.
+    starts: Mutex<Option<(Option<PathBuf>, Start)>>,
 }
 
 impl Light {
@@ -105,9 +106,14 @@ impl Light {
 
     /// For the next client that starts. `version` is the folder of its program,
     /// without it there is only the frame limit. What doesn't work out is left as it
-    /// is: the client then only needs more.
+    /// is: the client then only needs more. If the files are still changed for the
+    /// same, it doesn't touch them: others may be reading them.
     pub fn prepare(&self, version: Option<&Path>, start: Start) {
         let mut starts = self.lock();
+        let wanted = (version.map(Path::to_path_buf), start);
+        if starts.as_ref() == Some(&wanted) {
+            return;
+        }
         let Ok(known) = with_retries(|| self.undo()) else {
             return;
         };
@@ -127,7 +133,7 @@ impl Light {
         if self.write_note(&changes).is_err() {
             return;
         }
-        *starts = true;
+        *starts = Some(wanted);
         if let Some(flags) = &changes.flags {
             let _ = flags.file.parent().map(fs::create_dir_all);
             let _ = write(&flags.file, flags.now.as_bytes());
@@ -143,21 +149,21 @@ impl Light {
     /// False if a file is blocked, even after some tries. Blocks meanwhile.
     pub fn put_back(&self) -> bool {
         let mut starts = self.lock();
-        *starts = false;
+        *starts = None;
         with_retries(|| self.undo()).is_ok()
     }
 
     /// Has to be called again and again while a client with a cap runs: it saves
     /// its cap as the person's own whenever somebody uses it.
     pub fn look_after(&self) {
-        if !*self.lock() {
+        if self.lock().is_none() {
             let _ = self.undo();
         }
     }
 
     /// Whether a client starts that has to find changed files.
     pub fn is_prepared(&self) -> bool {
-        *self.lock()
+        self.lock().is_some()
     }
 
     pub fn is_noted(&self) -> bool {
@@ -167,12 +173,12 @@ impl Light {
     /// Call it when no Roblox runs that could still save a cap.
     pub fn forget(&self) {
         let starts = self.lock();
-        if !*starts && self.undo().is_ok() {
+        if starts.is_none() && self.undo().is_ok() {
             let _ = fs::remove_file(&self.note);
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, bool> {
+    fn lock(&self) -> MutexGuard<'_, Option<(Option<PathBuf>, Start)>> {
         self.starts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -422,6 +428,25 @@ mod tests {
 
         assert!(test.is_as_before());
         test.light.put_back();
+        assert!(test.is_as_before());
+    }
+
+    #[test]
+    fn the_next_one_that_starts_the_same_way_finds_them_untouched() {
+        let test = Test::new();
+        test.prepare(15);
+        // Roblox reads it just now, so it could not be written.
+        let file = test.path("GlobalBasicSettings_13.xml");
+        let written = || fs::metadata(&file).unwrap().modified().unwrap();
+        let before = written();
+        thread::sleep(Duration::from_millis(20));
+
+        test.prepare(15);
+        assert_eq!(written(), before);
+        test.prepare(30);
+        assert_eq!(test.settings(), SETTINGS.replace("240", "30"));
+
+        assert!(test.light.put_back());
         assert!(test.is_as_before());
     }
 

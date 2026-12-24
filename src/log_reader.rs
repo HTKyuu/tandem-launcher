@@ -48,6 +48,11 @@ const LONGEST_WORD: usize = 30;
 /// Numbers with this many digits are ids.
 const DIGITS_OF_AN_ID: usize = 6;
 
+/// So many bytes of a log name its account, if it is on its way to a game. Usually
+/// the first 25 KB do.
+const BEGINNING: u64 = 512 * 1024;
+const JOIN_REPORT: &str = "FLog::GameJoinLoadTime";
+
 /// How much earlier than the start a log may have been created.
 const TOLERANCE: Duration = Duration::from_secs(2);
 
@@ -196,6 +201,46 @@ pub fn find_log(dir: &Path, started: SystemTime, taken: &HashSet<PathBuf>) -> Op
         .filter(|(created, path)| *created >= earliest && !taken.contains(path))
         .max()
         .map(|(_, path)| path)
+}
+
+/// The one of the player logs created since `started` that says it is the account's.
+/// It does once the account is on its way to a game. Reads only the beginning of
+/// each, and none that is `taken`.
+pub fn find_log_of(
+    dir: &Path,
+    user_id: u64,
+    started: SystemTime,
+    taken: &HashSet<PathBuf>,
+) -> Option<PathBuf> {
+    let mut logs = fs::read_dir(dir).ok()?.flatten();
+    let log = logs.find(|entry| {
+        let created = entry.metadata().and_then(|entry| entry.created());
+        is_player_log(&entry.file_name().to_string_lossy())
+            && created.is_ok_and(|created| created >= started - TOLERANCE)
+            && !taken.contains(&entry.path())
+            && account_in(&entry.path()) == Some(user_id)
+    })?;
+    Some(log.path())
+}
+
+/// The account the log is about.
+fn account_in(log: &Path) -> Option<u64> {
+    let mut beginning = Vec::new();
+    let file = File::open(log).ok()?;
+    file.take(BEGINNING).read_to_end(&mut beginning).ok()?;
+    let mut account = None;
+    Lines::default().add(&beginning, &mut |line| {
+        account = account.or_else(|| read_account(line));
+    });
+    account
+}
+
+fn read_account(line: &str) -> Option<u64> {
+    let (tag, message) = split_line(line)?;
+    let report = message.strip_prefix("Report game_join_loadtime:")?;
+    let mut parts = report.split(',').filter(|_| tag == JOIN_REPORT);
+    let digits = parts.find_map(|part| part.trim().strip_prefix("userid:"))?;
+    digits.parse().ok()
 }
 
 fn is_player_log(name: &str) -> bool {
@@ -601,6 +646,39 @@ mod tests {
             find_log(&dir.path().join("missing"), started, &HashSet::new()),
             None
         );
+    }
+
+    #[test]
+    fn finds_the_log_of_an_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = SystemTime::now();
+        let report = |tag: &str, user_id: u64| {
+            format!(
+                "2026-12-24T10:46:19.515Z,1.515804,8ec0,6 [{tag}] Report game_join_loadtime: \
+                 placeid:1818, join_time:0.2, universeid:13, referral_page:, \
+                 sid:c3f1a7e2, clienttime:1798109179.5, userid:{user_id}, \n"
+            )
+        };
+        let add = |name: &str, text: String| {
+            let path = dir.path().join(name);
+            fs::write(&path, format!("{}\n{text}", "x".repeat(20_000))).unwrap();
+            path
+        };
+        let old = add("0.751_1_Player_A_last.log", report(JOIN_REPORT, 1000001));
+        let first = add("0.751_2_Player_B_last.log", report(JOIN_REPORT, 1000001));
+        let second = add("0.751_3_Player_C_last.log", report(JOIN_REPORT, 1000002));
+        // Not on its way yet, or somebody only wrote it in the chat.
+        add("0.751_4_Player_D_last.log", String::new());
+        add("0.751_5_Player_E_last.log", report("FLog::Output", 1000003));
+
+        let taken = HashSet::from([old]);
+        let find = |user_id| find_log_of(dir.path(), user_id, started, &taken);
+        assert_eq!(find(1000001), Some(first));
+        assert_eq!(find(1000002), Some(second));
+        assert_eq!(find(1000003), None);
+        assert_eq!(find(100000), None);
+        let later = started + 10 * TOLERANCE;
+        assert_eq!(find_log_of(dir.path(), 1000002, later, &taken), None);
     }
 
     fn follow_fast(path: &Path) -> (mpsc::Receiver<LogEvent>, JoinHandle<()>) {

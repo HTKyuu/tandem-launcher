@@ -99,21 +99,45 @@ pub(crate) fn list(name: &str) -> Option<Vec<u32>> {
     }
 }
 
-/// Opens the link and returns the process id of the new Roblox client.
+/// A client that was started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Client {
+    pub pid: u32,
+    /// The program that was started is the client itself, and didn't start another
+    /// one for it.
+    pub is_direct: bool,
+}
+
+/// Opens the link and returns the new Roblox client once it stays.
 ///
 /// Start one at a time: two at once could both get the same process id.
-pub async fn start(link: &Secret) -> Result<u32, StartError> {
-    let local = env::var_os("LOCALAPPDATA").ok_or(StartError::NotInstalled)?;
+pub async fn start(link: &Secret) -> Result<Client, StartError> {
+    let (pid, started) = new_after(|| list(ROBLOX), spawn(link)).await?;
+    Ok(Client {
+        pid,
+        is_direct: pid == started,
+    })
+}
+
+/// Opens the link and takes the program that was started for the client. Several
+/// at once are no problem. Only right if the last one from `start` was direct.
+pub async fn start_directly(link: &Secret) -> Result<Client, StartError> {
+    let pid = spawn(link).await.ok_or(StartError::NotInstalled)?;
+    Ok(Client {
+        pid,
+        is_direct: true,
+    })
+}
+
+/// Gives the process id of Roblox's program.
+async fn spawn(link: &Secret) -> Option<u32> {
+    let local = env::var_os("LOCALAPPDATA")?;
     let link = link.clone();
-    let open = async move {
-        let spawning = spawn_blocking(move || {
-            let mut command = command(Path::new(&local), &link)?;
-            command.spawn().ok().map(|_| ())
-        });
-        spawning.await.ok().flatten()
-    };
-    let (pid, ()) = new_after(|| list(ROBLOX), open).await?;
-    Ok(pid)
+    let spawning = spawn_blocking(move || {
+        let mut command = command(Path::new(&local), &link)?;
+        command.spawn().ok().map(|started| started.id())
+    });
+    spawning.await.ok().flatten()
 }
 
 /// The new process there is after `open`, and what that gave. Every process

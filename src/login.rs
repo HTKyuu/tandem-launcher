@@ -176,7 +176,7 @@ async fn wait_for_login<F: Future<Output = Result<Option<Secret>, LoginError>>>(
                     Ok(account) => return Ok(Some((account, session, under_way))),
                     // Not a finished login, so it takes another cookie.
                     Err(WebError::LoginExpired) => refused = Some(cookie),
-                    Err(WebError::NoConnection | WebError::TooManyRequests)
+                    Err(WebError::NoConnection | WebError::TooManyRequests(_))
                         if retries < RETRIES =>
                     {
                         retries += 1;

@@ -682,7 +682,7 @@ fn user_of(notice: Notice) -> Option<u64> {
         | Notice::LoginNotSaved(user_id)
         | Notice::RejoinFailed(user_id)
         | Notice::NotClosed(user_id) => Some(user_id),
-        Notice::MaybeDifferentServers => None,
+        Notice::MaybeDifferentServers | Notice::Limited(_) => None,
     }
 }
 
@@ -701,6 +701,7 @@ fn once_per_play(notice: Notice) -> Option<Notice> {
         )
         | Notice::AlreadyRunning(_)
         | Notice::CloseFirst(_)
+        | Notice::Limited(_)
         | Notice::RejoinFailed(_)
         | Notice::NotClosed(_) => None,
     }

@@ -34,7 +34,8 @@ const TICKET_HEADER: &str = "rbx-authentication-ticket";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WebError {
     LoginExpired,
-    TooManyRequests,
+    /// And how long Roblox wants to have a break.
+    TooManyRequests(Option<Duration>),
     NoConnection,
     NotFound,
     /// An answer that doesn't fit, with its status.
@@ -69,7 +70,7 @@ impl From<WebError> for FriendError {
     fn from(error: WebError) -> FriendError {
         match error {
             WebError::LoginExpired => FriendError::LoginExpired,
-            WebError::TooManyRequests => FriendError::Limited(None),
+            WebError::TooManyRequests(asked) => FriendError::Limited(asked),
             WebError::NoConnection => FriendError::NoConnection,
             WebError::NotFound | WebError::Unexpected(_) => FriendError::Refused,
         }
@@ -179,7 +180,8 @@ impl Web {
         })
     }
 
-    /// A one-time ticket that starts Roblox logged in as this account.
+    /// A one-time ticket that starts Roblox logged in as this account. Doesn't
+    /// repeat it if there were too many requests: all accounts have to wait then.
     pub async fn ticket(&self, s: &Secret) -> Reply<Secret> {
         let mut session = Session::new(s);
         let ticket = self.ask_for_ticket(&mut session).await;
@@ -188,7 +190,7 @@ impl Web {
 
     async fn ask_for_ticket(&self, session: &mut Session) -> Result<Secret, WebError> {
         let url = self.url("auth", "/v1/authentication-ticket/");
-        let mut retries = 0;
+        let mut retries = WAITS.len();
         let mut csrf: Option<HeaderValue> = None;
         let mut negotiate = false;
         loop {
@@ -505,11 +507,14 @@ impl Web {
             match response.status() {
                 StatusCode::TOO_MANY_REQUESTS => {
                     let asked = retry_after(response.headers());
-                    let wait = wait_time(*retries, asked).ok_or(WebError::TooManyRequests)?;
+                    let wait = wait_time(*retries, asked);
+                    let wait = wait.ok_or(WebError::TooManyRequests(asked))?;
                     *retries += 1;
                     tokio::select! {
                         biased;
-                        () = self.requests.closed() => return Err(WebError::TooManyRequests),
+                        () = self.requests.closed() => {
+                            return Err(WebError::TooManyRequests(asked));
+                        }
                         () = self.wait(wait) => {}
                     }
                 }
@@ -990,18 +995,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ticket_keeps_the_csrf_token_across_a_wait() {
-        let answers = vec![refused("token-1"), answer(429), ticket_answer()];
-        let server = server("POST", TICKET, answers).await;
+    async fn a_ticket_is_not_asked_for_again_when_there_were_too_many() {
+        for asked in [None, Some(40)] {
+            let mut told = answer(429);
+            if let Some(asked) = asked {
+                told = told.insert_header("retry-after", asked.to_string().as_str());
+            }
+            let answers = vec![refused("token-1"), told, ticket_answer()];
+            let server = server("POST", TICKET, answers).await;
 
-        let web = hasty(&server);
-        let reply = web.ticket(&secret()).await;
+            let web = hasty(&server);
+            let reply = web.ticket(&secret()).await;
 
-        assert_eq!(reply.value, Ok(Secret::new("fake-ticket")));
-        let requests = requests(&server).await;
-        assert_eq!(requests.len(), 3);
-        assert_eq!(sent(&requests[2], "x-csrf-token"), Some("token-1"));
-        assert_eq!(waits(&web), [WAITS[0]]);
+            let asked = asked.map(Duration::from_secs);
+            assert_eq!(reply.value, Err(WebError::TooManyRequests(asked)));
+            assert_eq!(requests(&server).await.len(), 2);
+            assert!(waits(&web).is_empty());
+        }
     }
 
     #[tokio::test]
@@ -1011,7 +1021,7 @@ mod tests {
         let web = hasty(&server);
         let reply = web.who_am_i(&secret()).await;
 
-        assert_eq!(reply.value.unwrap_err(), WebError::TooManyRequests);
+        assert_eq!(reply.value.unwrap_err(), WebError::TooManyRequests(None));
         assert_eq!(reply.new_session, None);
         assert_eq!(requests(&server).await.len(), 4);
         assert_eq!(waits(&web), [2, 5, 10]);
@@ -1099,7 +1109,7 @@ mod tests {
 
         let reply = hasty(&server).who_am_i(&secret()).await;
 
-        assert_eq!(reply.value, Err(WebError::TooManyRequests));
+        assert_eq!(reply.value, Err(WebError::TooManyRequests(None)));
         assert_eq!(reply.new_session, Some(Secret::new("second")));
         let requests = requests(&server).await;
         assert_eq!(sent(&requests[3], "cookie"), Some(".ROBLOSECURITY=second"));

@@ -59,6 +59,10 @@ pub fn of_play(notice: Notice, name: &str) -> String {
     match notice {
         Notice::AlreadyRunning(_) => format!("{name} is already running."),
         Notice::CloseFirst(_) => format!("Close {name} first, then press Play again."),
+        Notice::Limited(seconds) => {
+            let wait = wait_of(seconds);
+            format!("Roblox got too many requests. Retrying in {wait}.")
+        }
         Notice::NotClosed(_) => format!("Couldn't close Roblox for {name}."),
         Notice::MaybeDifferentServers => "The accounts may be in different servers.".into(),
         Notice::LoginNotSaved(_) => login_not_saved(name),
@@ -78,14 +82,18 @@ pub fn of_play(notice: Notice, name: &str) -> String {
     }
 }
 
+fn wait_of(seconds: u64) -> String {
+    if seconds < 120 {
+        format!("{seconds}s")
+    } else {
+        format!("{} min", seconds.div_ceil(60))
+    }
+}
+
 pub fn of_friends(notice: FriendNotice, name: &str) -> String {
     match notice {
         FriendNotice::Limited(_, seconds) => {
-            let wait = if seconds < 120 {
-                format!("{seconds}s")
-            } else {
-                format!("{} min", seconds.div_ceil(60))
-            };
+            let wait = wait_of(seconds);
             format!("Roblox is slowing {name} down. Retrying in {wait}.")
         }
         FriendNotice::GaveUp(_) => {
@@ -115,7 +123,7 @@ pub fn of_game(error: WebError) -> &'static str {
     match error {
         WebError::NotFound => "This game doesn't exist.",
         WebError::NoConnection => NO_CONNECTION,
-        WebError::LoginExpired | WebError::TooManyRequests | WebError::Unexpected(_) => {
+        WebError::LoginExpired | WebError::TooManyRequests(_) | WebError::Unexpected(_) => {
             ROBLOX_FAILED
         }
     }
@@ -158,6 +166,10 @@ mod tests {
         let failed = |error| play(Notice::Failed(1, error));
         let login = |error| of_login(&LoginError::Web(error));
         for (text, expected) in [
+            (
+                play(Notice::Limited(15)),
+                "Roblox got too many requests. Retrying in 15s.",
+            ),
             (
                 play(Notice::AlreadyRunning(1)),
                 "NovaBuilds is already running.",
@@ -221,7 +233,7 @@ mod tests {
                 "No internet connection.",
             ),
             (
-                login(WebError::TooManyRequests).into(),
+                login(WebError::TooManyRequests(None)).into(),
                 "Something went wrong at Roblox. Try again later.",
             ),
             (close_first("NovaBuilds"), "Close NovaBuilds first."),
