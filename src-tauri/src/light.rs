@@ -6,12 +6,15 @@
 //! back what they had. What was changed is noted in a file of the launcher
 //! first, so that the next launcher can undo it if this one can't.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::{fs, io};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+use crate::storage::with_retries;
 
 const FLAGS: &str = "ClientSettings/ClientAppSettings.json";
 /// It reserves about a third less memory with this one.
@@ -72,7 +75,7 @@ impl Light {
         }
         let changes = Changes {
             flags: version.and_then(|version| with_vulkan(version.join(FLAGS))),
-            cap: newest_settings(&self.roblox).and_then(|file| capped(file, fps)),
+            cap: newest_settings(&self.roblox).and_then(|(_, file)| capped(file, fps)),
         };
         // Never changes what couldn't be undone.
         let noted = serde_json::to_vec(&changes).map(|note| write(&self.note, &note));
@@ -85,14 +88,15 @@ impl Light {
             let _ = write(&flags.file, flags.now.as_bytes());
         }
         if let Some(cap) = &changes.cap {
-            replace_cap(&cap.file, &cap.before, &cap.now);
+            let _ = replace_cap(&cap.file, &cap.before, &cap.now);
         }
     }
 
     /// Gives the files back what they had. Does nothing if nothing is changed.
-    pub fn put_back(&self) {
+    /// False if a file is blocked, even after some tries. Blocks meanwhile.
+    pub fn put_back(&self) -> bool {
         let _one = self.lock();
-        self.undo();
+        self.undo()
     }
 
     fn lock(&self) -> MutexGuard<'_, ()> {
@@ -107,13 +111,22 @@ impl Light {
             Ok(note) => note,
             Err(error) => return error.kind() == io::ErrorKind::NotFound,
         };
-        let changes: Changes = serde_json::from_slice(&note).unwrap_or_default();
+        let Ok(changes) = serde_json::from_slice::<Changes>(&note) else {
+            // Nobody can tell what it said, but a person may want to look.
+            return fs::rename(&self.note, self.note.with_extension("bad")).is_ok();
+        };
         let mut done = true;
         if let Some(flags) = changes.flags {
-            done &= flags.undo().is_ok();
+            done &= with_retries(|| flags.undo()).is_ok();
         }
         if let Some(cap) = changes.cap {
-            done &= replace_cap(&cap.file, &cap.now, &cap.before);
+            done &= with_retries(|| replace_cap(&cap.file, &cap.now, &cap.before)).is_ok();
+            // Roblox may have gone on with a new file, and taken the cap along.
+            if let Some((number, newer)) = newest_settings(&self.roblox)
+                && number_of(&cap.file).is_some_and(|old| old < number)
+            {
+                done &= with_retries(|| replace_cap(&newer, &cap.now, &cap.before)).is_ok();
+            }
         }
         if done {
             let _ = fs::remove_file(&self.note);
@@ -160,15 +173,17 @@ fn with_vulkan(file: PathBuf) -> Option<Flags> {
 }
 
 /// Roblox counts them up when it changes what is in them.
-fn newest_settings(roblox: &Path) -> Option<PathBuf> {
+fn newest_settings(roblox: &Path) -> Option<(u32, PathBuf)> {
     let files = fs::read_dir(roblox).ok()?.flatten();
-    let numbered = files.filter_map(|file| {
-        let name = file.file_name().into_string().ok()?;
-        let number = name.strip_prefix("GlobalBasicSettings_")?;
-        let number: u32 = number.strip_suffix(".xml")?.parse().ok()?;
-        Some((number, file.path()))
-    });
-    numbered.max().map(|(_, file)| file)
+    let numbered = files.filter_map(|file| Some((number_of(&file.path())?, file.path())));
+    numbered.max()
+}
+
+/// None if it isn't one of the player's settings files.
+fn number_of(file: &Path) -> Option<u32> {
+    let number = file.file_name()?.to_str()?;
+    let number = number.strip_prefix("GlobalBasicSettings_")?;
+    number.strip_suffix(".xml")?.parse().ok()
 }
 
 /// None if there is nothing to change.
@@ -188,25 +203,28 @@ fn cap_in(settings: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// Changes nothing else in the file, and nothing at all if it isn't `from` anymore.
-/// False if it still is because the file can't be read or written.
-fn replace_cap(file: &Path, from: &str, to: &str) -> bool {
+/// Fails if it still is because the file can't be read or written.
+fn replace_cap(file: &Path, from: &str, to: &str) -> io::Result<()> {
     let settings = match fs::read_to_string(file) {
         Ok(settings) => settings,
-        Err(error) => return error.kind() == io::ErrorKind::NotFound,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     };
     match cap_in(&settings) {
         Some((front, cap, behind)) if cap == from => {
-            write(file, format!("{front}{to}{behind}").as_bytes()).is_ok()
+            write(file, format!("{front}{to}{behind}").as_bytes())
         }
-        _ => true,
+        _ => Ok(()),
     }
 }
 
-/// The file has either its old content or all of the new one.
+/// The file has either its old content or all of the new one, also if the power
+/// fails.
 fn write(file: &Path, bytes: &[u8]) -> io::Result<()> {
     let folder = file.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let new = tempfile::NamedTempFile::new_in(folder)?;
-    fs::write(new.path(), bytes)?;
+    let mut new = tempfile::NamedTempFile::new_in(folder)?;
+    new.write_all(bytes)?;
+    new.as_file().sync_all()?;
     new.persist(file)?;
     Ok(())
 }
@@ -215,6 +233,8 @@ fn write(file: &Path, bytes: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
+    use std::thread;
+    use std::time::Duration;
     use tempfile::{TempDir, tempdir};
 
     const SETTINGS: &str = "<roblox>\r\n\t<bool name=\"A\">true</bool>\r\n\t<int name=\"FramerateCap\">240</int>\r\n\t<int name=\"B\">15</int>\r\n</roblox>";
@@ -303,7 +323,7 @@ mod tests {
             .share_mode(0)
             .open(&file)
             .unwrap();
-        test.light.put_back();
+        assert!(!test.light.put_back());
         test.prepare(30);
         drop(locked);
         assert_eq!(test.settings(), SETTINGS.replace("240", "15"));
@@ -311,6 +331,49 @@ mod tests {
         test.light.put_back();
 
         assert!(test.is_as_before());
+    }
+
+    #[test]
+    fn a_file_that_is_blocked_for_a_moment_is_put_back_all_the_same() {
+        let test = Test::new();
+        test.prepare(15);
+        let file = test.path("GlobalBasicSettings_13.xml");
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&file)
+            .unwrap();
+        let unlock = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            drop(locked);
+        });
+
+        assert!(test.light.put_back());
+
+        assert!(test.is_as_before());
+        unlock.join().unwrap();
+    }
+
+    #[test]
+    fn a_damaged_note_is_kept() {
+        let test = Test::new();
+        fs::write(test.path("note"), [0; 20]).unwrap();
+        assert!(test.light.put_back());
+        assert_eq!(fs::read(test.path("note.bad")).unwrap(), [0; 20]);
+        assert!(!test.path("note").exists());
+    }
+
+    #[test]
+    fn a_new_settings_file_of_roblox_doesnt_keep_the_cap() {
+        let test = Test::new();
+        test.prepare(15);
+        let newer = test.path("GlobalBasicSettings_14.xml");
+        fs::write(&newer, test.settings()).unwrap();
+
+        test.light.put_back();
+
+        assert!(test.is_as_before());
+        assert_eq!(fs::read_to_string(newer).unwrap(), SETTINGS);
     }
 
     #[test]

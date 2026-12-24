@@ -734,6 +734,11 @@ impl<S> Inner<S> {
         for (entry, handle) in &mut hidden {
             let may_have = entry.may_have(limit);
             if entry.window.ram_limit != may_have {
+                // The limit alone would keep all that fits in it.
+                if may_have.is_some() && entry.window.trimmed_at.is_none() {
+                    entry.window.trimmed_at = Some(now);
+                    return act(entry.run, *handle, Action::Trim { above: 0 });
+                }
                 entry.window.ram_limit = may_have;
                 return act(entry.run, *handle, Action::LimitRam(may_have));
             }
@@ -752,7 +757,7 @@ impl<S> Inner<S> {
             return Step::Look(hidden.iter().map(|&(_, handle)| handle).collect());
         }
         for (entry, handle) in &mut hidden {
-            // A limit does it all the time.
+            // From then on a limit does it.
             if limit.is_none()
                 && let Some(trim) = entry.window.trim()
             {
@@ -2242,8 +2247,8 @@ mod tests {
         sleep(14 * SECOND).await;
         assert_eq!(fake.told(), [(1, Action::Hide)]);
         sleep(3 * SECOND).await;
-        assert_eq!(fake.told(), [(1, most)]);
-        // Once is enough, and nothing has to be trimmed.
+        assert_eq!(fake.told(), [(1, TRIM), (1, most)]);
+        // Once is enough.
         sleep(5 * 60 * SECOND).await;
         assert_eq!(fake.told(), []);
 
@@ -2272,7 +2277,7 @@ mod tests {
         // Without one it is trimmed now and then instead.
         sessions.set_ram_limit(None);
         sleep(SECOND).await;
-        assert_eq!(fake.told(), [(1, Action::LimitRam(None)), (1, TRIM)]);
+        assert_eq!(fake.told(), [(1, Action::LimitRam(None)), (1, TRIM_AGAIN)]);
     }
 
     #[tokio::test(start_paused = true)]

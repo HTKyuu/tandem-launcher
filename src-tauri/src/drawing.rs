@@ -13,9 +13,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::quiet::{is_visible, windows_to_hide};
 
-/// The height each window was drawn with last.
 #[derive(Default)]
-pub struct Drawing(HashMap<isize, i32>);
+pub struct Drawing(HashMap<isize, Drawn>);
+
+#[derive(Clone, Copy)]
+struct Drawn {
+    /// The height it was drawn with last.
+    height: i32,
+    /// It was told to come back with another one. Once is enough. A second time
+    /// could come after the window was told to show itself, and hide it again.
+    told: bool,
+}
 
 impl Drawing {
     /// Has to be called again and again with all clients that draw with Vulkan,
@@ -72,13 +80,22 @@ struct Look {
 
 impl Look {
     /// The normal height to give the window, or None if it can stay as it is.
-    fn comes_back_with(&self, drawn: &mut Option<i32>) -> Option<i32> {
-        if !self.minimized {
+    fn comes_back_with(&self, drawn: &mut Option<Drawn>) -> Option<i32> {
+        let now = Drawn {
             // No normal height is the one of a maximized window.
-            *drawn = Some(if self.maximized { 0 } else { self.height });
+            height: if self.maximized { 0 } else { self.height },
+            told: false,
+        };
+        if !self.minimized {
+            *drawn = Some(now);
             return None;
         }
-        let is_same = *drawn.get_or_insert(self.height) == self.height;
+        let drawn = drawn.get_or_insert(now);
+        if drawn.told {
+            return None;
+        }
+        drawn.told = true;
+        let is_same = drawn.height == self.height;
         // Always the same two heights, so that it never grows or shrinks away.
         let height = if is_same {
             self.height ^ 1
@@ -107,7 +124,8 @@ mod tests {
         assert_eq!(look(false, false, 638).comes_back_with(&mut drawn), None);
         let height = look(true, false, 638).comes_back_with(&mut drawn);
         assert_eq!(height, Some(639));
-        // It has it now, and that is enough.
+        // Once is enough, also if it takes its time.
+        assert_eq!(look(true, false, 638).comes_back_with(&mut drawn), None);
         assert_eq!(look(true, false, 639).comes_back_with(&mut drawn), None);
 
         // Drawn with it, so the next time it needs the other one.

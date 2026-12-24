@@ -831,6 +831,24 @@ mod tests {
     }
 
     #[test]
+    fn a_maximized_window_that_was_hidden_comes_back_with_another_size() {
+        let helper = Helper::start("maximized");
+        let client = helper.client();
+        soon(|| helper.main().maximized, true);
+        let mut drawing = Drawing::default();
+        drawing.keep(&[helper.pid()]);
+
+        client.hide();
+        soon(|| helper.main(), HIDDEN);
+        drawing.keep(&[helper.pid()]);
+        thread::sleep(SETTLED);
+        assert_eq!(helper.main(), HIDDEN);
+
+        client.bring_back();
+        soon(|| helper.main(), SHOWN);
+    }
+
+    #[test]
     fn hiding_twice_and_showing_once_is_shown() {
         let helper = Helper::start("normal");
         let client = helper.client();

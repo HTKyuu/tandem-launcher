@@ -37,6 +37,8 @@ const SETTLES_WITHIN: Duration = Duration::from_secs(5);
 /// How long after it was opened a client has read the files that `Light` changes.
 /// Measured: 4 seconds were enough.
 const FILES_READ_WITHIN: Duration = Duration::from_secs(5);
+/// How long to go on if another program blocks them.
+const FILES_BACK_WITHIN: Duration = Duration::from_secs(30);
 /// A client that lived longer didn't end for an update.
 const EARLY: Duration = Duration::from_secs(15);
 const EARLY_WITH_PLACE: Duration = Duration::from_secs(60);
@@ -95,6 +97,9 @@ impl System for Windows {
     }
 
     async fn open(&self, link: &Secret, light: bool) -> Result<Opened, StartError> {
+        if !light {
+            self.put_files_back().await;
+        }
         let (store, files) = (self.store.clone(), self.light.clone());
         let prepare = move || {
             let settings = store.saved().settings;
@@ -102,8 +107,6 @@ impl System for Windows {
             if light {
                 let version = processes::version_folder(Path::new(&local), settings.use_fishstrap);
                 files.prepare(version.as_deref(), settings.fps_cap.into());
-            } else {
-                files.put_back();
             }
             settings
         };
@@ -117,8 +120,16 @@ impl System for Windows {
     }
 
     async fn put_files_back(&self) {
-        let files = self.light.clone();
-        let _ = spawn_blocking(move || files.put_back()).await;
+        let began = Instant::now();
+        loop {
+            let files = self.light.clone();
+            let is_done = spawn_blocking(move || files.put_back()).await;
+            // After that the next start or the end of the app tries it again.
+            if is_done.unwrap_or(true) || began.elapsed() >= FILES_BACK_WITHIN {
+                return;
+            }
+            sleep(LOOK_EVERY).await;
+        }
     }
 
     async fn ended(&self, pid: u32) {
@@ -396,8 +407,9 @@ impl<W: System + 'static> Starter for RobloxStarter<W> {
     }
 
     async fn act(&self, handle: u64, action: Action) {
-        if action == Action::Show {
-            // It could have been minimized only just now.
+        if matches!(action, Action::Show | Action::PutBack) {
+            // It could have been minimized only just now. Afterwards it would be too
+            // late: that could hide the window again.
             self.keep_drawing().await;
         }
         for (_, pid) in self.inner.pids(&[handle]) {
@@ -1177,9 +1189,11 @@ mod tests {
         assert!(starter.keep_drawing().await);
         assert_eq!(fake.world().kept_drawing, [3]);
 
-        fake.world().kept_drawing.clear();
-        starter.act(handle, Action::Show).await;
-        assert_eq!(fake.world().kept_drawing, [3]);
+        for action in [Action::Show, Action::PutBack] {
+            fake.world().kept_drawing.clear();
+            starter.act(handle, action).await;
+            assert_eq!(fake.world().kept_drawing, [3]);
+        }
     }
 
     #[tokio::test(start_paused = true)]

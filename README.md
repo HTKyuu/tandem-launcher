@@ -24,9 +24,9 @@ An account that starts hidden needs less of your PC:
 - **It has an FPS cap**, 15 unless you choose 30 or 60 in **Settings**. For this the launcher changes `FramerateCap` in Roblox's own `GlobalBasicSettings_….xml`.
 - **It has a RAM limit**, 150 MB unless you choose another one or *Off*. This one isn't in a file. It ends when you show the window.
 
-Both files get back what they had about five seconds after Roblox has started, or when the launcher starts the next time if it was ended in between.
+Both files get back what they had some seconds after Roblox has started (later if Fishstrap updates Roblox first), or when the launcher starts the next time if it was ended in between.
 
-If you show such an account, it keeps Vulkan and the cap. Choose **Rejoin server** while it is shown, and it starts without them. Accounts that start shown are never changed. If you change Roblox's settings inside a capped account, Roblox could save its cap as yours: then set *Maximum Frame Rate* in Roblox again. If you start Roblox through Fishstrap, hidden accounts get the cap and the RAM limit, but not Vulkan.
+If you show such an account, it keeps Vulkan and the cap. Choose **Rejoin server** while it is shown, and it starts without them. Accounts that start shown get neither. The RAM limit counts for every hidden account. If you change Roblox's settings inside a capped account, Roblox could save its cap as yours: then set *Maximum Frame Rate* in Roblox again. If you start Roblox through Fishstrap, hidden accounts get the cap and the RAM limit, but not Vulkan. The same can happen once right after Roblox has updated itself: then restart the account.
 
 ## Limits
 
@@ -37,6 +37,7 @@ If you show such an account, it keeps Vulkan and the cap. Choose **Rejoin server
 - Up to 50 accounts, as many of them at once as your PC has room for. **Home** says about how many more fit, and Play asks before it starts too many.
 - A hidden account needs about 150 MB of memory, no graphics power and about an eighth of a processor core, but Windows reserves about 1 GB for each. So many accounts need a big page file. Each also keeps about 160 MB of video memory. While it joins, an account needs up to 3 GB for a moment. This was measured with one hidden account for a few minutes, not with 50.
 - A window that was maximized comes back in its normal size if the account started hidden. Otherwise it would stay white.
+- If you quit the launcher and leave Roblox open, the windows of accounts that started hidden can turn white when you minimize and open them again. Only the launcher prevents that. Then close that Roblox and start the account again.
 - Roblox kicks accounts that stand idle for 20 minutes. The launcher then says **Kicked for idling**. *Rejoin after an idle kick* in Settings lets them join again, and is off by default. The launcher recognizes such a kick from reports about Roblox, it hasn't been tried with a real one.
 - The app isn't signed, so Windows may warn you when you install it.
 
