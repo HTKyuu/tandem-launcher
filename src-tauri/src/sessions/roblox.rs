@@ -20,7 +20,7 @@ use crate::light::Light;
 use crate::link::launch_link;
 use crate::log_reader::{LogEvent, find_log, follow};
 use crate::model::Secret;
-use crate::processes::{self, Opened, StartError};
+use crate::processes::{self, StartError};
 use crate::quiet;
 use crate::requests::Requests;
 use crate::sound::Sound;
@@ -30,8 +30,8 @@ use crate::web::{Web, WebError};
 const LOOK_EVERY: Duration = Duration::from_millis(500);
 /// How long a client has to begin its log.
 const LOG_WITHIN: Duration = Duration::from_secs(15);
-/// How long nothing else is started after a client that was started directly and
-/// didn't join yet. An outdated one ends 2 to 3 seconds after it was found. If two did that at
+/// How long nothing else is started after a client that was started and didn't join
+/// yet. An outdated one ends 2 to 3 seconds after it was found. If two did that at
 /// once, nobody could tell whose client the update opens again.
 const SETTLES_WITHIN: Duration = Duration::from_secs(5);
 /// How long after it was opened a client has read the files that `Light` changes.
@@ -58,13 +58,13 @@ pub trait System: Send + Sync {
         user_id: u64,
         notices: &Notices,
     ) -> impl Future<Output = Result<Secret, PlayError>> + Send;
-    /// A `light` one needs less of the computer. Then `put_files_back` has to be
+    /// Gives the process id. A `light` one needs less of the computer. Then `put_files_back` has to be
     /// called once it has started.
     fn open(
         &self,
         link: &Secret,
         light: bool,
-    ) -> impl Future<Output = Result<Opened, StartError>> + Send;
+    ) -> impl Future<Output = Result<u32, StartError>> + Send;
     fn put_files_back(&self) -> impl Future<Output = ()> + Send;
     /// Returns when this client is gone.
     fn ended(&self, pid: u32) -> impl Future<Output = ()> + Send;
@@ -99,23 +99,21 @@ impl System for Windows {
         self.logins.ticket(user_id, notices).await
     }
 
-    async fn open(&self, link: &Secret, light: bool) -> Result<Opened, StartError> {
+    async fn open(&self, link: &Secret, light: bool) -> Result<u32, StartError> {
         if !light {
             self.put_files_back().await;
         }
         let (store, files) = (self.store.clone(), self.light.clone());
         let prepare = move || {
-            let settings = store.saved().settings;
-            let local = env::var_os("LOCALAPPDATA").unwrap_or_default();
             if light {
-                let version = processes::version_folder(Path::new(&local), settings.use_fishstrap);
-                files.prepare(version.as_deref(), settings.fps_cap.into());
+                let local = env::var_os("LOCALAPPDATA").unwrap_or_default();
+                let version = processes::version_folder(Path::new(&local));
+                let fps_cap = store.saved().settings.fps_cap;
+                files.prepare(version.as_deref(), fps_cap.into());
             }
-            settings
         };
-        let settings = spawn_blocking(prepare).await;
-        let use_fishstrap = settings.unwrap_or_default().use_fishstrap;
-        let opened = processes::start(link, use_fishstrap).await;
+        let _ = spawn_blocking(prepare).await;
+        let opened = processes::start(link).await;
         if opened.is_err() {
             self.put_files_back().await;
         }
@@ -311,7 +309,8 @@ struct Client {
 /// A client that was just found.
 struct Found {
     pid: u32,
-    directly: bool,
+    /// An update opened it, not the launcher.
+    by_update: bool,
     /// See `System::open`.
     light: bool,
     began: Instant,
@@ -564,7 +563,6 @@ impl<W: System + 'static> Inner<W> {
                 self.system.put_files_back().await;
             }
             let end = End {
-                directly: client.directly,
                 again,
                 with_place,
                 joined,
@@ -585,7 +583,7 @@ impl<W: System + 'static> Inner<W> {
             client = match (next, &mut turn) {
                 (Some(Next::Use(pid)), _) => Found {
                     pid,
-                    directly: false,
+                    by_update: true,
                     light: false,
                     began: Instant::now(),
                     since: ended_at,
@@ -678,7 +676,7 @@ impl<W: System + 'static> Inner<W> {
         if self.requests.is_closed() {
             return Err(PlayError::Other);
         }
-        let opened = self
+        let pid = self
             .system
             .open(&link, target.light)
             .await
@@ -687,8 +685,8 @@ impl<W: System + 'static> Inner<W> {
                 StartError::TimedOut => self.timed_out(),
             })?;
         let client = Found {
-            pid: opened.pid,
-            directly: opened.directly,
+            pid,
+            by_update: false,
             light: target.light,
             began,
             since,
@@ -713,7 +711,7 @@ impl<W: System + 'static> Inner<W> {
             {
                 tokio::spawn(follow(path, sender));
             }
-            if client.directly {
+            if !client.by_update {
                 // One that joined isn't outdated.
                 let _ = timeout_at(client.at + SETTLES_WITHIN, joined.notified()).await;
             }
@@ -831,7 +829,6 @@ impl<W: System + 'static> Inner<W> {
 /// A client that ended, and what speaks for an update.
 #[derive(Clone, Copy, Debug)]
 struct End {
-    directly: bool,
     /// An update replaced the client before.
     again: bool,
     with_place: bool,
@@ -854,7 +851,7 @@ impl End {
         } else {
             self.lived <= EARLY
         };
-        self.directly && !self.again && early
+        !self.again && early
     }
 }
 
@@ -911,7 +908,6 @@ mod tests {
 
     struct World {
         began: Instant,
-        directly: bool,
         /// Oldest first.
         clients: Vec<u32>,
         next_pid: u32,
@@ -987,7 +983,7 @@ mod tests {
             Ok(Secret::new(format!("ticket-{}", world.tickets)))
         }
 
-        async fn open(&self, link: &Secret, light: bool) -> Result<Opened, StartError> {
+        async fn open(&self, link: &Secret, light: bool) -> Result<u32, StartError> {
             {
                 let mut world = self.world();
                 assert!(!world.files_changed, "the last one's files are still there");
@@ -1017,10 +1013,7 @@ mod tests {
             if light {
                 world.light.push(pid);
             }
-            Ok(Opened {
-                pid,
-                directly: world.directly,
-            })
+            Ok(pid)
         }
 
         async fn ended(&self, pid: u32) {
@@ -1082,13 +1075,12 @@ mod tests {
     }
 
     /// A starter, with a client of the person's own open already.
-    fn starter(directly: bool) -> (RobloxStarter<Fake>, Fake) {
+    fn starter() -> (RobloxStarter<Fake>, Fake) {
         let dir = tempdir().unwrap();
         fs::create_dir(dir.path().join("logs")).unwrap();
         let folder = dir.path().to_path_buf();
         let world = World {
             began: Instant::now(),
-            directly,
             clients: vec![1],
             next_pid: 2,
             installer_runs: false,
@@ -1147,7 +1139,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn each_client_gets_its_own_log() {
-        let (starter, fake) = starter(false);
+        let (starter, fake) = starter();
         let nobody = nobody();
         let (a, b) = tokio::try_join!(
             starter.start(1, no_place(), &nobody),
@@ -1165,8 +1157,7 @@ mod tests {
             Some(LogEvent::Joining { .. })
         ));
         assert_eq!(b.events.recv().await, Some(LogEvent::Joined));
-        // Its end is told, and one that was opened by Fishstrap stays closed.
-        fake.world().installer_runs = true;
+        // Its end is told, and it stays closed.
         fake.end(2);
         a.ended.await.unwrap().unwrap();
         assert!(!is_over(&mut b));
@@ -1181,7 +1172,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_files_are_back_before_the_next_one_starts() {
-        let (starter, fake) = starter(true);
+        let (starter, fake) = starter();
         let first = starter.start(USER, hidden_place(), &nobody()).await;
         let second = starter.start(USER + 1, place(), &nobody()).await;
 
@@ -1195,7 +1186,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_files_are_back_at_once_if_the_client_ends() {
-        let (starter, fake) = starter(true);
+        let (starter, fake) = starter();
         let started = starter.start(USER, hidden_place(), &nobody()).await;
         sleep(SECOND).await;
         fake.end(2);
@@ -1205,7 +1196,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn only_light_clients_are_kept_drawing_also_right_before_they_are_shown() {
-        let (starter, fake) = starter(true);
+        let (starter, fake) = starter();
         let _shown = start(&starter, USER).await.unwrap();
         assert!(!starter.keep_drawing().await);
 
@@ -1229,7 +1220,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_client_without_a_log_never_gets_another_ones() {
-        let (starter, fake) = starter(false);
+        let (starter, fake) = starter();
         let _first = start(&starter, 1).await.unwrap();
         fake.write(2, JOINED);
 
@@ -1245,7 +1236,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_start_cancelled_before_opening_opens_nothing() {
-        let (starter, fake) = starter(false);
+        let (starter, fake) = starter();
         fake.world().ticket_takes = 5 * SECOND;
 
         let first = tokio::time::timeout(SECOND, start(&starter, 1));
@@ -1258,7 +1249,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn nothing_opens_if_the_app_quits_at_the_last_moment() {
-        let (starter, fake) = starter(false);
+        let (starter, fake) = starter();
         let requests = starter.inner.requests.clone();
         // The last thing before Roblox is opened.
         let route: Route = Arc::new(move || {
@@ -1275,7 +1266,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_start_cancelled_while_opening_closes_the_client() {
-        let (starter, fake) = starter(false);
+        let (starter, fake) = starter();
 
         let first = tokio::time::timeout(SECOND, start(&starter, 1));
         assert!(first.await.is_err());
@@ -1298,7 +1289,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn after_an_update_it_starts_once_more_but_only_once() {
-        let (starter, fake) = starter(true);
+        let (starter, fake) = starter();
         let mut started = start_outdated(&starter, &fake).await;
         sleep(30 * SECOND).await;
         assert_eq!(fake.world().opened, [0]);
@@ -1327,7 +1318,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_failed_start_after_an_update_is_told() {
         for error in [PlayError::LoginExpired, PlayError::TimedOut] {
-            let (starter, fake) = starter(true);
+            let (starter, fake) = starter();
             let started = start_outdated(&starter, &fake).await;
             sleep(SECOND).await;
             {
@@ -1345,7 +1336,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_login_lost_after_an_update_is_told() {
-        let (starter, fake) = starter(true);
+        let (starter, fake) = starter();
         let (sender, mut notices) = mpsc::unbounded_channel();
         let started = starter.start(1, place(), &sender).await;
         let _started = started.unwrap().unwrap();
@@ -1368,7 +1359,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn if_windows_cannot_tell_who_came_back_it_fails_in_the_end() {
-        let (starter, fake) = starter(true);
+        let (starter, fake) = starter();
         let started = start_outdated(&starter, &fake).await;
         sleep(SECOND).await;
         fake.world().list_fails = true;
@@ -1384,7 +1375,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_timeout_also_fails_the_starts_that_wait() {
-        let (starter, fake) = starter(false);
+        let (starter, fake) = starter();
         fake.world().times_out = true;
         let first = tokio::time::timeout(SECOND, start(&starter, 1));
         assert!(first.await.is_err());
@@ -1401,7 +1392,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_client_the_update_opens_is_used() {
         for installer_runs in [true, false] {
-            let (starter, fake) = starter(true);
+            let (starter, fake) = starter();
             let mut started = start_outdated(&starter, &fake).await;
             sleep(10 * SECOND).await;
             fake.world().installer_runs = installer_runs;
@@ -1424,7 +1415,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_account_has_the_process_id_of_its_client() {
-        let (starter, fake) = starter(true);
+        let (starter, fake) = starter();
         let known = starter.clone();
         assert_eq!(known.pid(1), None);
         let _first = start(&starter, 1).await.unwrap();
@@ -1451,7 +1442,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn after_an_update_the_new_client_is_hidden() {
-        let (starter, fake) = starter(true);
+        let (starter, fake) = starter();
         let started = start_outdated(&starter, &fake).await;
         let handles = [started.handle, started.handle + 1];
         sleep(SECOND).await;
@@ -1476,7 +1467,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn nothing_else_starts_during_an_update() {
-        let (starter, fake) = starter(true);
+        let (starter, fake) = starter();
         let (first, second) = tokio::join!(start_outdated(&starter, &fake), async {
             sleep(SECOND).await;
             let world = || fake.world();
@@ -1496,7 +1487,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn another_accounts_client_is_not_taken_after_an_update() {
-        let (starter, fake) = starter(true);
+        let (starter, fake) = starter();
         let first = start(&starter, 1).await.unwrap();
         let _second = start(&starter, 2).await.unwrap();
         sleep(10 * SECOND).await;
@@ -1520,7 +1511,7 @@ mod tests {
     /// Two accounts started together in the same server. The Roblox of the first
     /// is outdated.
     async fn play_outdated() -> (Arc<Sessions<RobloxStarter<Fake>>>, Playing, Fake) {
-        let (starter, fake) = starter(true);
+        let (starter, fake) = starter();
         let sessions = Arc::new(Sessions::new(starter));
         let ours = sessions.clone();
         let playing =
@@ -1558,7 +1549,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_account_without_a_log_does_not_stay_on_starting() {
-        let (starter, fake) = starter(false);
+        let (starter, fake) = starter();
         let sessions = Sessions::new(starter);
         let opening = async {
             sleep(SECOND).await;
@@ -1574,7 +1565,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_time_of_an_update_does_not_count_for_joining() {
-        let (starter, fake) = starter(true);
+        let (starter, fake) = starter();
         let sessions = Sessions::new(starter);
         sessions.play_through(&[1], Some(1818), true).await;
         fake.world().installer_runs = true;
@@ -1638,7 +1629,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_reused_process_id_is_not_mixed_up() {
-        let (starter, fake) = starter(true);
+        let (starter, fake) = starter();
         let first = start_outdated(&starter, &fake).await;
         sleep(SECOND).await;
         fake.world().installer_runs = false;
@@ -1656,15 +1647,17 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_log_of_a_client_that_ended_at_once_is_not_taken_for_the_next() {
-        let (starter, fake) = starter(false);
+        let (starter, fake) = starter();
         start(&starter, 1).await.unwrap();
         // Before its log is looked for.
         fake.end(2);
         fake.write(2, JOINED);
 
+        // It takes some seconds until it is clear that this was no update.
         let opening = async {
-            sleep(SECOND).await;
-            fs::remove_file(fake.log(3)).unwrap();
+            while fs::remove_file(fake.log(3)).is_err() {
+                sleep(SECOND / 10).await;
+            }
         };
         let (second, ()) = tokio::join!(start(&starter, 2), opening);
         sleep(20 * SECOND).await;
@@ -1675,7 +1668,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn closed_during_an_update_it_does_not_come_back() {
         for (appears, cancelled) in [(false, false), (true, false), (true, true)] {
-            let (starter, fake) = starter(true);
+            let (starter, fake) = starter();
             let mut started = None;
             if cancelled {
                 // Its first client is closed at once, and the update goes on.
@@ -1706,7 +1699,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_next_one_waits_until_an_update_is_ruled_out() {
         for joins in [false, true] {
-            let (starter, fake) = starter(true);
+            let (starter, fake) = starter();
             let _first = start(&starter, 1).await.unwrap();
             if joins {
                 fake.write(2, JOINED);
@@ -1722,7 +1715,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_end_without_signs_of_an_update_is_final() {
-        let (starter, fake) = starter(true);
+        let (starter, fake) = starter();
         let mut started = start(&starter, 1).await.unwrap();
 
         fake.end(2);
@@ -1735,7 +1728,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_update_is_told() {
-        let (starter, fake) = starter(true);
+        let (starter, fake) = starter();
         let mut started = start_outdated(&starter, &fake).await;
         assert!(!*started.updating.borrow());
 
@@ -1751,7 +1744,6 @@ mod tests {
     #[test]
     fn when_an_end_is_an_update() {
         let update = End {
-            directly: true,
             again: false,
             with_place: true,
             joined: false,
@@ -1776,13 +1768,6 @@ mod tests {
             (
                 End {
                     installer_runs: false,
-                    ..update
-                },
-                false,
-            ),
-            (
-                End {
-                    directly: false,
                     ..update
                 },
                 false,
@@ -2061,7 +2046,7 @@ mod tests {
             Logins::ticket(self, user_id, notices).await
         }
 
-        async fn open(&self, _: &Secret, _: bool) -> Result<Opened, StartError> {
+        async fn open(&self, _: &Secret, _: bool) -> Result<u32, StartError> {
             panic!("it must not open anything");
         }
 

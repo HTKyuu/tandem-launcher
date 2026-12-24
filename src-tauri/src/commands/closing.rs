@@ -1,5 +1,6 @@
 //! Closing the window and quitting. While Roblox runs, the launcher goes on in
-//! the tray: without its lock a new Roblox window closes the others.
+//! the tray: without its lock a new Roblox window closes the others. It also does
+//! while accounts are made friends.
 
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,10 +23,9 @@ enum CloseAction {
     Quit,
 }
 
-/// What closing the window does. `running` also counts the accounts that are
-/// just being started.
-fn on_close(running: usize) -> CloseAction {
-    if running > 0 {
+/// What closing the window does.
+fn on_close(is_busy: bool) -> CloseAction {
+    if is_busy {
         CloseAction::Hide
     } else {
         CloseAction::Quit
@@ -34,7 +34,7 @@ fn on_close(running: usize) -> CloseAction {
 
 /// The person closed the window.
 pub fn close(app: &AppHandle) {
-    match on_close(app.state::<App>().launcher.running()) {
+    match on_close(app.state::<App>().launcher.is_busy()) {
         CloseAction::Hide => {
             if let Some(window) = app.get_webview_window(MAIN) {
                 // Fails only if the window is gone.
@@ -62,7 +62,7 @@ fn tell_once(app: &AppHandle) {
         ask(
             w!("Tandem Launcher is still running"),
             w!(
-                "It goes on in the tray, so your Roblox windows can stay open side by side.\n\n\
+                "It goes on in the tray while Roblox windows are open or accounts get friends.\n\n\
                  Its icon is next to the clock, maybe behind the small arrow. Click it to open the \
                  window again, or right-click it and choose Quit."
             ),
@@ -128,9 +128,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn close_hides_only_while_roblox_runs() {
-        assert_eq!(on_close(0), CloseAction::Quit);
-        assert_eq!(on_close(1), CloseAction::Hide);
-        assert_eq!(on_close(9), CloseAction::Hide);
+    fn close_hides_only_while_it_is_busy() {
+        assert_eq!(on_close(false), CloseAction::Quit);
+        assert_eq!(on_close(true), CloseAction::Hide);
     }
 }

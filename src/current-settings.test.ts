@@ -11,7 +11,6 @@ const start: Settings = {
   theme: "system",
   style: "tone",
   sameServer: true,
-  useFishstrap: true,
   playersOpen: true,
   selected: [1, 2],
   lastPlace: null,

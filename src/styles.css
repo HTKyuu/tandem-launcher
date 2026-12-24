@@ -212,6 +212,8 @@ ul { list-style: none; padding: 0; }
 }
 .tabs[data-at="1"]::before { transform: translateY(36px); }
 .tabs[data-at="2"]::before { transform: translateY(72px); }
+.tabs[data-at="3"]::before { transform: translateY(108px); }
+.tabs[data-at="4"]::before { transform: translateY(144px); }
 .tabs button {
   display: flex;
   align-items: center;
@@ -392,7 +394,7 @@ h2, h3 { font-size: 14px; font-weight: 600; }
   transition: left 200ms var(--ease-out), right 200ms var(--ease-out);
 }
 .seg button { min-height: 28px; padding: 0 11px; border-radius: 7px; color: var(--mute); font-weight: 500; }
-.seg button[aria-checked="true"] { anchor-name: --chosen; color: var(--fg); }
+.seg button:is([aria-checked="true"], [aria-selected="true"]) { anchor-name: --chosen; color: var(--fg); }
 /* The thumb is as big as in slider.ts and as in the switches. */
 .slider { flex: none; display: flex; align-items: center; }
 .slider .num { width: 54px; text-align: right; }
@@ -406,7 +408,6 @@ h2, h3 { font-size: 14px; font-weight: 600; }
 .note p { flex: 1; min-width: 0; }
 .note .btn { height: 30px; padding: 0 10px; border-radius: 8px; }
 .switch { cursor: pointer; user-select: none; }
-.switch:has([aria-disabled="true"]) { cursor: default; }
 /* The switch is drawn 22 high, but 28 of it can be hit. */
 .tg { position: relative; flex: none; width: 38px; height: 28px; border-radius: 99px; }
 .tg::before, .tg::after { content: ""; position: absolute; border-radius: 99px; }
@@ -423,10 +424,21 @@ h2, h3 { font-size: 14px; font-weight: 600; }
 .tg[aria-checked="true"]::before { background: var(--act); box-shadow: var(--rim-on); }
 .tg[aria-checked="true"]::after { background: var(--fg); transform: translateX(16px); }
 .tg[data-instant]::after { transition: none; }
-.tg[aria-disabled="true"] { opacity: 0.5; cursor: default; transform: none; }
+
+/* The categories of the settings */
+#page-settings > div > .hd { padding-bottom: 8px; }
+.cat[hidden] { display: none; }
+.cat { transition: opacity 180ms var(--ease-out); }
+@starting-style {
+  .cat { opacity: 0; }
+}
+.cat > .li { min-height: 53px; }
+.cat > :first-child { border-top: 0; }
+.sub { margin: 4px 0 2px; font-size: 13px; }
+.sub + .li { border-top: 0; }
 
 /* Accounts */
-.li + .hd { margin-top: 12px; padding-bottom: 6px; gap: 8px; }
+.cat .hd { padding-bottom: 6px; gap: 8px; }
 .hd .num { color: var(--mute); }
 .hd span.num { flex: 1; }
 .hd .add { min-height: 30px; padding: 0 10px; gap: 7px; }
@@ -436,6 +448,43 @@ h2, h3 { font-size: 14px; font-weight: 600; }
 .li .name span { margin-left: 4px; }
 .ask { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; }
 .ask .t { color: var(--fg); overflow-wrap: anywhere; }
+
+/* Friends */
+.friends .hd { gap: 4px; }
+.friends .hd .num { margin-left: 8px; }
+.friends .hd .btn { height: 30px; min-width: 104px; padding: 0 12px; border-radius: 8px; }
+.all:hover { background: var(--hover); }
+.friends [hidden] { display: none; }
+.friends ul { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 6px; margin-top: 8px; }
+.friends li { min-width: 0; border-radius: 9px; }
+.pick { width: 100%; text-align: left; }
+.pick:hover { background: var(--hover); }
+.pick .name { color: var(--mute); }
+.pick[aria-pressed="true"] { background: var(--sel); box-shadow: var(--rim-on); }
+.pick[aria-pressed="true"] :is(.name, p) { color: var(--fg); }
+.pick[aria-pressed="true"] .av { background: var(--solid-act); }
+.pick:not([aria-pressed]) p { text-decoration: underline; text-underline-offset: 2px; }
+.friends[data-login] .pick:not([aria-pressed]) { cursor: default; }
+
+/* Performance */
+.perf [hidden] { display: none; }
+.perf .hd p { color: var(--mute); }
+.perf .stats { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 8px; }
+.perf .stats div { background: var(--soft); box-shadow: var(--rim); }
+.perf table { width: 100%; margin-top: 10px; border-spacing: 0; table-layout: fixed; }
+.perf :is(th, td) { padding: 0 8px; text-align: right; font-weight: 400; }
+.perf :is(th, td):first-child { width: 34%; padding-left: 0; text-align: left; }
+.perf thead th { padding: 0; }
+.perf thead button { min-height: 30px; padding: 0 8px; border-radius: 7px; color: var(--mute); font-weight: 500; }
+.perf thead :is(button:hover, [aria-sort] button) { color: var(--fg); }
+.perf [aria-sort] button::after { content: " ↓"; }
+.perf [aria-sort="ascending"] button::after { content: " ↑"; }
+.perf tbody :is(th, td) { height: 38px; border-top: 1px solid var(--line); }
+.perf tbody tr { cursor: pointer; }
+.perf tbody tr:hover > * { background: var(--hover); }
+.perf tbody button { display: flex; align-items: center; gap: 10px; max-width: 100%; height: 36px; padding: 0 8px; border-radius: 8px; font-weight: 500; }
+.perf tbody .av { width: 24px; height: 24px; font-size: 11px; }
+.perf tbody button:focus-visible { outline-offset: -2px; }
 
 /* Cards and rows come and go. home.ts says which ones are new. */
 .item { transition: opacity 240ms var(--ease-out) var(--wait, 0s), transform 240ms var(--ease-out) var(--wait, 0s); }
@@ -465,7 +514,7 @@ h2, h3 { font-size: 14px; font-weight: 600; }
   border-radius: 8px;
   font-weight: 500;
 }
-.fd:hover, .dock .all:hover, .dock .add:not([aria-disabled="true"]):hover { background: var(--hover); }
+.fd:hover, .dock .add:not([aria-disabled="true"]):hover { background: var(--hover); }
 .faces { flex: none; display: flex; }
 .faces .av { width: 24px; height: 24px; font-size: 11px; }
 .faces .av + .av { margin-left: -8px; }
@@ -843,7 +892,7 @@ button.fld:active { transform: none; }
 .more .i { fill: currentColor; stroke: none; }
 
 /* With keys nothing moves, see keys.ts. */
-:root[data-keys] :is(.page, .list, .menu, .pop, .side, .fold, .fd .i, .ac, .face, .name, .play .i),
+:root[data-keys] :is(.page, .cat, .list, .menu, .pop, .side, .fold, .fd .i, .ac, .face, .name, .play .i),
 :root[data-keys] :is(.tabs, .seg)::before { transition: none; }
 
 /* Only fades. After everything else, so nothing above overrides it. */

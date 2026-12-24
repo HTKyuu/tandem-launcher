@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { detailsPanel, drawing } from "./details";
+import { detailsPanel } from "./details";
 import type { Entry } from "./menu";
 import { setWindowSeen } from "./seen";
+import { drawing } from "./stat";
 import { details, load, type Account, type Load, type Running, type Usage } from "./state";
 
 vi.mock("./state", () => ({ details: vi.fn(), load: vi.fn() }));

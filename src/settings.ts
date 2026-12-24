@@ -31,14 +31,12 @@ export function settingsPage() {
     { system: "System default", dark: "Dark", light: "Light" },
     (theme) => void changeSettings({ theme }),
   );
-  theme.setLine("System default follows Windows");
   const style = choice<Settings["style"]>(
     "Style",
     { plain: "Plain", tone: "" },
     (style) => void changeSettings({ style }),
   );
   watchLight((isLight) => {
-    style.setLine(isLight ? "Plain is pure white" : "Plain is pure black");
     style.setLabel("tone", isLight ? "Silver" : "Graphite");
   });
 
@@ -48,21 +46,19 @@ export function settingsPage() {
     { hideAll: "Hide all", onlyMain: "Only first shown", showAll: "Show all" },
     (windows) => void changeSettings({ windows }),
   );
-  windows.setLine("What you see of accounts you start next");
   const fpsCap = choice<`${Settings["fpsCap"]}`>(
     "FPS cap",
     { 15: "15", 30: "30", 60: "60" },
     (fps) => void changeSettings({ fpsCap: Number(fps) as Settings["fpsCap"] }),
   );
-  fpsCap.setLine("For accounts that start hidden");
   const ramLimit = ramSlider();
 
-  const sameServer = onOff("Same server", (sameServer) => void changeSettings({ sameServer }));
-  const rejoin = onOff("Rejoin after an idle kick", (rejoin) => void changeSettings({ rejoin }));
-  const fishstrap = onOff(
-    "Start Roblox through Fishstrap",
-    (useFishstrap) => void changeSettings({ useFishstrap }),
+  const sameServer = onOff(
+    "Same server",
+    (sameServer) => void changeSettings({ sameServer }),
+    "For accounts started together",
   );
+  const rejoin = onOff("Rejoin after an idle kick", (rejoin) => void changeSettings({ rejoin }));
   const autostart = onOff("Start with Windows", switchAutostart);
 
   const count = h("span", { class: "num" });
@@ -70,21 +66,13 @@ export function settingsPage() {
   const accounts = accountList(add);
 
   const element = h("div");
-  const parts = [
-    h("div", { class: "hd" }, h("h2", {}, "Settings")),
-    theme.element,
-    style.element,
-    transparency.element,
-    windows.element,
-    fpsCap.element,
-    ramLimit.element,
-    sameServer.element,
-    rejoin.element,
-    fishstrap.element,
-    autostart.element,
-    h("div", { class: "hd" }, h("h2", {}, "Accounts"), count, add),
-    accounts.element,
-  ];
+  const parts = categories({
+    General: [autostart.element, sameServer.element],
+    Look: [theme.element, style.element, transparency.element],
+    Roblox: [windows.element, rejoin.element],
+    Performance: [h("h3", { class: "sub" }, "Hidden accounts"), fpsCap.element, ramLimit.element],
+    Accounts: [h("div", { class: "hd" }, h("h3", {}, "Accounts"), count, add), accounts.element],
+  });
 
   /** What the person chose, until Rust reports what became of it. */
   let wantsAutostart: boolean | null = null;
@@ -116,22 +104,16 @@ export function settingsPage() {
 
   function draw(): void {
     if (!state || !settings) return;
-    const { fishstrapInstalled, windowsTransparency } = state;
+    const { windowsTransparency } = state;
     theme.show(settings.theme);
     style.show(settings.style);
     transparency.show(settings.transparency, windowsTransparency);
     windows.show(settings.windows);
     fpsCap.show(`${settings.fpsCap}`);
     ramLimit.show(settings.ramLimit);
-    sameServer.show(settings.sameServer, "Accounts started together join the same server");
-    rejoin.show(settings.rejoin, "Joins the same game again, but only after a kick for idling");
-    // Only shown as off. What is saved counts again once it is installed.
-    fishstrap.show(
-      fishstrapInstalled && settings.useFishstrap,
-      fishstrapInstalled ? "Keeps your Fishstrap settings, but hidden accounts need more memory" : "Fishstrap isn't installed.",
-      fishstrapInstalled,
-    );
-    autostart.show(wantsAutostart ?? state.autostart, "Opens the launcher when you log in");
+    sameServer.show(settings.sameServer);
+    rejoin.show(settings.rejoin);
+    autostart.show(wantsAutostart ?? state.autostart);
   }
 
   watchSettings((now) => {
@@ -156,24 +138,64 @@ export function settingsPage() {
 
 let lastId = 0;
 
-/** The name of a setting and the line below it, with ids for screen readers. */
-function setting(name: string) {
+/** The name of a setting and maybe a line below it, with ids for screen readers. */
+function setting(name: string, line = "") {
   const id = `setting-${++lastId}`;
-  const line = h("p", { id: `${id}-line` });
+  const below = line === "" ? null : h("p", { id: `${id}-line` }, line);
   return {
-    text: h("div", { class: "t" }, h("b", { id }, name), line),
-    line,
-    labels: { "aria-labelledby": id, "aria-describedby": line.id },
+    text: h("div", { class: "t" }, h("b", { id }, name), below),
+    labels: { "aria-labelledby": id, "aria-describedby": below?.id ?? null },
   };
+}
+
+/** A bar to choose one of them, and below it what belongs to the chosen one. */
+function categories(all: Record<string, HTMLElement[]>): HTMLElement[] {
+  const names = Object.keys(all);
+  const id = (name: string) => `settings-${name.toLowerCase()}`;
+  const buttons = names.map((name) =>
+    h(
+      "button",
+      { type: "button", role: "tab", id: `tab-${id(name)}`, "aria-controls": id(name), onclick: () => open(name) },
+      name,
+    ),
+  );
+  const panels = names.map((name) =>
+    h("div", { class: "cat", role: "tabpanel", id: id(name), "aria-labelledby": `tab-${id(name)}` }, ...all[name]),
+  );
+  const bar = h("div", { class: "seg", role: "tablist", "aria-label": "Settings", onkeydown }, ...buttons);
+
+  function open(name: string): void {
+    names.forEach((other, i) => {
+      buttons[i].setAttribute("aria-selected", String(other === name));
+      buttons[i].tabIndex = other === name ? 0 : -1;
+      panels[i].hidden = other !== name;
+    });
+  }
+
+  function onkeydown(event: KeyboardEvent): void {
+    const now = buttons.findIndex((button) => button === event.target);
+    const next = {
+      ArrowRight: (now + 1) % names.length,
+      ArrowLeft: (now + names.length - 1) % names.length,
+      Home: 0,
+      End: names.length - 1,
+    }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    open(names[next]);
+    buttons[next].focus();
+  }
+
+  open(names[0]);
+  return [h("div", { class: "hd" }, h("h2", {}, "Settings"), bar), ...panels];
 }
 
 /** The step after the last limit. */
 const NO_LIMIT = 550;
 
 function ramSlider() {
-  const { text, line, labels } = setting("RAM limit");
-  setText(line, "For each hidden account, until you show it");
-  const { element: control, thumb, show } = slider(
+  const { text, labels } = setting("RAM limit");
+  const { element: control, show } = slider(
     labels["aria-labelledby"],
     (mb) => trySettings({ ramLimit: limit(mb) }),
     (mb) => void changeSettings({ ramLimit: limit(mb) }),
@@ -185,7 +207,6 @@ function ramSlider() {
       text: (mb) => (mb === NO_LIMIT ? "Off" : `${mb} MB`),
     },
   );
-  thumb.setAttribute("aria-describedby", line.id);
   return {
     element: h("div", { class: "li" }, text, control),
     show: (limit: number | null) => show(limit ?? NO_LIMIT),
@@ -198,11 +219,11 @@ const limit = (mb: number) => (mb === NO_LIMIT ? null : mb);
 function transparencySlider() {
   const id = `setting-${++lastId}`;
   const { element: control, thumb, show: showValue } = slider(id, move, letGo);
-  const line = h("p", { id: `${id}-line` }, "Turn on transparency effects in Windows to blur what's behind.");
+  const line = h("p", { id: `${id}-line` }, "Transparency effects are off in Windows");
   const button = h(
     "button",
     { type: "button", class: "btn", onclick: () => void openTransparencySettings().catch(console.error) },
-    "Open Windows settings",
+    "Open settings",
   );
   const note = h("div", { class: "note", hidden: true }, line, button);
   const element = h("div", { class: "li" }, h("b", { id, class: "t" }, "Transparency"), control, note);
@@ -261,7 +282,7 @@ function choice<Value extends string>(
   options: Record<Value, string>,
   choose: (value: Value) => void,
 ) {
-  const { text, line, labels } = setting(name);
+  const { text, labels } = setting(name);
   const values = Object.keys(options) as Value[];
   const buttons = values.map((value) =>
     h("button", { type: "button", role: "radio", onclick: () => choose(value) }, options[value]),
@@ -289,33 +310,26 @@ function choice<Value extends string>(
   return {
     element,
     show,
-    setLine: (now: string) => setText(line, now),
     setLabel: (value: Value, label: string) => setText(buttons[values.indexOf(value)], label),
   };
 }
 
 /** A switch. A click anywhere in its row counts. */
-function onOff(name: string, change: (on: boolean) => void) {
-  const { text, line, labels } = setting(name);
+function onOff(name: string, change: (on: boolean) => void, line = "") {
+  const { text, labels } = setting(name, line);
   const button = h("button", { type: "button", class: "tg", role: "switch", ...labels });
   const element = h("div", { class: "li switch", onclick }, text, button);
   let isOn = false;
-  let isUsable = true;
 
   function onclick(event: MouseEvent): void {
-    if (!isUsable) return;
     // Enter and Space also click, but without a click count.
     button.toggleAttribute("data-instant", event.detail === 0);
     change(!isOn);
   }
 
-  function show(on: boolean, lineNow: string, usable = true): void {
+  function show(on: boolean): void {
     isOn = on;
-    isUsable = usable;
-    setText(line, lineNow);
     button.setAttribute("aria-checked", String(on));
-    // With `disabled` it would lose the focus.
-    button.setAttribute("aria-disabled", String(!usable));
   }
 
   return { element, show };

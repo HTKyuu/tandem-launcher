@@ -5,6 +5,7 @@
 //! async: in others the store and Windows would block the window.
 
 mod closing;
+mod friending;
 mod launcher;
 mod notices;
 mod snapshot;
@@ -12,9 +13,7 @@ mod tray;
 mod usage;
 mod window;
 
-use std::env;
 use std::error::Error;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -25,6 +24,7 @@ use tauri_plugin_autostart::ManagerExt;
 use tokio::sync::{Notify, mpsc, watch};
 use windows::Win32::Foundation::RECT;
 
+use crate::friends::Friending;
 use crate::lock::{Lock, LockState};
 use crate::login;
 use crate::meter::Meter;
@@ -83,13 +83,6 @@ struct ThisComputer {
 impl Computer for ThisComputer {
     fn lock(&self) -> watch::Receiver<LockState> {
         self.lock.changes()
-    }
-
-    fn fishstrap_installed(&self) -> bool {
-        env::var_os("LOCALAPPDATA").is_some_and(|local| {
-            // The same place as in `processes::start`.
-            Path::new(&local).join("Fishstrap/Fishstrap.exe").is_file()
-        })
     }
 
     fn autostart(&self) -> bool {
@@ -205,8 +198,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
             api.prevent_close();
             closing::close(window.app_handle());
         }
-        // The person may just have installed Fishstrap or changed something in
-        // the settings of Windows.
+        // The person may just have changed something in the settings of Windows.
         WindowEvent::Focused(true) => {
             window.state::<App>().launcher.check_again();
             spawn(dress_again(window.app_handle().clone()));
@@ -343,6 +335,21 @@ pub async fn rejoin(app: AppHandle, user_ids: Vec<u64>, same_server: bool) {
 #[tauri::command]
 pub async fn set_hidden(app: AppHandle, user_ids: Vec<u64>, hidden: bool) {
     launcher(&app).set_hidden(&user_ids, hidden);
+}
+
+#[tauri::command]
+pub async fn make_friends(app: AppHandle, user_ids: Vec<u64>) -> bool {
+    launcher(&app).make_friends(&user_ids).await
+}
+
+#[tauri::command]
+pub async fn stop_friends(app: AppHandle) {
+    launcher(&app).friends.stop();
+}
+
+#[tauri::command]
+pub async fn friending(app: AppHandle) -> Friending {
+    launcher(&app).friends.progress()
 }
 
 #[tauri::command]

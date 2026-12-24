@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod drawing;
+pub mod friends;
 pub mod light;
 pub mod link;
 pub mod lock;
@@ -44,6 +45,9 @@ pub fn run() {
         commands::close_running,
         commands::rejoin,
         commands::set_hidden,
+        commands::make_friends,
+        commands::stop_friends,
+        commands::friending,
         commands::load,
         commands::details,
         commands::minimize,

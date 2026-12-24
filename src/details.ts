@@ -1,20 +1,15 @@
 import { copying } from "./copy";
 import { avatar, h } from "./dom";
-import { bytes, percent } from "./format";
+import { bytes } from "./format";
 import { clock, reasonOf, setText, statusOf, unknown, type Actions } from "./home";
 import { icon } from "./icons";
 import { poll } from "./poll";
+import { NONE, usageStats } from "./stat";
 import { details, load, type Details, type Running, type Snapshot, type Usage } from "./state";
 
 const EVERY_MS = 1000;
-/** So many readings a line shows, one per second. */
-const MOST = 60;
-const MB = 1024 * 1024;
-const NONE = "Not available";
 /** What Escape closes before the details. */
 const ABOVE = ':is(.menu, .list)[data-state="open"], .pop[data-open], [data-sorting]';
-/** The size of the drawing. CSS stretches it. */
-const [WIDE, HIGH] = [100, 30];
 
 /** What one account uses, on the right above the page. Measures only while it is
  * open. `home` does what its buttons say and gets the focus back. */
@@ -30,14 +25,7 @@ export function detailsPanel(home: {
     { type: "button", class: "x", "aria-label": "Close details", title: "Close", onclick: () => close() },
     icon("x"),
   );
-  // A line never looks full because of next to nothing.
-  const stats = {
-    cpu: stat("CPU", 4, percent),
-    ram: stat("Memory", 512 * MB, bytes),
-    gpu: stat("GPU", 10, percent),
-    vram: stat("Video memory", 128 * MB, bytes),
-  };
-  const all = Object.values(stats);
+  const stats = usageStats();
 
   const copies = copying();
   const [placeText, gameText] = [h("span", { class: "name" }), h("span", { class: "name" })];
@@ -56,7 +44,7 @@ export function detailsPanel(home: {
     h(
       "div",
       { class: "in" },
-      h("div", { class: "stats" }, ...all.map((stat) => stat.element)),
+      h("div", { class: "stats" }, ...stats.all.map(({ element }) => element)),
       h(
         "dl",
         { class: "num" },
@@ -91,10 +79,7 @@ export function detailsPanel(home: {
     if (userId !== asked) return ask();
     const usage = usages.accounts.find((one) => one.userId === asked) ?? null;
     known = { usage, details: now };
-    stats.cpu.add(usage?.cpu ?? null);
-    stats.ram.add(usage?.ram ?? null);
-    stats.gpu.add(usage?.gpu ?? null);
-    stats.vram.add(usage?.vram ?? null);
+    stats.add(usage);
     draw();
   }
 
@@ -102,7 +87,7 @@ export function detailsPanel(home: {
   function open(now: number): HTMLElement {
     if (!isOpen || now !== userId) {
       known = undefined;
-      for (const stat of all) stat.clear();
+      stats.clear();
       // Or it would only ask when the next second is over.
       measure(false);
     }
@@ -208,49 +193,4 @@ function lineOf(running: Running): string {
   if (phase === "inApp") return "Open, in no game";
   if (phase === "starting" || phase === "joining") return `${statusOf(running)} ${name}`;
   return reasonOf(running) || statusOf(running);
-}
-
-/** A number with a line of the last ones. The line reaches up to `least` at the
- * least, or to the highest of them. */
-function stat(label: string, least: number, format: (value: number) => string) {
-  let values: (number | null)[] = [];
-  const text = h("b", { class: "num" });
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-  svg.setAttribute("viewBox", `0 0 ${WIDE} ${HIGH}`);
-  svg.setAttribute("preserveAspectRatio", "none");
-  svg.setAttribute("aria-hidden", "true");
-  svg.append(path);
-  const element = h("div", {}, h("span", {}, label), text);
-  element.append(svg);
-
-  function add(value: number | null): void {
-    values = [...values, value].slice(-MOST);
-    setText(text, value === null ? NONE : format(value));
-    text.toggleAttribute("data-none", value === null);
-    path.setAttribute("d", drawing(values, least));
-  }
-
-  function clear(): void {
-    values = [];
-    setText(text, "");
-    path.setAttribute("d", "");
-  }
-
-  return { element, add, clear };
-}
-
-/** The newest value is on the right. Where one is missing the line has a gap. */
-export function drawing(values: (number | null)[], least: number): string {
-  const top = Math.max(least, ...values.map((value) => value ?? 0));
-  const round = (value: number) => Number(value.toFixed(2));
-  let path = "";
-  values.forEach((value, i) => {
-    if (value === null) return;
-    const x = WIDE - ((values.length - 1 - i) * WIDE) / (MOST - 1);
-    // Room for the thickness of the line.
-    const y = HIGH - 1 - (value / top) * (HIGH - 2);
-    path += `${values[i - 1] == null ? "M" : "L"}${round(x)} ${round(y)}`;
-  });
-  return path;
 }

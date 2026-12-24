@@ -18,7 +18,6 @@ pub struct Snapshot {
     /// Which `settings` are newer. Only state.ts looks at it.
     pub revision: u64,
     pub autostart: bool,
-    pub fishstrap_installed: bool,
     pub windows_transparency: bool,
     pub lock: LockState,
     pub running: Vec<RunningAccount>,
@@ -138,6 +137,7 @@ mod tests {
                 players_open: false,
                 selected: vec![1, 2],
                 last_place: Some(1818),
+                same_server: true,
                 windows: Windows::OnlyMain,
                 transparency: 40,
                 rejoin: true,
@@ -166,7 +166,6 @@ mod tests {
             settings: saved.settings,
             revision: 7,
             autostart: true,
-            fishstrap_installed: true,
             windows_transparency: true,
             lock: LockState::Held,
             running: running.into(),
@@ -180,7 +179,6 @@ mod tests {
             settings,
             revision: 0,
             autostart: false,
-            fishstrap_installed: false,
             windows_transparency: false,
             lock: LockState::Busy,
             running: vec![],
@@ -198,8 +196,7 @@ mod tests {
         let light = Settings {
             theme: Theme::Light,
             style: Style::Plain,
-            same_server: false,
-            use_fishstrap: false,
+            same_server: true,
             windows: Windows::ShowAll,
             ..Settings::default()
         };

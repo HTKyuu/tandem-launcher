@@ -1,7 +1,13 @@
 import { h } from "./dom";
 import { icon } from "./icons";
 
-const labels = { home: "Home", games: "Games", settings: "Settings" };
+const labels = {
+  home: "Home",
+  games: "Games",
+  friends: "Friends",
+  performance: "Performance",
+  settings: "Settings",
+};
 
 export type Tab = keyof typeof labels;
 
@@ -17,6 +23,8 @@ export function tabs(opened = (_tab: Tab) => {}) {
   const panels: Record<Tab, HTMLElement> = {
     home: page("home"),
     games: page("games"),
+    friends: page("friends"),
+    performance: page("performance"),
     settings: page("settings"),
   };
 

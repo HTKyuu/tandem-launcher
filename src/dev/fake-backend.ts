@@ -3,7 +3,8 @@
 //   t=dark|light   theme, without it the system's
 //   s=plain|tone   style
 //   clear=…        transparency, 0 without it
-//   tab=…          home, games or settings
+//   tab=…          home, games, friends, performance or settings
+//   cat=…          the category in Settings: general, look, roblox, performance or accounts
 //   n=…            number of accounts, 5 without it
 //   menu           opens the account menu
 //   expired        the second account has to log in again
@@ -19,7 +20,6 @@
 //   busy, busy=ms  Roblox was open before, with a number only that long
 //   long           the first account and the first game have a long name
 //   games=…        number of saved games, 3 without it
-//   nofishstrap    Fishstrap isn't installed
 //   noblur         "Transparency effects" is off in Windows
 //   nostart        Start with Windows can't be switched
 //   ask            opens the question of the third account in Settings
@@ -148,7 +148,6 @@ const state: Snapshot & { revision: number } = {
     theme: (query.get("t") as Settings["theme"] | null) ?? "system",
     style: (query.get("s") as Settings["style"] | null) ?? "tone",
     sameServer: true,
-    useFishstrap: true,
     playersOpen: !query.has("closed"),
     selected: ids("sel", "3,4"),
     lastPlace: lastPlace === "" ? null : Number(lastPlace),
@@ -159,7 +158,6 @@ const state: Snapshot & { revision: number } = {
     ramLimit: 150,
   },
   autostart: false,
-  fishstrapInstalled: !query.has("nofishstrap"),
   windowsTransparency: !query.has("noblur"),
   lock: query.has("busy") ? "busy" : "held",
   running: [],
@@ -229,6 +227,13 @@ async function answer(command: string, args: unknown): Promise<unknown> {
       for (const one of state.running) if (userIds.includes(one.userId)) one.hidden = hidden;
       return send();
     }
+    case "make_friends":
+      return makeFriends((args as { userIds: number[] }).userIds);
+    case "stop_friends":
+      stopped = true;
+      return;
+    case "friending":
+      return friending();
     case "load":
       return load();
     case "details":
@@ -279,6 +284,33 @@ function load(): Load {
 function details(userId: number): Details | null {
   const one = state.running.find((running) => running.userId === userId);
   return one && isOpen(one) ? { pid: 10_000 + userId * 4, window: { width: 816, height: 638 } } : null;
+}
+
+let befriending: { userIds: number[]; began: number } | null = null;
+let stopped = false;
+
+/** Everybody gets a friend per second, and the second account is slowed down. */
+function makeFriends(userIds: number[]): boolean {
+  befriending = { userIds, began: Date.now() };
+  stopped = false;
+  void pause(2000).then(() =>
+    emit("notice", { text: "Roblox is slowing TestPilot01 down. Retrying in 15s." }),
+  );
+  return true;
+}
+
+function friending() {
+  if (!befriending) return { running: false, accounts: [] };
+  const { userIds, began } = befriending;
+  const others = userIds.length - 1;
+  const seconds = (Date.now() - began) / 1000;
+  const progress = (userId: number, i: number) => {
+    const waits = i === 1 && seconds > 2 && seconds < 17;
+    const friends = Math.min(others, Math.floor(waits ? 1 : seconds));
+    return { userId, friends, others, waitMs: waits && !stopped ? (17 - seconds) * 1000 : null, problem: null };
+  };
+  const accounts = userIds.map(progress);
+  return { running: !stopped && accounts.some(({ friends }) => friends < others), accounts };
 }
 
 const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
@@ -393,6 +425,8 @@ function followAddress(): void {
   document.querySelector<HTMLElement>(`#tab-${query.get("tab") ?? "home"}`)?.click();
   if (query.has("menu") || query.has("login")) document.querySelector<HTMLElement>(".me")?.click();
   if (query.has("login")) document.querySelector<HTMLElement>(".add")?.click();
+  const category = query.get("cat") ?? (query.has("ask") ? "accounts" : "general");
+  document.querySelector<HTMLElement>(`#tab-settings-${category}`)?.click();
   if (query.has("ask")) {
     document.querySelector<HTMLElement>("#page-settings li:nth-child(3) .quiet")?.click();
   }

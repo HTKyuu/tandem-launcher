@@ -20,9 +20,9 @@ function mounted() {
 
 test("starts at home and a click changes the tab", () => {
   const { buttons, selected } = mounted();
-  expect(buttons.map((button) => button.textContent)).toEqual(["Home", "Games", "Settings"]);
+  expect(buttons.map((button) => button.textContent)).toEqual(["Home", "Games", "Friends", "Performance", "Settings"]);
   expect(selected()).toBe("Home");
-  buttons[2].click();
+  buttons[4].click();
   expect(selected()).toBe("Settings");
 });
 
@@ -38,6 +38,8 @@ test("arrow keys go around, Home and End to the ends", () => {
   buttons[0].focus();
   for (const [key, expected] of [
     ["ArrowDown", "Games"],
+    ["ArrowDown", "Friends"],
+    ["ArrowDown", "Performance"],
     ["ArrowDown", "Settings"],
     ["ArrowDown", "Home"],
     ["ArrowUp", "Settings"],
@@ -62,5 +64,5 @@ test("the light is at the open tab", () => {
   const { nav, open } = tabs();
   expect(nav.dataset.at).toBe("0");
   open("settings");
-  expect(nav.dataset.at).toBe("2");
+  expect(nav.dataset.at).toBe("4");
 });

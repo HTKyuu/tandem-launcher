@@ -12,6 +12,7 @@ use tokio::time::sleep;
 
 use super::notices;
 use super::snapshot::{Names, RunningAccount, SavedSettings, Snapshot};
+use crate::friends::Friends;
 use crate::link::parse_place;
 use crate::lock::LockState;
 use crate::login::LoginError;
@@ -39,7 +40,6 @@ const LOOK_UP_AFTER: [Duration; 3] = if cfg!(test) {
 /// `lock` may block.
 pub trait Computer: Send + Sync + 'static {
     fn lock(&self) -> watch::Receiver<LockState>;
-    fn fishstrap_installed(&self) -> bool;
     fn autostart(&self) -> bool;
     /// False if it didn't work.
     fn set_autostart(&self, on: bool) -> bool;
@@ -51,6 +51,7 @@ pub struct Launcher<S, C> {
     pub(super) store: Arc<Store>,
     pub(super) web: Arc<Web>,
     pub(super) requests: Requests,
+    pub(super) friends: Friends,
     sessions: Sessions<S>,
     computer: C,
     /// Changes when the store or something in Windows may have changed.
@@ -80,6 +81,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
             store,
             web,
             requests,
+            friends: Friends::default(),
             sessions,
             computer,
             changed: watch::Sender::new(()),
@@ -107,7 +109,6 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
                 settings: saved.settings,
                 revision,
                 autostart: this.computer.autostart(),
-                fishstrap_installed: this.computer.fishstrap_installed(),
                 windows_transparency: this.computer.windows_transparency(),
                 lock: *this.computer.lock().borrow(),
                 running,
@@ -117,7 +118,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
     }
 
     /// Sends the state again, because something may have changed that nobody
-    /// tells the launcher, like whether Fishstrap is installed.
+    /// tells the launcher, like whether it starts with Windows.
     pub fn check_again(&self) {
         self.changed.send_replace(());
     }
@@ -215,21 +216,8 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
             return self.update_login(user_id, None, expire).await;
         };
         let reply = self.web.who_am_i(&session).await;
-        if let Some(renewed) = reply.new_session {
-            let (old, new) = (session.clone(), renewed.clone());
-            match self
-                .on_store(move |store| with_retries(|| store.renew_session(user_id, &old, &new)))
-                .await
-            {
-                Ok(true) => session = renewed,
-                // The person logged in again or removed the account.
-                Ok(false) => return,
-                Err(_) => {
-                    let saved = self.on_store(Store::saved).await;
-                    let name = notices::name_of(&saved, user_id);
-                    self.tell(notices::login_not_saved(name));
-                }
-            }
+        if !self.renew(user_id, &mut session, reply.new_session).await {
+            return;
         }
         match reply.value {
             Ok(found) if found.user_id == user_id => {
@@ -248,8 +236,38 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         }
     }
 
+    /// Saves the session that came in place of the account's one, if any did. False
+    /// if the person logged in again or removed the account.
+    pub(super) async fn renew(
+        &self,
+        user_id: u64,
+        session: &mut Secret,
+        renewed: Option<Secret>,
+    ) -> bool {
+        let Some(renewed) = renewed else {
+            return true;
+        };
+        let (old, new) = (session.clone(), renewed.clone());
+        let save = move |store: &Store| with_retries(|| store.renew_session(user_id, &old, &new));
+        match self.on_store(save).await {
+            Ok(true) => *session = renewed,
+            Ok(false) => return false,
+            Err(_) => {
+                let name = self.name_of(user_id).await;
+                self.tell(notices::login_not_saved(&name));
+            }
+        }
+        true
+    }
+
+    /// How the notices call the account.
+    pub(super) async fn name_of(&self, user_id: u64) -> String {
+        let saved = self.on_store(Store::saved).await;
+        notices::name_of(&saved, user_id).to_string()
+    }
+
     /// Changes the account, but only while that is still its session.
-    async fn update_login(
+    pub(super) async fn update_login(
         &self,
         user_id: u64,
         session: Option<Secret>,
@@ -329,6 +347,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
             self.tell(notices::close_first(notices::name_of(&saved, user_id)));
             return;
         }
+        self.friends.leave(user_id);
         self.save(move |store| store.forget(user_id)).await;
     }
 
@@ -424,6 +443,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         // First, or a waiting rejoin could still close a Roblox that then can't be
         // opened again.
         self.sessions.begin_to_quit();
+        self.friends.stop();
         self.requests.close()
     }
 
@@ -517,6 +537,11 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         self.sessions.open()
     }
 
+    /// Whether something would end with the launcher that nobody expects to end.
+    pub fn is_busy(&self) -> bool {
+        self.running() > 0 || self.friends.progress().running
+    }
+
     /// The accounts that start or run, in the order of starting.
     pub fn running_users(&self) -> Vec<u64> {
         let running = self.sessions.running().into_iter();
@@ -528,7 +553,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         running.iter().any(|running| running.user_id == user_id)
     }
 
-    fn tell(&self, text: impl Into<String>) {
+    pub(super) fn tell(&self, text: impl Into<String>) {
         // Fails only if nobody listens.
         let _ = self.notices.send(text.into());
     }
@@ -567,7 +592,10 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
     }
 
     /// The store waits for the disk, so it may not be used on the async threads.
-    async fn on_store<T: Send + 'static>(&self, f: impl FnOnce(&Store) -> T + Send + 'static) -> T {
+    pub(super) async fn on_store<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Store) -> T + Send + 'static,
+    ) -> T {
         let store = self.store.clone();
         blocking(move || f(&store)).await
     }
@@ -582,7 +610,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Those of the accounts that are saved, each once.
-fn known(saved: &Saved, users: &[u64]) -> Vec<u64> {
+pub(super) fn known(saved: &Saved, users: &[u64]) -> Vec<u64> {
     let mut known = Vec::new();
     for &user_id in users {
         let is_saved = saved.accounts.iter().any(|a| a.user_id == user_id);
@@ -794,7 +822,7 @@ mod tests {
     }
 
     struct FakeComputer {
-        /// Looking for Fishstrap panics once.
+        /// Looking whether it starts with Windows panics once.
         panics: AtomicBool,
         lock: watch::Sender<LockState>,
         autostart: AtomicBool,
@@ -807,12 +835,8 @@ mod tests {
             self.lock.subscribe()
         }
 
-        fn fishstrap_installed(&self) -> bool {
-            assert!(!self.panics.swap(false, Ordering::SeqCst), "as asked");
-            true
-        }
-
         fn autostart(&self) -> bool {
+            assert!(!self.panics.swap(false, Ordering::SeqCst), "as asked");
             self.autostart.load(Ordering::SeqCst)
         }
 
@@ -1066,6 +1090,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn play_goes_on_in_the_background() {
         let mut test = Test::new();
+        test.set(|settings| settings.same_server = true).await;
         let began = tokio::time::Instant::now();
 
         assert!(test.launcher.play(&[2, 1, 99, 2], " 1818 ").await);
@@ -1527,6 +1552,62 @@ mod tests {
 
         assert!(test.listed().is_empty());
         assert!(test.told().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_saved_accounts_get_friends_and_the_notices_have_their_names() {
+        // Without a login there is nothing to ask Roblox with.
+        let mut test = Test::new();
+        assert!(!test.launcher.make_friends(&[1]).await);
+        assert!(!test.launcher.make_friends(&[1, 1, 99]).await);
+        assert!(test.launcher.make_friends(&[1, 2]).await);
+        while test.launcher.friends.progress().running {
+            sleep(Duration::from_millis(100)).await;
+        }
+        sleep(Duration::from_millis(100)).await;
+
+        assert!(
+            test.saved()
+                .accounts
+                .iter()
+                .any(|account| account.needs_login)
+        );
+        let told = test.told();
+        assert!(told[0].ends_with(" has to log in again."), "{told:?}");
+        assert_eq!(told.last().unwrap(), "1 of 1 friendships didn't work.");
+
+        test.launcher.begin_to_quit();
+        assert!(!test.launcher.make_friends(&[1, 2]).await);
+    }
+
+    #[tokio::test]
+    async fn accounts_get_friends_with_their_own_logins() {
+        let server = MockServer::start().await;
+        let list = json!({"data": []});
+        mount(&server, "/v1/users/1/friends/statuses", ok(list.clone())).await;
+        mount(&server, "/v1/users/2/friends/statuses", ok(list)).await;
+        for (to, what, session) in [
+            (2, "request-friendship", "one"),
+            (1, "accept-friend-request", "two"),
+        ] {
+            Mock::given(path(format!("/v1/users/{to}/{what}")))
+                .and(header("cookie", format!(".ROBLOSECURITY={session}")))
+                .respond_with(renews(ok(json!({"success": true})), "renewed"))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let mut test = Test::with_web(&server.uri());
+        test.log_in(1, "one");
+        test.log_in(2, "two");
+        assert!(test.launcher.make_friends(&[1, 2]).await);
+        until(|| !test.launcher.friends.progress().running).await;
+        sleep(Duration::from_millis(100)).await;
+
+        assert_eq!(test.told(), ["All 2 accounts are friends."]);
+        assert_eq!(test.launcher.friends.progress().accounts[0].friends, 1);
+        assert_eq!(test.session(1), Some(Secret::new("renewed")));
+        assert_eq!(test.session(2), Some(Secret::new("renewed")));
     }
 
     #[tokio::test]

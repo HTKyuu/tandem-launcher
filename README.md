@@ -1,6 +1,6 @@
 # Tandem Launcher
 
-Starts several of your own Roblox accounts side by side, so you can test your multiplayer game alone. Pick accounts, pick a game, press Play once: they join the same server, each in a Roblox of its own. The ones that only stand there stay hidden and need very little.
+Starts several of your own Roblox accounts side by side, so you can test your multiplayer game alone. Pick accounts, pick a game, press Play once: each joins in a Roblox of its own, all in the same server if you want. The ones that only stand there stay hidden and need very little.
 
 It doesn't change Roblox's program: no injected code, no pretended key presses. While a hidden account starts, two settings of Roblox are different for a few seconds, see [What hidden accounts do differently](#what-hidden-accounts-do-differently).
 
@@ -10,9 +10,11 @@ It doesn't change Roblox's program: no injected code, no pretended key presses. 
 2. Click the icon at the top right and choose **Add account**. You log in on Roblox's own page. The launcher doesn't read your password, only the login that Roblox gives out afterwards.
 3. Choose accounts at the bottom, choose a saved game or paste a place ID or game link, and press **Play**.
 4. **Home** shows what is running. You can copy the place ID and game ID there. The **three dots** at an account show or hide its window, let it rejoin or restart, close it, and open **Details** with its processor, memory and graphics use.
-5. Drag your main account to the first place in the account list, or move it with Ctrl and the arrow keys. In **Settings**, *Roblox windows* decides which windows you see: *Hide all* (the default), *Only first shown* or *Show all*. That counts for accounts you start next. Hidden ones are muted.
+5. **Performance** shows what all accounts use together, and each of them in a table.
+6. **Friends** makes accounts friends with each other: select them and press **Make friends**. Friends that are there already are skipped.
+7. Drag your main account to the first place in the account list, or move it with Ctrl and the arrow keys. In **Settings**, *Same server* puts accounts you start together into one server, and is off by default. *Roblox windows* decides which windows you see: *Hide all* (the default), *Only first shown* or *Show all*. That counts for accounts you start next. Hidden ones are muted.
 
-While accounts you started here are running, closing the launcher's window only hides it. It goes on in the tray, because without it a new Roblox window closes the others. Click the tray icon to open it again, or right-click it and choose **Quit**. If you can't find the icon, start the launcher again: that shows the window.
+While accounts you started here are running, closing the launcher's window only hides it. It goes on in the tray, because without it a new Roblox window closes the others. The same goes while accounts are being made friends. Click the tray icon to open it again, or right-click it and choose **Quit**. If you can't find the icon, start the launcher again: that shows the window.
 
 In all other cases closing the window quits the launcher, also if a Roblox window is open that you started yourself. Quitting never closes your Roblox windows: hidden ones come back to the taskbar, minimized. Quit the launcher before updating or uninstalling it.
 
@@ -24,21 +26,23 @@ An account that starts hidden needs less of your PC:
 - **It has an FPS cap**, 15 unless you choose 30 or 60 in **Settings**. For this the launcher changes `FramerateCap` in Roblox's own `GlobalBasicSettings_….xml`.
 - **It has a RAM limit**, 150 MB unless you choose another one or *Off*. This one isn't in a file. It ends when you show the window.
 
-Both files get back what they had some seconds after Roblox has started (later if Fishstrap updates Roblox first), or when the launcher starts the next time if it was ended in between. Roblox saves its cap as your own frame limit whenever you use such an account. The launcher notices that and gives you yours back. If you quit the launcher and leave Roblox open, it does so at its next start.
+Both files get back what they had some seconds after Roblox has started (later if Roblox updates first), or when the launcher starts the next time if it was ended in between. Roblox saves its cap as your own frame limit whenever you use such an account. The launcher notices that and gives you yours back. If you quit the launcher and leave Roblox open, it does so at its next start.
 
-If you show such an account, it keeps Vulkan and the cap. Choose **Rejoin server** while it is shown, and it starts without them. Accounts that start shown get neither. The RAM limit counts for every hidden account. If you start Roblox through Fishstrap, hidden accounts get the cap and the RAM limit, but not Vulkan. Right after Roblox has updated itself, one hidden account can start without Vulkan and the cap: then restart it.
+If you show such an account, it keeps Vulkan and the cap. Choose **Rejoin server** while it is shown, and it starts without them. Accounts that start shown get neither. The RAM limit counts for every hidden account. Right after Roblox has updated itself, one hidden account can start without Vulkan and the cap: then restart it.
 
 ## Limits
 
 - Windows only. Tested on Windows 11.
 - If Roblox was open before the launcher, close Roblox once. Until then the launcher can't start accounts.
 - Don't open Roblox yourself while an account is starting: the launcher could take that window for the account's.
-- If Roblox doesn't tell within a minute which server the first account is in, the others join any server. The launcher says so.
+- Roblox is always started directly, not through Fishstrap or others like it.
+- With *Same server* on, if Roblox doesn't tell within a minute which server the first account is in, the others join any server. The launcher says so.
 - Up to 50 accounts, as many of them at once as your PC has room for. **Home** says about how many more fit, and Play asks before it starts too many.
 - A hidden account needs about 150 MB of memory, no graphics power and about an eighth of a processor core, but Windows reserves about 1 GB for each. So many accounts need a big page file. Each also keeps about 160 MB of video memory. While it joins, an account needs up to 3 GB for a moment. This was measured with one hidden account for a few minutes, not with 50.
 - A window that was maximized comes back in its normal size if the account started hidden. Otherwise it would stay white.
 - If you quit the launcher and leave Roblox open, the windows of accounts that started hidden can turn white when you minimize and open them again. Only the launcher prevents that. Then close that Roblox and start the account again.
 - Roblox kicks accounts that stand idle for 20 minutes. The launcher then says **Kicked for idling**. *Rejoin after an idle kick* in Settings lets them join again, and is off by default. The launcher recognizes such a kick from reports about Roblox, it hasn't been tried with a real one.
+- Each account sends one friend request per second. If Roblox says that's too many, only that account waits, 15 seconds at first and then longer and longer. After six times in a row it gives up. Roblox doesn't say how much it allows, and these requests aren't in its public documentation, so they can stop working. If Roblox wants a human check, the launcher says so, and you do it on roblox.com.
 - The app isn't signed, so Windows may warn you when you install it.
 
 ## Your data

@@ -24,7 +24,6 @@ export type Settings = {
   /** "tone" is Graphite in the dark theme and Silver in the light one. */
   style: "plain" | "tone";
   sameServer: boolean;
-  useFishstrap: boolean;
   playersOpen: boolean;
   /** User ids of the accounts chosen for the next start. */
   selected: number[];
@@ -67,7 +66,6 @@ export type Snapshot = {
   games: Game[];
   settings: Settings;
   autostart: boolean;
-  fishstrapInstalled: boolean;
   /** Whether "Transparency effects" is on in Windows. Without it nothing is blurred. */
   windowsTransparency: boolean;
   lock: "held" | "busy";
@@ -220,6 +218,27 @@ export const load = () => invoke<Load>("load");
 
 /** null if the account's Roblox isn't open. */
 export const details = (userId: number) => invoke<Details | null>("details", { userId });
+
+/** How the accounts get on that are made friends with each other. */
+export type FriendProgress = {
+  userId: number;
+  /** With so many of the `others` it is friends. */
+  friends: number;
+  others: number;
+  /** So long until its next request, if Roblox slowed it down. */
+  waitMs: number | null;
+  /** Why it doesn't go on. */
+  problem: "loginExpired" | "humanCheck" | "limited" | null;
+};
+
+/** Makes these accounts friends with each other. Returns at once. False if it is
+ * still busy with others. What becomes of it comes as notices and in `friending`. */
+export const makeFriends = (userIds: number[]) => invoke<boolean>("make_friends", { userIds });
+
+export const stopFriends = () => invoke<void>("stop_friends");
+
+/** Also how it ended, until the next one starts. */
+export const friending = () => invoke<{ running: boolean; accounts: FriendProgress[] }>("friending");
 
 export const minimize = () => invoke<void>("minimize");
 

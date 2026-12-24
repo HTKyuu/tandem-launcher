@@ -25,6 +25,8 @@ const WAITS: [u64; 3] = [2, 5, 10];
 const LONGEST_WAIT: u64 = 30;
 pub(crate) const SESSION_COOKIE: &str = ".ROBLOSECURITY";
 const CSRF_HEADER: &str = "x-csrf-token";
+/// Comes when Roblox wants a captcha or the like first.
+const CHALLENGE_HEADER: &str = "rblx-challenge-id";
 const TICKET_HEADER: &str = "rbx-authentication-ticket";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,10 +39,45 @@ pub enum WebError {
     Unexpected(u16),
 }
 
+/// How an account stands to another one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Friendship {
+    NotFriends,
+    Friends,
+    RequestSent,
+    RequestReceived,
+}
+
+/// Why something with friends didn't work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FriendError {
+    /// Too many requests, and how long Roblox wants the account to wait.
+    Limited(Option<Duration>),
+    LoginExpired,
+    /// Roblox wants to see that a person does it.
+    HumanCheck,
+    NoConnection,
+    /// Roblox doesn't do it, whatever the reason.
+    Refused,
+    /// The app is quitting.
+    Quitting,
+}
+
+impl From<WebError> for FriendError {
+    fn from(error: WebError) -> FriendError {
+        match error {
+            WebError::LoginExpired => FriendError::LoginExpired,
+            WebError::TooManyRequests => FriendError::Limited(None),
+            WebError::NoConnection => FriendError::NoConnection,
+            WebError::NotFound | WebError::Unexpected(_) => FriendError::Refused,
+        }
+    }
+}
+
 /// The answer to a request made with a session cookie.
 #[derive(Debug)]
-pub struct Reply<T> {
-    pub value: Result<T, WebError>,
+pub struct Reply<T, E = WebError> {
+    pub value: Result<T, E>,
     /// Set if Roblox replaced the cookie, also when the call failed. Save it:
     /// the old one may stop working.
     pub new_session: Option<Secret>,
@@ -178,6 +215,153 @@ impl Web {
         }
     }
 
+    /// How each of the `others` stands to the account.
+    pub async fn friendships(
+        &self,
+        s: &Secret,
+        user_id: u64,
+        others: &[u64],
+    ) -> Reply<HashMap<u64, Friendship>, FriendError> {
+        let ids: Vec<String> = others.iter().map(u64::to_string).collect();
+        let path = format!(
+            "/v1/users/{user_id}/friends/statuses?userIds={}",
+            ids.join(",")
+        );
+        let request = self.client.get(self.url("friends", &path));
+        let mut session = Session::new(s);
+        let found = self.ask_for_friendships(request, &mut session).await;
+        session.reply(found)
+    }
+
+    async fn ask_for_friendships(
+        &self,
+        request: RequestBuilder,
+        session: &mut Session,
+    ) -> Result<HashMap<u64, Friendship>, FriendError> {
+        #[derive(Deserialize)]
+        struct Statuses {
+            data: Vec<Status>,
+        }
+        #[derive(Deserialize)]
+        struct Status {
+            id: u64,
+            /// Roblox documents numbers, but it also has names for them.
+            status: serde_json::Value,
+        }
+
+        let body = self.friend_answer(request, session).await?;
+        let statuses: Statuses = serde_json::from_slice(&body).map_err(|_| FriendError::Refused)?;
+        let of = |status: &serde_json::Value| match (status.as_u64(), status.as_str()) {
+            (Some(1), _) | (_, Some("Friends")) => Friendship::Friends,
+            (Some(2), _) | (_, Some("RequestSent")) => Friendship::RequestSent,
+            (Some(3), _) | (_, Some("RequestReceived")) => Friendship::RequestReceived,
+            _ => Friendship::NotFriends,
+        };
+        let found = statuses.data.iter().map(|one| (one.id, of(&one.status)));
+        Ok(found.collect())
+    }
+
+    /// Sends a friend request to the other account.
+    pub async fn request_friendship(&self, s: &Secret, to: u64) -> Reply<(), FriendError> {
+        let path = format!("/v1/users/{to}/request-friendship");
+        self.change_friendship(s, &path, r#"{"friendshipOriginSourceType":"UserProfile"}"#)
+            .await
+    }
+
+    /// Accepts the friend request of the other account.
+    pub async fn accept_friendship(&self, s: &Secret, from: u64) -> Reply<(), FriendError> {
+        let path = format!("/v1/users/{from}/accept-friend-request");
+        self.change_friendship(s, &path, "{}").await
+    }
+
+    async fn change_friendship(
+        &self,
+        s: &Secret,
+        path: &str,
+        body: &'static str,
+    ) -> Reply<(), FriendError> {
+        #[derive(Default, Deserialize)]
+        #[serde(default, rename_all = "camelCase")]
+        struct Done {
+            success: Option<bool>,
+            is_captcha_required: Option<bool>,
+        }
+
+        let request = self
+            .client
+            .post(self.url("friends", path))
+            .header(REFERER, "https://www.roblox.com/")
+            .header(CONTENT_TYPE, "application/json")
+            .body(body);
+        let mut session = Session::new(s);
+        let answer = self.friend_answer(request, &mut session).await;
+        session.reply(answer.and_then(|body| {
+            let done: Done = serde_json::from_slice(&body).unwrap_or_default();
+            if done.is_captcha_required == Some(true) {
+                Err(FriendError::HumanCheck)
+            } else if done.success == Some(false) {
+                Err(FriendError::Refused)
+            } else {
+                Ok(())
+            }
+        }))
+    }
+
+    /// The body of a good answer. Unlike `send` it doesn't wait if there were too
+    /// many requests: the person is to be told.
+    async fn friend_answer(
+        &self,
+        request: RequestBuilder,
+        session: &mut Session,
+    ) -> Result<Vec<u8>, FriendError> {
+        #[derive(Deserialize)]
+        struct Errors {
+            errors: Vec<Code>,
+        }
+        #[derive(Deserialize)]
+        struct Code {
+            code: i64,
+        }
+        /// "The user has not passed the captcha."
+        const NO_CAPTCHA: i64 = 14;
+
+        let mut csrf: Option<HeaderValue> = None;
+        loop {
+            let mut attempt = request.try_clone().expect("the body is not a stream");
+            if let Some(token) = &csrf {
+                attempt = attempt.header(CSRF_HEADER, token.clone());
+            }
+            let response = self.send_once(attempt, Some(&mut *session)).await?;
+            let status = response.status();
+            let headers = response.headers();
+            // The first refusal hands out the csrf token.
+            if status == StatusCode::FORBIDDEN && csrf.is_none() {
+                csrf = headers.get(CSRF_HEADER).cloned();
+                if csrf.is_some() {
+                    continue;
+                }
+            }
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                return Err(FriendError::Limited(retry_after(headers)));
+            }
+            if headers.contains_key(CHALLENGE_HEADER) {
+                return Err(FriendError::HumanCheck);
+            }
+            let body = response.bytes().await;
+            let body = body.map_err(|_| FriendError::NoConnection)?;
+            if status.is_success() {
+                return Ok(body.into());
+            }
+            let codes = serde_json::from_slice::<Errors>(&body).map(|body| body.errors);
+            let is_captcha = codes.is_ok_and(|codes| codes.iter().any(|e| e.code == NO_CAPTCHA));
+            return Err(if is_captcha {
+                FriendError::HumanCheck
+            } else {
+                FriendError::Refused
+            });
+        }
+    }
+
     pub async fn game(&self, place_id: u64) -> Result<Game, WebError> {
         #[derive(Deserialize)]
         struct Universe {
@@ -287,26 +471,12 @@ impl Web {
         retries: &mut usize,
     ) -> Result<Response, WebError> {
         loop {
-            let mut attempt = request.try_clone().expect("the body is not a stream");
-            if let Some(session) = &session {
-                attempt = attempt.header(COOKIE, session.header()?);
-            }
-            let mut response = attempt.send().await.map_err(|_| WebError::NoConnection)?;
-            hide_secrets(response.headers_mut());
-            if let Some(session) = &mut session {
-                // Any answer can replace the cookie, a refusal too.
-                session.take_cookie(&response);
-            }
+            let attempt = request.try_clone().expect("the body is not a stream");
+            let response = self.send_once(attempt, session.as_deref_mut()).await?;
             match response.status() {
-                StatusCode::UNAUTHORIZED if session.is_some() => {
-                    return Err(WebError::LoginExpired);
-                }
                 StatusCode::TOO_MANY_REQUESTS => {
-                    let retry_after = response
-                        .headers()
-                        .get(RETRY_AFTER)
-                        .and_then(|value| value.to_str().ok());
-                    let wait = wait_time(*retries, retry_after).ok_or(WebError::TooManyRequests)?;
+                    let asked = retry_after(response.headers());
+                    let wait = wait_time(*retries, asked).ok_or(WebError::TooManyRequests)?;
                     *retries += 1;
                     tokio::select! {
                         biased;
@@ -317,6 +487,27 @@ impl Web {
                 _ => return Ok(response),
             }
         }
+    }
+
+    /// Sends a request, with the cookie if there is a session.
+    async fn send_once(
+        &self,
+        mut request: RequestBuilder,
+        session: Option<&mut Session>,
+    ) -> Result<Response, WebError> {
+        if let Some(session) = &session {
+            request = request.header(COOKIE, session.header()?);
+        }
+        let mut response = request.send().await.map_err(|_| WebError::NoConnection)?;
+        hide_secrets(response.headers_mut());
+        if let Some(session) = session {
+            // Any answer can replace the cookie, a refusal too.
+            session.take_cookie(&response);
+            if response.status() == StatusCode::UNAUTHORIZED {
+                return Err(WebError::LoginExpired);
+            }
+        }
+        Ok(response)
     }
 
     async fn wait(&self, time: Duration) {
@@ -360,7 +551,7 @@ impl Session {
         }
     }
 
-    fn reply<T>(self, value: Result<T, WebError>) -> Reply<T> {
+    fn reply<T, E>(self, value: Result<T, E>) -> Reply<T, E> {
         Reply {
             value,
             new_session: self.replaced.then_some(self.cookie),
@@ -395,12 +586,19 @@ fn replacement(header: &HeaderValue) -> Option<Secret> {
 }
 
 /// How long to wait before repeat number `retry` (from 0), None after the last.
-fn wait_time(retry: usize, retry_after: Option<&str>) -> Option<Duration> {
-    let usual = *WAITS.get(retry)?;
-    let asked = retry_after.and_then(|value| value.parse().ok());
-    Some(Duration::from_secs(
-        asked.unwrap_or(usual).min(LONGEST_WAIT),
-    ))
+fn wait_time(retry: usize, asked: Option<Duration>) -> Option<Duration> {
+    let usual = Duration::from_secs(*WAITS.get(retry)?);
+    Some(
+        asked
+            .unwrap_or(usual)
+            .min(Duration::from_secs(LONGEST_WAIT)),
+    )
+}
+
+/// How long Roblox wants to have a break, if it says so in seconds.
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?;
+    value.parse().ok().map(Duration::from_secs)
 }
 
 fn is_roblox_picture(url: &str) -> bool {
@@ -483,6 +681,99 @@ mod tests {
 
     fn sent<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
         request.headers.get(name).map(|v| v.to_str().unwrap())
+    }
+
+    const ASK: &str = "/v1/users/9/request-friendship";
+
+    #[tokio::test]
+    async fn friendships_are_understood_as_numbers_and_as_names() {
+        let server = MockServer::start().await;
+        let statuses = json!({"data": [
+            {"id": 1, "status": 0}, {"id": 2, "status": 1},
+            {"id": 3, "status": "RequestSent"}, {"id": 4, "status": 3},
+        ]});
+        Mock::given(method("GET"))
+            .and(path("/v1/users/7/friends/statuses"))
+            .and(query_param("userIds", "1,2,3,4"))
+            .and(header("cookie", ".ROBLOSECURITY=fake-test-cookie"))
+            .respond_with(ok(statuses))
+            .mount(&server)
+            .await;
+
+        let web = Web::with_base(&server.uri());
+        let reply = web.friendships(&secret(), 7, &[1, 2, 3, 4]).await;
+
+        let expected = [
+            (1, Friendship::NotFriends),
+            (2, Friendship::Friends),
+            (3, Friendship::RequestSent),
+            (4, Friendship::RequestReceived),
+        ];
+        assert_eq!(reply.value, Ok(HashMap::from(expected)));
+    }
+
+    #[tokio::test]
+    async fn a_friend_request_repeats_with_the_csrf_token() {
+        let good = ok(json!({"success": true, "isCaptchaRequired": false})).insert_header(
+            "set-cookie",
+            ".ROBLOSECURITY=new-cookie; domain=.roblox.com",
+        );
+        let server = server("POST", ASK, vec![refused("token-1"), good]).await;
+
+        let web = Web::with_base(&server.uri());
+        let reply = web.request_friendship(&secret(), 9).await;
+
+        assert_eq!(reply.value, Ok(()));
+        assert_eq!(reply.new_session, Some(Secret::new("new-cookie")));
+        let requests = requests(&server).await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(sent(&requests[1], "x-csrf-token"), Some("token-1"));
+        assert!(
+            requests[1]
+                .body
+                .starts_with(b"{\"friendshipOriginSourceType\"")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_friend_request_is_accepted() {
+        let at = "/v1/users/9/accept-friend-request";
+        let server = server("POST", at, vec![refused("token-1"), ok(json!({}))]).await;
+
+        let web = Web::with_base(&server.uri());
+        assert_eq!(web.accept_friendship(&secret(), 9).await.value, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn why_a_friend_request_fails() {
+        let error =
+            |status, code| answer(status).set_body_json(json!({"errors": [{"code": code}]}));
+        let captcha = ok(json!({"success": false, "isCaptchaRequired": true}));
+        for (response, expected) in [
+            (answer(429), FriendError::Limited(None)),
+            (
+                answer(429).insert_header("retry-after", "40"),
+                FriendError::Limited(Some(Duration::from_secs(40))),
+            ),
+            (answer(401), FriendError::LoginExpired),
+            (
+                answer(403).insert_header("rblx-challenge-id", "x"),
+                FriendError::HumanCheck,
+            ),
+            (error(403, 14), FriendError::HumanCheck),
+            (captcha, FriendError::HumanCheck),
+            (error(400, 5), FriendError::Refused),
+            (ok(json!({"success": false})), FriendError::Refused),
+            (refused("again and again"), FriendError::Refused),
+            (answer(500), FriendError::Refused),
+        ] {
+            let server = server("POST", ASK, vec![response]).await;
+            let web = Web::with_base(&server.uri());
+            let reply = web.request_friendship(&secret(), 9).await;
+            assert_eq!(reply.value, Err(expected));
+            // At most the one with the token, never a repeat by itself.
+            assert!(requests(&server).await.len() <= 2);
+        }
     }
 
     #[test]
@@ -678,7 +969,12 @@ mod tests {
 
     #[test]
     fn waits_grow_and_follow_retry_after() {
-        let seconds = |retry, after| wait_time(retry, after).map(|d| d.as_secs());
+        let seconds = |retry, after: Option<&str>| {
+            let after = after.map(|after| after.parse().unwrap());
+            let headers = after.map(|after| HeaderMap::from_iter([(RETRY_AFTER, after)]));
+            let asked = headers.and_then(|headers| retry_after(&headers));
+            wait_time(retry, asked).map(|wait| wait.as_secs())
+        };
 
         assert_eq!(seconds(0, None), Some(2));
         assert_eq!(seconds(1, None), Some(5));

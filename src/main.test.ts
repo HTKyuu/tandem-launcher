@@ -4,6 +4,7 @@ import { examples } from "./state.example";
 vi.mock("./state", () => ({
   closeWindow: vi.fn(),
   details: vi.fn(async () => null),
+  friending: vi.fn(async () => ({ running: false, accounts: [] })),
   load: vi.fn(async () => ({ accounts: [], totalCpu: 0, totalRam: 0, roomFor: 8 })),
   minimize: vi.fn(),
   toggleMaximize: vi.fn(),
@@ -102,4 +103,21 @@ test("a right click never opens the menu of a browser", async () => {
     place.dispatchEvent(event);
     expect(event.defaultPrevented).toBe(true);
   }
+});
+
+test("details opened in Performance close with the tab and give the focus back there", async () => {
+  const [snapshot] = examples;
+  vi.mocked(state.watchState).mockImplementation(async (show) => show(snapshot));
+  await import("./main");
+  const click = (selector: string) => document.querySelector<HTMLElement>(selector)!.click();
+  await vi.waitFor(() => expect(document.querySelector("#page-performance tbody button")).not.toBeNull());
+  const isOpen = () => document.querySelector(".side")!.hasAttribute("data-open");
+  click("#tab-performance");
+  click("#page-performance tbody button");
+  expect(isOpen()).toBe(true);
+  click(".side .x");
+  expect(document.activeElement!.closest("#page-performance tbody")).not.toBeNull();
+  click("#page-performance tbody button");
+  click("#tab-home");
+  expect(isOpen()).toBe(false);
 });

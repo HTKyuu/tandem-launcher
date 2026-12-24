@@ -5,6 +5,8 @@ const paths = {
   home: "M4 11 12 4l8 7v9h-5v-6H9v6H4z",
   games: square(4, 4) + square(13, 4) + square(4, 13) + square(13, 13),
   settings: "M4 7h9M17 7h3M4 17h3M11 17h9" + circle(15, 7, 2) + circle(9, 17, 2),
+  friends: circle(9, 8.5, 3.3) + "M2.8 19q0-5 6.2-5t6.2 5M15.8 5.4a3.3 3.3 0 0 1 0 6.2M17.6 14.4q3.6.9 3.6 4.6",
+  performance: "M3 12.5h4l3-7.5 4 14 3-6.5h4",
   person: circle(12, 8.5, 3.5) + "M5 20q0-5 7-5t7 5",
   plus: "M12 5v14M5 12h14",
   copy: "M11 9h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-7a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2zM15 9V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h3",

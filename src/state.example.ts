@@ -39,7 +39,6 @@ export const examples: Snapshot[] = [
       "theme": "dark",
       "style": "tone",
       "sameServer": true,
-      "useFishstrap": true,
       "playersOpen": false,
       "selected": [1, 2],
       "lastPlace": 1818,
@@ -50,7 +49,6 @@ export const examples: Snapshot[] = [
       "ramLimit": 150
     },
     "autostart": true,
-    "fishstrapInstalled": true,
     "windowsTransparency": true,
     "lock": "held",
     "running": [
@@ -142,8 +140,7 @@ export const examples: Snapshot[] = [
     "settings": {
       "theme": "system",
       "style": "tone",
-      "sameServer": true,
-      "useFishstrap": true,
+      "sameServer": false,
       "playersOpen": true,
       "selected": [],
       "lastPlace": null,
@@ -154,7 +151,6 @@ export const examples: Snapshot[] = [
       "ramLimit": 150
     },
     "autostart": false,
-    "fishstrapInstalled": false,
     "windowsTransparency": false,
     "lock": "busy",
     "running": []
@@ -165,8 +161,7 @@ export const examples: Snapshot[] = [
     "settings": {
       "theme": "light",
       "style": "plain",
-      "sameServer": false,
-      "useFishstrap": false,
+      "sameServer": true,
       "playersOpen": true,
       "selected": [],
       "lastPlace": null,
@@ -177,7 +172,6 @@ export const examples: Snapshot[] = [
       "ramLimit": 150
     },
     "autostart": false,
-    "fishstrapInstalled": false,
     "windowsTransparency": false,
     "lock": "busy",
     "running": []

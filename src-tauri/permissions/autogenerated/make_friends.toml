@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-make-friends"
+description = "Enables the make_friends command without any pre-configured scope."
+commands.allow = ["make_friends"]
+
+[[permission]]
+identifier = "deny-make-friends"
+description = "Denies the make_friends command without any pre-configured scope."
+commands.deny = ["make_friends"]

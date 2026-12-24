@@ -80,7 +80,6 @@ pub struct Settings {
     pub theme: Theme,
     pub style: Style,
     pub same_server: bool,
-    pub use_fishstrap: bool,
     pub players_open: bool,
     /// User ids of the accounts ticked for the next start.
     pub selected: Vec<u64>,
@@ -146,8 +145,7 @@ impl Default for Settings {
         Settings {
             theme: Theme::default(),
             style: Style::default(),
-            same_server: true,
-            use_fishstrap: true,
+            same_server: false,
             players_open: true,
             selected: Vec::new(),
             last_place: None,

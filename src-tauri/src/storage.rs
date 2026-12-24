@@ -323,8 +323,7 @@ mod tests {
                 saved.settings = Settings {
                     theme: Theme::Light,
                     style: Style::Plain,
-                    same_server: false,
-                    use_fishstrap: false,
+                    same_server: true,
                     players_open: false,
                     selected: vec![1],
                     last_place: Some(10),
@@ -377,8 +376,7 @@ mod tests {
             Settings {
                 theme: Theme::System,
                 style: Style::Tone,
-                same_server: true,
-                use_fishstrap: true,
+                same_server: false,
                 players_open: true,
                 selected: vec![],
                 last_place: None,
@@ -407,7 +405,7 @@ mod tests {
         assert_eq!(saved.settings.theme, Theme::Dark);
         assert!(!saved.settings.players_open);
         assert_eq!(saved.settings.style, Style::Tone);
-        assert!(saved.settings.same_server);
+        assert!(!saved.settings.same_server);
         assert_eq!(saved.settings.windows, Windows::HideAll);
         assert_eq!(saved.settings.transparency, 0);
         assert!(!saved.settings.rejoin);

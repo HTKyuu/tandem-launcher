@@ -1,5 +1,6 @@
 //! The short sentences the person reads.
 
+use crate::friends::FriendNotice;
 use crate::link::PlaceError;
 use crate::login::LoginError;
 use crate::model::Saved;
@@ -62,6 +63,31 @@ pub fn of_play(notice: Notice, name: &str) -> String {
             PlayError::TimedOut => format!("Roblox didn't open for {name}."),
             PlayError::Other => ROBLOX_FAILED.into(),
         },
+    }
+}
+
+pub fn of_friends(notice: FriendNotice, name: &str) -> String {
+    match notice {
+        FriendNotice::Limited(_, seconds) => {
+            let wait = if seconds < 120 {
+                format!("{seconds}s")
+            } else {
+                format!("{} min", seconds.div_ceil(60))
+            };
+            format!("Roblox is slowing {name} down. Retrying in {wait}.")
+        }
+        FriendNotice::GaveUp(_) => {
+            format!("Roblox still gets too many requests from {name}. Try again later.")
+        }
+        FriendNotice::LoginExpired(_) => format!("{name} has to log in again."),
+        FriendNotice::HumanCheck(_) => {
+            format!("Roblox wants a human check for {name} on roblox.com.")
+        }
+        FriendNotice::NoConnection => NO_CONNECTION.into(),
+        FriendNotice::Finished(count) => format!("All {count} accounts are friends."),
+        FriendNotice::Incomplete(failed, all) => {
+            format!("{failed} of {all} friendships didn't work.")
+        }
     }
 }
 

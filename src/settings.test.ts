@@ -62,7 +62,6 @@ beforeEach(async () => {
       theme: "system",
       style: "tone",
       sameServer: true,
-      useFishstrap: true,
       playersOpen: true,
       selected: [],
       lastPlace: null,
@@ -73,7 +72,6 @@ beforeEach(async () => {
       ramLimit: 150,
     },
     autostart: false,
-    fishstrapInstalled: true,
     windowsTransparency: true,
     lock: "held",
     running: [],
@@ -130,10 +128,6 @@ function mounted(change: Change = {}) {
         .click(),
     onOff,
     isOn: (name: string) => onOff(name).getAttribute("aria-checked") === "true",
-    lineOf: (name: string) =>
-      document.getElementById(onOff(name).getAttribute("aria-describedby")!)!.textContent,
-    lineBelow: (name: string) =>
-      document.getElementById(group(name).getAttribute("aria-describedby")!)!.textContent,
     thumb: all("[role=slider]")[0],
     ram: all("[role=slider]")[1],
     /** What stands below the slider, null if nothing does. */
@@ -151,6 +145,8 @@ function mounted(change: Change = {}) {
   };
 }
 
+/** Only what is in the open category can be clicked and focused. */
+const openCategory = (name: string) => document.getElementById(`tab-settings-${name.toLowerCase()}`)!.click();
 const press = (key: string) =>
   document.activeElement!.dispatchEvent(
     new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }),
@@ -161,7 +157,6 @@ const mouse = (element: HTMLElement, detail = 1) => {
   element.dispatchEvent(new MouseEvent("click", { bubbles: true, detail }));
 };
 
-const FISHSTRAP = "Start Roblox through Fishstrap";
 
 test("style is called Graphite in dark and Silver in light", () => {
   const { labels, checked, choose } = mounted({ settings: { theme: "dark" } });
@@ -193,8 +188,34 @@ test("theme and style change at once", () => {
   expect(chosen).toMatchObject({ theme: "dark", style: "plain" });
 });
 
+test("one category is shown at a time, and the arrow keys go through them", () => {
+  const { element } = mounted();
+  const tabs = [...element.querySelectorAll<HTMLElement>("[role=tab]")];
+  expect(tabs.map((tab) => tab.textContent)).toEqual(["General", "Look", "Roblox", "Performance", "Accounts"]);
+  const shown = () => {
+    const panels = [...element.querySelectorAll<HTMLElement>("[role=tabpanel]")].filter((panel) => !panel.hidden);
+    expect(panels).toHaveLength(1);
+    const open = tabs.filter((tab) => tab.getAttribute("aria-selected") === "true");
+    expect(open.map((tab) => tab.getAttribute("aria-controls"))).toEqual([panels[0].id]);
+    return open[0].textContent;
+  };
+  expect(shown()).toBe("General");
+  tabs[2].click();
+  expect(shown()).toBe("Roblox");
+  tabs[2].focus();
+  press("ArrowRight");
+  expect(shown()).toBe("Performance");
+  press("End");
+  press("ArrowRight");
+  expect(shown()).toBe("General");
+  press("ArrowLeft");
+  expect(shown()).toBe("Accounts");
+  expect(document.activeElement).toBe(tabs[4]);
+});
+
 test("the arrow keys choose, and only the chosen one is reached with Tab", () => {
   const { options, checked } = mounted();
+  openCategory("Look");
   const stops = () => options("Theme").map((option) => option.tabIndex);
   expect(stops()).toEqual([0, -1, -1]);
   options("Theme")[0].focus();
@@ -218,26 +239,6 @@ test("the whole row switches, and only once", () => {
   expect(chosen.sameServer).toBe(false);
   mouse(document.getElementById(onOff("Same server").getAttribute("aria-labelledby")!)!);
   expect(chosen.sameServer).toBe(true);
-});
-
-test("Fishstrap switch is off and disabled when not installed", async () => {
-  const { onOff, isOn, lineOf, send } = mounted({ fishstrapInstalled: false });
-  expect(isOn(FISHSTRAP)).toBe(false);
-  expect(onOff(FISHSTRAP).getAttribute("aria-disabled")).toBe("true");
-  expect(lineOf(FISHSTRAP)).toBe("Fishstrap isn't installed.");
-  // The saved choice stays, also when something else is changed.
-  onOff(FISHSTRAP).click();
-  await settled();
-  expect(api.saveSettings).not.toHaveBeenCalled();
-  onOff("Same server").click();
-  await settled();
-  expect(vi.mocked(api.saveSettings).mock.lastCall![0]).toMatchObject({ useFishstrap: true });
-  send({ fishstrapInstalled: true });
-  expect(isOn(FISHSTRAP)).toBe(true);
-  expect(onOff(FISHSTRAP).getAttribute("aria-disabled")).toBe("false");
-  expect(lineOf(FISHSTRAP)).toBe("Keeps your Fishstrap settings, but hidden accounts need more memory");
-  onOff(FISHSTRAP).click();
-  expect(chosen.useFishstrap).toBe(false);
 });
 
 test("Start with Windows shows what Rust reports", async () => {
@@ -312,6 +313,7 @@ test("Log in again is only where it is needed, and opens the login window once",
   let closed = () => {};
   vi.mocked(api.addAccount).mockReturnValue(new Promise((done) => (closed = done)));
   const { button, element, send, rows } = mounted({ accounts: [account(1, { needsLogin: true }), account(2)] });
+  openCategory("Accounts");
   expect(button(1, "Log in again")).toBeUndefined();
   const login = button(0, "Log in again");
   login.focus();
@@ -331,6 +333,7 @@ test("Log in again is only where it is needed, and opens the login window once",
 
 test("Sign out asks once, with the focus on Cancel", async () => {
   const { button, questions, rows, send } = mounted();
+  openCategory("Accounts");
   expect(questions()).toEqual([]);
   button(1, "Sign out").click();
   expect(questions()).toEqual(["Sign out Tester2 and take it off the list?"]);
@@ -348,6 +351,7 @@ test("Sign out asks once, with the focus on Cancel", async () => {
 test("nothing is hidden while it has the focus", () => {
   // A browser takes the focus from it then, and that would close the question.
   const { button, element, send } = mounted({ accounts: [account(1, { needsLogin: true })] });
+  openCategory("Accounts");
   const left: boolean[] = [];
   element.addEventListener("focusout", ({ target }) => {
     left.push((target as HTMLElement).closest("[hidden]") !== null);
@@ -362,6 +366,7 @@ test("nothing is hidden while it has the focus", () => {
 
 test("Cancel and Escape close the question and go back to Sign out", () => {
   const { button, questions } = mounted();
+  openCategory("Accounts");
   for (const cancel of [() => button(0, "Cancel").click(), () => press("Escape")]) {
     button(0, "Sign out").click();
     cancel();
@@ -373,6 +378,7 @@ test("Cancel and Escape close the question and go back to Sign out", () => {
 
 test("leaving the row closes the question, but not leaving the window", () => {
   const { button, questions, outside, rows } = mounted();
+  openCategory("Accounts");
   button(0, "Sign out").click();
   button(0, "Sign out").focus();
   rows()[0].focus();
@@ -390,6 +396,7 @@ test("leaving the row closes the question, but not leaving the window", () => {
 
 test("only one question is open at a time", () => {
   const { button, questions } = mounted();
+  openCategory("Accounts");
   button(0, "Sign out").click();
   button(2, "Sign out").click();
   expect(questions()).toEqual(["Sign out Tester3 and take it off the list?"]);
@@ -398,6 +405,7 @@ test("only one question is open at a time", () => {
 
 test("a double-click neither removes nor asks again", () => {
   const { button, questions } = mounted();
+  openCategory("Accounts");
   mouse(button(0, "Sign out"));
   mouse(button(0, "Cancel"), 2);
   expect(questions()).toHaveLength(1);
@@ -409,6 +417,7 @@ test("a double-click neither removes nor asks again", () => {
 
 test("a double-click on the Sign out in the question doesn't open the login window", () => {
   const { button } = mounted({ accounts: [account(1, { needsLogin: true })] });
+  openCategory("Accounts");
   mouse(button(0, "Sign out"));
   mouse(button(0, "Sign out"));
   expect(api.removeAccount).toHaveBeenCalledOnce();
@@ -421,6 +430,7 @@ test("a double-click on the Sign out in the question doesn't open the login wind
 
 test("a held Enter neither opens nor closes the question again", () => {
   const { button } = mounted();
+  openCategory("Accounts");
   /** Whether the browser would click. */
   const clicks = (repeat: boolean) =>
     document.activeElement!.dispatchEvent(
@@ -437,6 +447,7 @@ test("a held Enter neither opens nor closes the question again", () => {
 
 test("a state from Rust keeps the question, the focus and the rows", () => {
   const { button, questions, rows, send, options } = mounted();
+  openCategory("Accounts");
   button(1, "Sign out").click();
   const before = rows();
   send({ accounts: [account(1), account(2, { displayName: "Renamed" }), account(3), account(4)], autostart: true });
@@ -454,6 +465,7 @@ test("a state from Rust keeps the question, the focus and the rows", () => {
 
 test("if the last account goes, the focus goes to Add account", () => {
   const { button, send, element } = mounted({ accounts: [account(1)] });
+  openCategory("Accounts");
   button(0, "Sign out").click();
   send({ accounts: [] });
   expect(document.activeElement).toBe(element.querySelector(".add"));
@@ -462,6 +474,7 @@ test("if the last account goes, the focus goes to Add account", () => {
 
 test("a held Enter that removed the last account doesn't open the login window", () => {
   const { button, send, element } = mounted({ accounts: [account(1)] });
+  openCategory("Accounts");
   button(0, "Sign out").click();
   button(0, "Sign out").click();
   send({ accounts: [] });
@@ -475,7 +488,7 @@ test("a held Enter that removed the last account doesn't open the login window",
   expect(clicks({ key: "Tab", repeat: true })).toBe(true);
 });
 
-const BLUR = "Turn on transparency effects in Windows to blur what's behind.";
+const BLUR = "Transparency effects are off in Windows";
 
 /** A key on the slider. */
 async function slide(thumb: HTMLElement, key: string, type: "keydown" | "keyup" = "keydown") {
@@ -495,6 +508,7 @@ test("the slider shows the transparency", () => {
 
 test("the page follows every step, and only the last one is saved", async () => {
   const { thumb } = mounted({ settings: { transparency: 40 } });
+  openCategory("Look");
   thumb.focus();
   for (let i = 0; i < 30; i++) await slide(thumb, "ArrowRight");
   expect(chosen.transparency).toBe(70);
@@ -506,6 +520,7 @@ test("the page follows every step, and only the last one is saved", async () => 
 
 test("Rust hears at once when the window has to change, and then when it is let go", async () => {
   const { thumb } = mounted();
+  openCategory("Look");
   thumb.focus();
   await slide(thumb, "ArrowRight");
   expect(saved()).toEqual([1]);
@@ -521,6 +536,7 @@ test("Rust hears at once when the window has to change, and then when it is let 
 
 test("back and forth at the end, Rust hears of it at most ten times a second", async () => {
   const { thumb } = mounted();
+  openCategory("Look");
   thumb.focus();
   for (let i = 0; i < 40; i++) {
     await slide(thumb, i % 2 ? "ArrowLeft" : "ArrowRight");
@@ -536,6 +552,7 @@ test("back and forth at the end, Rust hears of it at most ten times a second", a
 
 test("a save that fails doesn't move a slider that is still held", async () => {
   const { thumb } = mounted();
+  openCategory("Look");
   // Rust answers with the old settings.
   vi.mocked(api.saveSettings).mockImplementation(async () => state.settings);
   thumb.focus();
@@ -564,7 +581,7 @@ test("without Windows' transparency effects, a line says how to get the blur", (
   const { note, send } = mounted({ windowsTransparency: false });
   expect(note()).toBeNull();
   send({ settings: { transparency: 1 } });
-  expect(note()).toBe(`${BLUR}Open Windows settings`);
+  expect(note()).toBe(`${BLUR}Open settings`);
   send({ settings: { transparency: 99 } });
   expect(note()).not.toBeNull();
   // There is no blur anyway.
@@ -587,6 +604,7 @@ test("screen readers are told that line only while it is there", () => {
 
 test("its button opens Windows' settings, and leaves the focus at the slider when it goes", () => {
   const { element, thumb, send } = mounted({ windowsTransparency: false, settings: { transparency: 30 } });
+  openCategory("Look");
   const button = element.querySelector<HTMLElement>(".note button")!;
   button.focus();
   button.click();
@@ -597,10 +615,9 @@ test("its button opens Windows' settings, and leaves the focus at the slider whe
 });
 
 test("Roblox windows can be hidden, all but the main one or none", () => {
-  const { labels, checked, choose, lineBelow } = mounted();
+  const { labels, checked, choose } = mounted();
   expect(labels("Roblox windows")).toEqual(["Hide all", "Only first shown", "Show all"]);
   expect(checked("Roblox windows")).toEqual(["Hide all"]);
-  expect(lineBelow("Roblox windows")).toBe("What you see of accounts you start next");
   choose("Roblox windows", "Only first shown");
   expect(chosen.windows).toBe("onlyMain");
   choose("Roblox windows", "Show all");
@@ -609,10 +626,9 @@ test("Roblox windows can be hidden, all but the main one or none", () => {
 });
 
 test("the FPS cap is 15, 30 or 60", () => {
-  const { labels, checked, choose, lineBelow } = mounted();
+  const { labels, checked, choose } = mounted();
   expect(labels("FPS cap")).toEqual(["15", "30", "60"]);
   expect(checked("FPS cap")).toEqual(["15"]);
-  expect(lineBelow("FPS cap")).toBe("For accounts that start hidden");
   choose("FPS cap", "60");
   expect(chosen.fpsCap).toBe(60);
   expect(checked("FPS cap")).toEqual(["60"]);
@@ -620,6 +636,7 @@ test("the FPS cap is 15, 30 or 60", () => {
 
 test("the RAM limit goes from 100 to 500 MB and off", async () => {
   const { ram, send } = mounted();
+  openCategory("Performance");
   expect(document.getElementById(ram.getAttribute("aria-labelledby")!)!.textContent).toBe("RAM limit");
   expect(ram.getAttribute("aria-valuetext")).toBe("150 MB");
   ram.focus();
@@ -634,10 +651,9 @@ test("the RAM limit goes from 100 to 500 MB and off", async () => {
 });
 
 test("rejoining after an idle kick is off until it is switched on", () => {
-  const { onOff, isOn, lineOf } = mounted();
+  const { onOff, isOn } = mounted();
   const REJOIN = "Rejoin after an idle kick";
   expect(isOn(REJOIN)).toBe(false);
-  expect(lineOf(REJOIN)).toBe("Joins the same game again, but only after a kick for idling");
   onOff(REJOIN).click();
   expect(chosen.rejoin).toBe(true);
   expect(isOn(REJOIN)).toBe(true);

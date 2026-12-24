@@ -44,7 +44,6 @@ const CHECK_EVERY: Duration = Duration::from_millis(100);
 const START_WAITS: Waits = Waits {
     every: Duration::from_millis(250),
     alive: Duration::from_secs(2),
-    // Fishstrap may update Roblox first.
     limit: Duration::from_secs(120),
 };
 
@@ -52,14 +51,6 @@ const START_WAITS: Waits = Waits {
 pub enum StartError {
     NotInstalled,
     TimedOut,
-}
-
-/// The new client a link led to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Opened {
-    pub pid: u32,
-    /// Roblox itself was started, not Fishstrap.
-    pub directly: bool,
 }
 
 struct Waits {
@@ -108,22 +99,21 @@ pub(crate) fn list(name: &str) -> Option<Vec<u32>> {
     }
 }
 
-/// Opens the link and returns the new Roblox client.
+/// Opens the link and returns the process id of the new Roblox client.
 ///
 /// Start one at a time: two at once could both get the same process id.
-pub async fn start(link: &Secret, use_fishstrap: bool) -> Result<Opened, StartError> {
+pub async fn start(link: &Secret) -> Result<u32, StartError> {
     let local = env::var_os("LOCALAPPDATA").ok_or(StartError::NotInstalled)?;
     let link = link.clone();
     let open = async move {
         let spawning = spawn_blocking(move || {
-            commands(Path::new(&local), &link, use_fishstrap)
-                .iter_mut()
-                .find_map(|command| command.spawn().ok().map(|_| is_roblox(command)))
+            let mut command = command(Path::new(&local), &link)?;
+            command.spawn().ok().map(|_| ())
         });
         spawning.await.ok().flatten()
     };
-    let (pid, directly) = new_after(|| list(ROBLOX), open).await?;
-    Ok(Opened { pid, directly })
+    let (pid, ()) = new_after(|| list(ROBLOX), open).await?;
+    Ok(pid)
 }
 
 /// The new process there is after `open`, and what that gave. Every process
@@ -156,39 +146,17 @@ async fn first_list(
     }
 }
 
-/// The folder of the Roblox that `start` opens directly. None if it goes through
-/// Fishstrap, which looks after the files in there itself.
-pub fn version_folder(local: &Path, use_fishstrap: bool) -> Option<PathBuf> {
-    // Only to see which program it would be.
-    let commands = commands(local, &Secret::new(String::new()), use_fishstrap);
-    let first = commands.first().filter(|command| is_roblox(command))?;
-    Some(Path::new(first.get_program()).parent()?.to_path_buf())
+/// The folder of the Roblox that `start` opens.
+pub fn version_folder(local: &Path) -> Option<PathBuf> {
+    Some(newest_roblox(local)?.parent()?.to_path_buf())
 }
 
-fn is_roblox(command: &Command) -> bool {
-    Path::new(command.get_program()).ends_with(ROBLOX)
-}
-
-/// The installed ways to open the link, the chosen one first. They contain the
-/// link, so never print them.
-fn commands(local: &Path, link: &Secret, use_fishstrap: bool) -> Vec<Command> {
-    let fishstrap = Some(local.join("Fishstrap/Fishstrap.exe"))
-        .filter(|program| program.is_file())
-        .map(|program| {
-            let mut command = quiet(program);
-            command.arg("-player");
-            command
-        });
-    let directly = newest_roblox(&local.join("Roblox/Versions")).map(quiet);
-
-    let mut commands: Vec<Command> = [fishstrap, directly].into_iter().flatten().collect();
-    if !use_fishstrap {
-        commands.reverse();
-    }
-    for command in &mut commands {
-        command.arg(link.expose());
-    }
-    commands
+/// Opens the link with Roblox's own program, if it is installed. It contains the
+/// link, so never print it.
+fn command(local: &Path, link: &Secret) -> Option<Command> {
+    let mut command = quiet(newest_roblox(local)?);
+    command.arg(link.expose());
+    Some(command)
 }
 
 /// A program that doesn't get the streams of the terminal this one runs in.
@@ -201,8 +169,8 @@ fn quiet(program: PathBuf) -> Command {
     command
 }
 
-fn newest_roblox(versions: &Path) -> Option<PathBuf> {
-    fs::read_dir(versions)
+fn newest_roblox(local: &Path) -> Option<PathBuf> {
+    fs::read_dir(local.join("Roblox/Versions"))
         .ok()?
         .flatten()
         .map(|version| version.path().join(ROBLOX))
@@ -781,50 +749,26 @@ mod tests {
         path
     }
 
-    /// The program and arguments of each command.
-    fn ways(local: &Path, use_fishstrap: bool) -> Vec<(PathBuf, Vec<String>)> {
-        commands(local, &Secret::new("roblox-player:1+a&b"), use_fishstrap)
-            .iter()
-            .map(|command| {
-                let program = Path::new(command.get_program());
-                assert_eq!(is_roblox(command), !program.ends_with("Fishstrap.exe"));
-                let args = command.get_args().map(|arg| arg.to_str().unwrap().into());
-                (command.get_program().into(), args.collect())
-            })
-            .collect()
-    }
-
     #[test]
-    fn opens_the_link_the_chosen_way_first() {
+    fn opens_the_link_with_the_newest_roblox() {
         let dir = tempfile::tempdir().unwrap();
         let local = dir.path();
-        assert_eq!(ways(local, true), []);
-
+        let link = Secret::new("roblox-player:1+a&b");
+        // Other launchers have their own copy.
         let day = Duration::from_secs(24 * 60 * 60);
-        install(
-            local,
-            "Roblox/Versions/version-c/RobloxPlayerBeta.exe",
-            day * 2,
-        );
-        install(
-            local,
-            "Roblox/Versions/version-a/RobloxStudioBeta.exe",
-            day / 2,
-        );
-        let newest = install(local, "Roblox/Versions/version-b/RobloxPlayerBeta.exe", day);
-        let link = "roblox-player:1+a&b".to_string();
-        let directly = (newest, vec![link.clone()]);
-        assert_eq!(ways(local, true), std::slice::from_ref(&directly));
+        install(local, "Fishstrap/Fishstrap.exe", day);
+        assert!(command(local, &link).is_none());
+        assert_eq!(version_folder(local), None);
 
-        let fishstrap = install(local, "Fishstrap/Fishstrap.exe", day);
-        let with_fishstrap = (fishstrap, vec!["-player".to_string(), link]);
-        assert_eq!(
-            ways(local, true),
-            [with_fishstrap.clone(), directly.clone()]
-        );
-        assert_eq!(ways(local, false), [directly, with_fishstrap.clone()]);
+        let versions = "Roblox/Versions";
+        install(local, &format!("{versions}/version-c/{ROBLOX}"), day * 2);
+        let studio = format!("{versions}/version-a/RobloxStudioBeta.exe");
+        install(local, &studio, day / 2);
+        let newest = install(local, &format!("{versions}/version-b/{ROBLOX}"), day);
 
-        fs::remove_dir_all(local.join("Roblox")).unwrap();
-        assert_eq!(ways(local, false), [with_fishstrap]);
+        let command = command(local, &link).unwrap();
+        assert_eq!(command.get_program(), newest);
+        assert_eq!(command.get_args().collect::<Vec<_>>(), [link.expose()]);
+        assert_eq!(version_folder(local).as_deref(), newest.parent());
     }
 }
