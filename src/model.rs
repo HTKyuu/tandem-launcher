@@ -1,0 +1,179 @@
+//! The data the launcher keeps. Everything but `Secret` is saved to disk as it is,
+//! with names in camelCase, as all versions have done it.
+
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// A Roblox session cookie. It works like a password, so it can't be printed or
+/// serialized and only `expose` gives the text.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Secret {
+        Secret(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("***")
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Account {
+    pub user_id: u64,
+    pub name: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub needs_login: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Game {
+    pub place_id: u64,
+    pub universe_id: u64,
+    pub name: String,
+    pub icon_url: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Theme {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Style {
+    Plain,
+    /// Graphite in the dark theme, Silver in the light one.
+    #[default]
+    Tone,
+}
+
+/// Which Roblox windows accounts get that are started from now on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Windows {
+    #[default]
+    HideAll,
+    /// Only the main account's one, which is the first in `Saved::accounts`.
+    OnlyMain,
+    ShowAll,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    pub theme: Theme,
+    pub style: Style,
+    pub same_server: bool,
+    pub players_open: bool,
+    /// User ids of the accounts ticked for the next start.
+    pub selected: Vec<u64>,
+    pub last_place: Option<u64>,
+    pub windows: Windows,
+    /// Of the launcher's own window, in percent.
+    #[serde(deserialize_with = "percent")]
+    pub transparency: u8,
+    /// Whether accounts start with the lowest graphics Roblox allows.
+    pub potato_graphics: bool,
+    /// Whether an account joins again after an idle kick or a lost connection.
+    pub rejoin: bool,
+    /// Of accounts that start hidden.
+    pub fps_cap: FpsCap,
+    /// How many MB of RAM each hidden account may have. None is no limit.
+    #[serde(deserialize_with = "ram_limit")]
+    pub ram_limit: Option<u16>,
+    /// Whether names are hidden, up to the first letter.
+    pub streamer_mode: bool,
+    /// Whether the logs can be seen.
+    pub developer_mode: bool,
+}
+
+/// Frames per second.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "f64", into = "u32")]
+pub enum FpsCap {
+    #[default]
+    Fps15,
+    Fps30,
+    Fps60,
+}
+
+impl From<FpsCap> for u32 {
+    fn from(cap: FpsCap) -> u32 {
+        match cap {
+            FpsCap::Fps15 => 15,
+            FpsCap::Fps30 => 30,
+            FpsCap::Fps60 => 60,
+        }
+    }
+}
+
+/// Takes the nearest one: an error would discard the whole file.
+impl From<f64> for FpsCap {
+    fn from(fps: f64) -> FpsCap {
+        match fps {
+            ..22.5 => FpsCap::Fps15,
+            22.5..45.0 => FpsCap::Fps30,
+            _ => FpsCap::Fps60,
+        }
+    }
+}
+
+/// The nearest possible one, for the same reason.
+fn ram_limit<'de, D: Deserializer<'de>>(from: D) -> Result<Option<u16>, D::Error> {
+    let limit = Option::<f64>::deserialize(from)?;
+    Ok(limit.map(|mb| mb.clamp(100.0, 500.0).round() as u16))
+}
+
+/// Takes the nearest percentage: an error would discard the whole file.
+fn percent<'de, D: Deserializer<'de>>(from: D) -> Result<u8, D::Error> {
+    let number = f64::deserialize(from)?;
+    Ok(number.clamp(0.0, 100.0).round() as u8)
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            theme: Theme::default(),
+            style: Style::default(),
+            same_server: false,
+            players_open: true,
+            selected: Vec::new(),
+            last_place: None,
+            windows: Windows::default(),
+            transparency: 0,
+            potato_graphics: false,
+            rejoin: false,
+            fps_cap: FpsCap::default(),
+            ram_limit: Some(150),
+            streamer_mode: false,
+            developer_mode: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Saved {
+    /// In the person's order. The first one is the main account.
+    pub accounts: Vec<Account>,
+    pub games: Vec<Game>,
+    pub settings: Settings,
+    /// The person knows that the app goes on in the tray.
+    pub told_of_tray: bool,
+}

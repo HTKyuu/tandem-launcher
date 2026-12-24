@@ -1,0 +1,281 @@
+//! Accounts that become friends with each other.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+use gpui::{Context, Div, Role, Window, div, prelude::*, px};
+
+use super::dock::text_button;
+use super::draw::moved;
+use super::face::Shape;
+use super::parts::{MEDIUM, Pressed, digits, name, plain_button, press};
+use super::stay::Stay;
+use super::{Root, Tab, full_name, heading, nothing, tip};
+use crate::friends::{Friending, Problem, Progress};
+use crate::model::Account;
+
+#[derive(Default)]
+pub struct Friends {
+    rows: Stay<Account>,
+    selected: HashSet<u64>,
+    progress: HashMap<u64, Progress>,
+    is_running: bool,
+    /// Start was pressed and there is no answer yet.
+    is_asking: bool,
+}
+
+/// What to say about an account that is made friends with others.
+fn line(progress: &Progress, is_running: bool) -> String {
+    let (friends, others) = (progress.friends, progress.others);
+    match (progress.problem, progress.wait_ms) {
+        (Some(Problem::LoginExpired), _) => "Has to log in again".to_owned(),
+        (Some(Problem::HumanCheck), _) => "Needs a human check".to_owned(),
+        (Some(Problem::Limited), _) => "Too many requests".to_owned(),
+        (None, Some(ms)) => format!("Retrying in {}s", ms.div_ceil(1000).max(1)),
+        (None, None) if friends == others => format!("Friends with all {others}"),
+        (None, None) if is_running => format!("{friends} of {others}"),
+        (None, None) => format!("Friends with {friends} of {others}"),
+    }
+}
+
+impl Root {
+    pub fn take_friends(&mut self) {
+        let accounts = self.store.accounts().to_vec();
+        let can = |id: &u64| {
+            accounts
+                .iter()
+                .any(|one| one.user_id == *id && !one.needs_login)
+        };
+        self.friends.selected.retain(can);
+        let at_once = self.tab != Tab::Friends;
+        let rows = accounts.into_iter().map(|one| (one.user_id, one));
+        self.friends
+            .rows
+            .show(rows.collect(), Instant::now(), at_once);
+    }
+
+    pub fn ask_friends(&mut self, cx: &mut Context<Root>) {
+        let Friending { running, accounts } = self.backend.friending();
+        self.friends.is_running = running;
+        let progress = accounts.into_iter().map(|one| (one.user_id, one));
+        self.friends.progress = progress.collect();
+        cx.notify();
+    }
+
+    /// The accounts that are selected here, in their order.
+    fn befriended(&self) -> Vec<u64> {
+        let accounts = self.store.accounts().iter().map(|one| one.user_id);
+        accounts
+            .filter(|id| self.friends.selected.contains(id))
+            .collect()
+    }
+
+    fn make_friends(&mut self, cx: &mut Context<Root>) {
+        if self.friends.is_asking {
+            return;
+        }
+        if self.friends.is_running {
+            self.backend.stop_friends();
+            return self.ask_friends(cx);
+        }
+        self.friends.is_asking = true;
+        let answer = self.backend.make_friends(self.befriended());
+        cx.spawn(async move |root, cx| {
+            // If it doesn't work, a notice says why.
+            let _ = answer.await;
+            let _ = root.update(cx, |root, cx| {
+                root.friends.is_asking = false;
+                root.ask_friends(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn draw_friends(&mut self, window: &mut Window, cx: &mut Context<Root>) -> Div {
+        let c = self.look.page;
+        let accounts = self.store.accounts();
+        let has_accounts = !accounts.is_empty();
+        let can: HashSet<u64> = accounts
+            .iter()
+            .filter(|one| !one.needs_login)
+            .map(|one| one.user_id)
+            .collect();
+        let (count, is_running) = (self.friends.selected.len(), self.friends.is_running);
+        let is_all = count == can.len();
+        let can_go = !self.friends.is_asking && (is_running || count >= 2);
+
+        let mut rows = std::mem::take(&mut self.friends.rows);
+        rows.sweep(self.motion.now);
+        let mut drawn = Vec::new();
+        for row in rows.all() {
+            let shown = row.shown(&mut self.motion);
+            let content = self.draw_friend(&row.item, window, cx);
+            drawn.push(
+                moved(content)
+                    .opacity(shown.opacity)
+                    .by(0., shown.down)
+                    .scale(shown.scale)
+                    .inert(row.is_leaving()),
+            );
+        }
+        self.friends.rows = rows;
+        // As many next to each other as fit, each at least 190 wide.
+        let room = f32::from(window.viewport_size().width) - 156. - 30.;
+        let columns = ((room + 6.) / 196.).floor().max(1.) as u16;
+
+        div()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .min_h(px(30.))
+                    .gap(px(4.))
+                    .child(heading("Friends"))
+                    .child(
+                        digits(div())
+                            .flex_1()
+                            .ml(px(8.))
+                            .text_color(c.mute)
+                            .when(count > 0, |text| text.child(format!("{count} selected"))),
+                    )
+                    .when(!can.is_empty(), |head| {
+                        let text = if is_all { "Select none" } else { "Select all" };
+                        head.child(text_button("befriend-all", &c, text).on_press(cx.listener(
+                            move |root, _, _, cx| {
+                                root.friends.selected = match is_all {
+                                    true => HashSet::new(),
+                                    false => can.clone(),
+                                };
+                                cx.notify();
+                            },
+                        )))
+                    })
+                    .when(has_accounts, |head| {
+                        let text = if is_running { "Stop" } else { "Make friends" };
+                        head.child(
+                            plain_button("befriend", &c, text)
+                                .round(8.)
+                                .h(px(30.))
+                                .min_w(px(104.))
+                                .px(px(12.))
+                                .rounded(px(8.))
+                                .off(!can_go)
+                                .when(!can_go, |button| button.text_color(c.mute))
+                                .on_press(cx.listener(|root, pressed: &Pressed, _, cx| {
+                                    // The second click of a double-click would stop
+                                    // it again.
+                                    if pressed.count <= 1 {
+                                        root.make_friends(cx);
+                                    }
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .grid()
+                    .grid_cols(columns)
+                    .gap(px(6.))
+                    .mt(px(8.))
+                    .children(drawn),
+            )
+            .when(!has_accounts, |page| {
+                page.child(nothing("No accounts to befriend", None, &c))
+            })
+    }
+
+    fn draw_friend(
+        &mut self,
+        account: &Account,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) -> Div {
+        let c = self.look.page;
+        let id = account.user_id;
+        let needs_login = account.needs_login;
+        let is_on = self.friends.selected.contains(&id);
+        let text = match needs_login {
+            true => Some("Log in again".to_owned()),
+            false => {
+                let progress = self.friends.progress.get(&id);
+                progress.map(|progress| line(progress, self.friends.is_running))
+            }
+        };
+        let ground = if is_on { c.picture_on } else { c.picture };
+        let face = self.face(account, Shape::face(28., &c).on(ground), window, cx);
+        let hover = c.hover;
+        let mute = if is_on { c.fg } else { c.mute };
+        let button = press(("friend", id), &c)
+            .round(9.)
+            .ring_inside()
+            .off(needs_login && self.login_is_open)
+            .role(Role::Button)
+            .aria_label(account.display_name.clone())
+            .when(!needs_login, |button| button.aria_selected(is_on))
+            .tooltip(tip(full_name(account)))
+            .w_full()
+            .h(px(40.))
+            .gap(px(9.))
+            .pl(px(8.))
+            .pr(px(5.))
+            .rounded(px(9.))
+            .bg(if is_on { c.sel } else { c.soft })
+            .shadow(if is_on { c.rim_on() } else { c.rim() })
+            .when(!is_on, |button| button.hover(move |style| style.bg(hover)))
+            .on_press(cx.listener(move |root, _, _, cx| {
+                if root.store.account(id).needs_login {
+                    return root.open_login(cx);
+                }
+                if !root.friends.selected.remove(&id) {
+                    root.friends.selected.insert(id);
+                }
+                cx.notify();
+            }))
+            .child(moved(face).glow(None))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(mute)
+                    .child(
+                        name(account.display_name.clone())
+                            .font_weight(MEDIUM)
+                            .line_height(px(17.)),
+                    )
+                    .children(text.map(|text| {
+                        digits(name(text))
+                            .text_size(px(12.))
+                            .line_height(px(15.))
+                            .when(needs_login, |line| line.underline())
+                    })),
+            );
+        div().min_w_0().child(button)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_says_the_problem_before_the_progress() {
+        let progress = |friends, wait_ms, problem| Progress {
+            user_id: 1,
+            friends,
+            others: 3,
+            wait_ms,
+            problem,
+        };
+        let limited = progress(1, Some(900), Some(Problem::Limited));
+        assert_eq!(line(&limited, true), "Too many requests");
+        assert_eq!(
+            line(&progress(1, Some(14_200), None), true),
+            "Retrying in 15s"
+        );
+        assert_eq!(line(&progress(1, Some(0), None), true), "Retrying in 1s");
+        assert_eq!(line(&progress(1, None, None), true), "1 of 3");
+        assert_eq!(line(&progress(1, None, None), false), "Friends with 1 of 3");
+        assert_eq!(line(&progress(3, None, None), true), "Friends with all 3");
+    }
+}

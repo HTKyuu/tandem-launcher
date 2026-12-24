@@ -57,7 +57,7 @@ Everything is saved only on this PC, in `%APPDATA%\com.tandemlauncher.app`:
 - `roblox-is-muted`: empty, and only there while hidden accounts are muted. If the PC is switched off meanwhile, the next start sees that Roblox needs its sound back.
 - `roblox-files-changed`: only there while accounts with an FPS cap run, with what Roblox's two files had before.
 
-If one of them is damaged, it is kept as a copy with `.bad` in its name. The launcher's window keeps its browser files in `%LOCALAPPDATA%\com.tandemlauncher.app`.
+If one of them is damaged, it is kept as a copy with `.bad` in its name. Versions before 0.7 also kept browser files in `%LOCALAPPDATA%\com.tandemlauncher.app`. The installer deletes those.
 
 The window for logging in uses a temporary folder in `%TEMP%\tandem-launcher-login`. It holds the Roblox login while you log in. It is deleted after the login, or at the launcher's next start if that didn't work. If you remove the launcher before that, the folder stays, and you can delete it yourself.
 
@@ -65,16 +65,16 @@ Logins are only ever sent to Roblox. **Sign out**, the door next to an account a
 
 ## Build it
 
-You need [Node.js](https://nodejs.org) 24 (24.15 or newer), [Rust](https://rustup.rs) and the C++ build tools of Visual Studio.
+You need [Rust](https://rustup.rs), the C++ build tools of Visual Studio with the Windows SDK, and [NSIS](https://nsis.sourceforge.io) for the installer.
 
 ```
-npm ci
-npm run tauri build
+cargo build --release
+makensis installer\tandem.nsi
 ```
 
-The installer is then in `src-tauri/target/release/bundle/nsis`. It installs for your Windows user only and needs no administrator rights. The first build downloads NSIS, which makes the installer.
+The program and the installer are then in `target/release`. It installs for your Windows user only and needs no administrator rights.
 
-To work on it, use `npm run tauri dev`. The tests run with `npm test` and, in `src-tauri`, `cargo test`. After changing dependencies, `npm run licenses` writes `THIRD-PARTY.md` again.
+The tests run with `cargo test`. `cargo run --features demo --example demo -- "home=usual"` opens the window with made-up accounts, without Roblox and without your data. `src/demo.rs` says what else it can show. After changing dependencies, `node scripts/third-party.mjs` writes `THIRD-PARTY.md` again; that needs [Node.js](https://nodejs.org).
 
 ## Not made by Roblox
 
@@ -92,4 +92,4 @@ The parts by others keep their own licenses. They are all in [THIRD-PARTY.md](TH
 
 ## Made with
 
-The app uses [Onest](https://github.com/simpals/onest), licensed under the SIL Open Font License 1.1. The license is in `src/fonts/LICENSE.txt`. Dropdowns, menus and the slider behave as they should thanks to [Zag](https://zagjs.com), under the MIT license.
+The app uses [Onest](https://github.com/simpals/onest), licensed under the SIL Open Font License 1.1. The license is in `assets/fonts/LICENSE.txt`. The window is drawn with [GPUI](https://github.com/zed-industries/gpui), under the Apache License 2.0. `vendor/gpui` is a copy of it with small changes, for animations it can't do by itself.

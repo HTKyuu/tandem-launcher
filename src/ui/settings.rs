@@ -1,0 +1,364 @@
+//! The settings: one page, with a line only between its parts.
+
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui::{Context, Div, Window, div, prelude::*, px};
+
+use super::dock::small_button;
+use super::parts::{BOLD, MEDIUM, Pressed, Scale, Slide, Slider, choice, on_off};
+use super::store::Change;
+use super::{Listener, Root};
+use crate::model::{FpsCap, Settings, Style, Theme, Windows};
+use crate::shell::glass::{self, Behind};
+
+/// The state with the new autostart comes within this time after the answer.
+const REPORTED: Duration = Duration::from_millis(500);
+/// So often the backend hears of a slider that moves, at most.
+const TELL: Duration = Duration::from_millis(100);
+/// Below what does nothing for accounts that are shown.
+const HIDDEN_ONLY: &str = "Hidden only";
+/// The step after the last limit.
+const NO_LIMIT: i32 = 550;
+
+#[derive(Default)]
+pub struct Page {
+    /// What the person chose, until the backend reports what became of it.
+    wants_autostart: Option<bool>,
+    switching: usize,
+    last_told: Option<Instant>,
+}
+
+fn limit(mb: i32) -> Option<u16> {
+    (mb != NO_LIMIT).then_some(mb as u16)
+}
+
+impl Root {
+    pub fn take_settings(&mut self) {
+        // One from before the switch says nothing about it.
+        if self.settings.switching == 0 {
+            self.settings.wants_autostart = None;
+        }
+    }
+
+    fn switch_autostart(&mut self, on: bool, cx: &mut Context<Root>) {
+        self.settings.wants_autostart = Some(on);
+        self.settings.switching += 1;
+        let done = self.backend.set_autostart(on);
+        cx.spawn(async move |root, cx| {
+            // An error means that the app is ending.
+            let _ = done.await;
+            let is_last = root.update(cx, |root, _| {
+                root.settings.switching -= 1;
+                root.settings.switching == 0
+            });
+            if !is_last.unwrap_or(false) {
+                return;
+            }
+            // The state may have been here already, then none comes after it.
+            cx.background_executor().timer(REPORTED).await;
+            let _ = root.update(cx, |root, cx| {
+                root.take_settings();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The window follows every step at once. What is saved writes a file, so the
+    /// backend only hears of it now and then.
+    fn slide_transparency(&mut self, slide: &Slide, window: &mut Window, cx: &mut Context<Root>) {
+        match slide {
+            Slide::To(percent) => {
+                self.store.try_out(Change::Transparency(*percent as u8));
+                let long_ago = |told: Instant| told.elapsed() > TELL;
+                let state = self.store.state();
+                let saved = state.map_or(0, |state| state.settings.transparency);
+                let kind = |percent| Behind::at(percent, true);
+                if kind(saved) != kind(*percent as u8)
+                    && self.settings.last_told.is_none_or(long_ago)
+                {
+                    self.settings.last_told = Some(Instant::now());
+                    self.change(Change::Transparency(*percent as u8), window, cx);
+                    // Still only on trial: if this can't be saved, the knob stays
+                    // where it is.
+                    self.store.try_out(Change::Transparency(*percent as u8));
+                }
+            }
+            Slide::Done => {
+                let percent = self.store.settings().transparency;
+                self.change(Change::Transparency(percent), window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn slide_ram(&mut self, slide: &Slide, window: &mut Window, cx: &mut Context<Root>) {
+        match slide {
+            Slide::To(mb) => self.store.try_out(Change::RamLimit(limit(*mb))),
+            Slide::Done => {
+                let limit = self.store.settings().ram_limit;
+                self.change(Change::RamLimit(limit), window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn draw_settings(&mut self, _: &mut Window, cx: &mut Context<Root>) -> Div {
+        let now = self.store.settings().clone();
+        let autostart = self.store.state().is_some_and(|state| state.autostart);
+        let autostart = self.settings.wants_autostart.unwrap_or(autostart);
+        let c = self.look.page;
+
+        // One of a few, by its place.
+        let pick = |id,
+                    name: &'static str,
+                    line,
+                    texts: Vec<&'static str>,
+                    at,
+                    change: fn(usize) -> Change,
+                    cx: &mut Context<Root>| {
+            let choose = cx.listener(move |root, at: &usize, window, cx| {
+                root.change(change(*at), window, cx);
+            });
+            self.row(name, line)
+                .child(choice(id, name, &c, texts, at, choose))
+        };
+        let theme = pick(
+            "theme",
+            "Theme",
+            None,
+            vec!["System default", "Dark", "Light"],
+            match now.theme {
+                Theme::System => 0,
+                Theme::Dark => 1,
+                Theme::Light => 2,
+            },
+            |at| Change::Theme([Theme::System, Theme::Dark, Theme::Light][at]),
+            cx,
+        );
+        let tone = if self.look.light {
+            "Silver"
+        } else {
+            "Graphite"
+        };
+        let style = pick(
+            "style",
+            "Style",
+            None,
+            vec!["Plain", tone],
+            match now.style {
+                Style::Plain => 0,
+                Style::Tone => 1,
+            },
+            |at| Change::Style([Style::Plain, Style::Tone][at]),
+            cx,
+        );
+        let windows = pick(
+            "windows",
+            "Roblox windows",
+            None,
+            vec!["Hide all", "Only first shown", "Show all"],
+            match now.windows {
+                Windows::HideAll => 0,
+                Windows::OnlyMain => 1,
+                Windows::ShowAll => 2,
+            },
+            |at| Change::Windows([Windows::HideAll, Windows::OnlyMain, Windows::ShowAll][at]),
+            cx,
+        );
+        let fps = pick(
+            "fps",
+            "FPS cap",
+            Some(HIDDEN_ONLY),
+            vec!["15", "30", "60"],
+            match now.fps_cap {
+                FpsCap::Fps15 => 0,
+                FpsCap::Fps30 => 1,
+                FpsCap::Fps60 => 2,
+            },
+            |at| Change::FpsCap([FpsCap::Fps15, FpsCap::Fps30, FpsCap::Fps60][at]),
+            cx,
+        );
+
+        let start = cx.listener(|root, on: &bool, _, cx| root.switch_autostart(*on, cx));
+        let start = self.row("Start with Windows", None).child(on_off(
+            "autostart",
+            "Start with Windows",
+            &c,
+            autostart,
+            start,
+        ));
+        let switch = |id,
+                      name: &'static str,
+                      line,
+                      is_on,
+                      change: fn(bool) -> Change,
+                      cx: &mut Context<Root>| {
+            let choose = cx.listener(move |root, on: &bool, window, cx| {
+                root.change(change(*on), window, cx);
+            });
+            self.row(name, line)
+                .child(on_off(id, name, &c, is_on, choose))
+        };
+        let same_server = switch(
+            "same-server",
+            "Same server",
+            Some("For accounts started together"),
+            now.same_server,
+            Change::SameServer,
+            cx,
+        );
+        let streamer = switch(
+            "streamer",
+            "Streamer mode",
+            Some("Hides names"),
+            now.streamer_mode,
+            Change::StreamerMode,
+            cx,
+        );
+        let developer = switch(
+            "developer",
+            "Developer mode",
+            Some("Shows logs"),
+            now.developer_mode,
+            Change::DeveloperMode,
+            cx,
+        );
+        let rejoin = switch(
+            "rejoin",
+            "Auto rejoin",
+            None,
+            now.rejoin,
+            Change::Rejoin,
+            cx,
+        );
+        let potato = switch(
+            "potato",
+            "Potato graphics",
+            Some("Lowest quality"),
+            now.potato_graphics,
+            Change::PotatoGraphics,
+            cx,
+        );
+        let transparency = self.transparency_row(&now, cx);
+        let ram = self.ram_row(&now, cx);
+
+        div()
+            .child(part(
+                "General",
+                true,
+                vec![start, same_server, streamer, developer],
+                &c,
+            ))
+            .child(part("Look", false, vec![theme, style, transparency], &c))
+            .child(part("Roblox", false, vec![windows, rejoin], &c))
+            .child(part("Performance", false, vec![potato, fps, ram], &c))
+    }
+
+    /// The name of a setting and maybe a line below it.
+    fn row(&self, name: &'static str, line: Option<&'static str>) -> Div {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(12.))
+            .min_h(px(42.))
+            .py(px(4.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().font_weight(MEDIUM).child(name))
+                    .children(line.map(|line| div().text_color(self.look.page.mute).child(line))),
+            )
+    }
+
+    fn transparency_row(&self, now: &Settings, cx: &mut Context<Root>) -> Div {
+        let c = self.look.page;
+        let slide: Listener<Slide> = Rc::new(cx.listener(Root::slide_transparency));
+        let slider = Slider {
+            id: "transparency",
+            label: "Transparency".into(),
+            colors: c,
+            value: now.transparency.into(),
+            text: format!("{} %", now.transparency).into(),
+            scale: Scale {
+                least: 0,
+                most: 100,
+                step: 1,
+                page: 10,
+            },
+            slide,
+        };
+        let is_blurred = Behind::at(now.transparency, true) == Behind::Glass;
+        let allowed = self
+            .store
+            .state()
+            .is_none_or(|state| state.windows_transparency);
+        self.row("Transparency", None)
+            .child(slider)
+            .when(is_blurred && !allowed, |row| {
+                row.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(c.mute)
+                                .child("Transparency effects are off in Windows"),
+                        )
+                        .child(
+                            small_button("open-settings", &c, "Open settings")
+                                .on_press(|_: &Pressed, _, _| glass::open_transparency_settings()),
+                        ),
+                )
+            })
+    }
+
+    fn ram_row(&self, now: &Settings, cx: &mut Context<Root>) -> Div {
+        let slide: Listener<Slide> = Rc::new(cx.listener(Root::slide_ram));
+        let text = match now.ram_limit {
+            Some(mb) => format!("{mb} MB"),
+            None => "Off".to_owned(),
+        };
+        self.row("RAM limit", Some(HIDDEN_ONLY)).child(Slider {
+            id: "ram",
+            label: "RAM limit".into(),
+            colors: self.look.page,
+            value: now.ram_limit.map_or(NO_LIMIT, i32::from),
+            text: text.into(),
+            scale: Scale {
+                least: 100,
+                most: NO_LIMIT,
+                step: 50,
+                page: 100,
+            },
+            slide,
+        })
+    }
+}
+
+/// Settings that belong together, below their name.
+fn part(name: &'static str, is_first: bool, rows: Vec<Div>, c: &super::theme::Colors) -> Div {
+    div()
+        .when(!is_first, |part| {
+            part.mt(px(14.))
+                .pt(px(14.))
+                .border_t_1()
+                .border_color(c.line)
+        })
+        .child(
+            div()
+                .mb(px(4.))
+                .text_size(px(16.))
+                .font_weight(BOLD)
+                .child(name),
+        )
+        .children(rows)
+}

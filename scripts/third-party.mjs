@@ -1,11 +1,11 @@
 // Writes THIRD-PARTY.md: whose code is inside the app and under which licenses.
-// Run it with `npm run licenses` after the dependencies have changed.
+// Run it with `node scripts/third-party.mjs` after the dependencies have changed.
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 const run = (program, ...args) =>
-  execFileSync(program, args, { cwd: "src-tauri", encoding: "utf8", maxBuffer: 1e9 });
+  execFileSync(program, args, { encoding: "utf8", maxBuffer: 1e9 });
 const TARGET = "x86_64-pc-windows-msvc";
 const OWN = "tandem-launcher";
 
@@ -19,14 +19,22 @@ function texts(folder) {
 }
 
 /** The texts of parts that come without one. */
-function missingTexts(all) {
+function missingTexts() {
   const own = (file) => readFileSync(`scripts/licenses/${file}`, "utf8").trim();
-  const from = (name) => all.find((part) => part.name === name)?.texts ?? [];
   return {
-    // From the same repository.
-    "alloc-stdlib": from("alloc-no-stdlib"),
-    // The MPL-2.0 is the same for everyone.
-    selectors: from("cssparser"),
+    ...Object.fromEntries(
+      ["accesskit", "accesskit_consumer", "accesskit_windows"].map((name) => [
+        name,
+        [own("accesskit.txt"), own("accesskit-chromium.txt")],
+      ]),
+    ),
+    lyon_geom: [own("lyon.txt")],
+    lyon_path: [own("lyon.txt")],
+    svg_fmt: [own("lyon.txt")],
+    profiling: [own("profiling.txt")],
+    "profiling-procmacros": [own("profiling.txt")],
+    seahash: [own("seahash.txt")],
+    taffy: [own("taffy.txt")],
     "webview2-com": [own("webview2-rs.txt")],
     "webview2-com-macros": [own("webview2-rs.txt")],
     // Also has Microsoft's own code in it.
@@ -50,18 +58,7 @@ function crates() {
     }));
 }
 
-function packages() {
-  const lock = JSON.parse(readFileSync("package-lock.json", "utf8"));
-  return Object.entries(lock.packages)
-    .filter(([path, p]) => path && !p.dev && existsSync(path))
-    .map(([path, p]) => {
-      const name = path.slice(path.lastIndexOf("node_modules/") + "node_modules/".length);
-      const url = `https://www.npmjs.com/package/${name}/v/${p.version}`;
-      return { name, version: p.version, license: p.license, url, texts: texts(path) };
-    });
-}
-
-const parts = [...crates(), ...packages()];
+const parts = crates();
 const rust = join(run("rustc", "--print", "sysroot").trim(), "share/doc/rust/licenses/Apache-2.0.txt");
 parts.push({
   name: "Rust standard library",
@@ -75,10 +72,10 @@ parts.push({
   version: "font",
   license: "OFL-1.1",
   url: "https://github.com/simpals/onest",
-  texts: texts("src/fonts"),
+  texts: texts("assets/fonts"),
 });
 
-const others = missingTexts(parts);
+const others = missingTexts();
 for (const part of parts) {
   if (part.texts.length === 0) part.texts = others[part.name] ?? [];
 }
@@ -103,7 +100,7 @@ writeFileSync(
   "THIRD-PARTY.md",
   `# Parts by others
 
-Tandem Launcher contains the parts below. They belong to their authors and stay under their own licenses, not under the one in \`LICENSE.md\`. They are used unchanged, and each link leads to the source code, also for those under the MPL-2.0. This file is made by \`npm run licenses\`.
+Tandem Launcher contains the parts below. They belong to their authors and stay under their own licenses, not under the one in \`LICENSE.md\`. They are used unchanged, except for GPUI: the app has a changed copy of it, which is in \`vendor/gpui\` of the app's source code, with a note at each change. Each link leads to the source code. This file is made by \`scripts/third-party.mjs\`.
 
 ${parts.map(row).join("\n")}
 

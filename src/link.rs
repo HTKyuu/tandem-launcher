@@ -1,0 +1,302 @@
+//! What to start: the place a person typed in, and the `roblox-player` link
+//! that starts Roblox there.
+
+use url::Url;
+
+use crate::model::Secret;
+
+/// Where Roblox should go. Without a place it just opens.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Target {
+    pub place_id: Option<u64>,
+    /// One server of the place, as read from a log file.
+    pub game_id: Option<String>,
+    /// It starts hidden, so it should need little of the computer.
+    pub light: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaceError {
+    PrivateServer,
+    NotAPlace,
+}
+
+/// Roblox's ids are far smaller. Other programs, also Roblox's own page, only have
+/// numbers up to here exactly.
+const LARGEST_PLACE_ID: u64 = (1 << 53) - 1;
+
+/// The place id in what a person typed: nothing, the id itself or a link to the
+/// game's page.
+pub fn parse_place(text: &str) -> Result<Option<u64>, PlaceError> {
+    let text = text.trim();
+    if text.is_empty() {
+        Ok(None)
+    } else if text.bytes().all(|b| b.is_ascii_digit()) {
+        place_id(text).map(Some)
+    } else {
+        place_in_link(text).map(Some)
+    }
+}
+
+pub(crate) fn place_id(digits: &str) -> Result<u64, PlaceError> {
+    // `parse` alone would also take a plus sign.
+    digits
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| digits.parse().ok())
+        .flatten()
+        .filter(|id| (1..=LARGEST_PLACE_ID).contains(id))
+        .ok_or(PlaceError::NotAPlace)
+}
+
+fn place_in_link(text: &str) -> Result<u64, PlaceError> {
+    let lower = text.to_ascii_lowercase();
+    let link = if lower.starts_with("https://") || lower.starts_with("http://") {
+        Url::parse(text)
+    } else {
+        Url::parse(&format!("https://{text}"))
+    };
+    let link = link.ok().filter(is_roblox).ok_or(PlaceError::NotAPlace)?;
+
+    let mut path: Vec<&str> = link.path_segments().into_iter().flatten().collect();
+    if path.first().is_some_and(|first| is_language(first)) {
+        path.remove(0);
+    }
+    let shares_a_server = matches!(path[..], ["share"] | ["share", ""])
+        && link
+            .query_pairs()
+            .any(|(key, value)| key == "type" && value.eq_ignore_ascii_case("server"));
+    let has_a_code = link
+        .query_pairs()
+        .any(|(key, value)| key == "privateServerLinkCode" && !value.is_empty());
+    if shares_a_server || has_a_code {
+        return Err(PlaceError::PrivateServer);
+    }
+    match path[..] {
+        ["games", id, ..] => place_id(id),
+        _ => Err(PlaceError::NotAPlace),
+    }
+}
+
+fn is_roblox(link: &Url) -> bool {
+    link.port().is_none()
+        && link.username().is_empty()
+        && link.password().is_none()
+        && link
+            .host_str()
+            .is_some_and(|host| host == "roblox.com" || host.ends_with(".roblox.com"))
+}
+
+/// A part like `de` or `pt-br`.
+fn is_language(part: &str) -> bool {
+    part.split('-')
+        .all(|half| half.len() == 2 && half.bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
+/// The link that starts Roblox with a ticket. It is a secret like the ticket.
+pub fn launch_link(ticket: &Secret, target: &Target, tracker: u64, now_ms: u64) -> Secret {
+    let ticket = ticket.expose();
+    let (mode, place_launcher) = match target.place_id {
+        None => ("app", String::new()),
+        Some(place_id) => {
+            let game_id = target.game_id.as_deref().filter(|id| is_game_id(id));
+            let address = place_launcher(place_id, game_id, tracker);
+            ("play", format!("+placelauncherurl:{}", encode(&address)))
+        }
+    };
+    Secret::new(format!(
+        "roblox-player:1+launchmode:{mode}+gameinfo:{ticket}+launchtime:{now_ms}\
+         {place_launcher}+browsertrackerid:{tracker}\
+         +robloxLocale:en_us+gameLocale:en_us+channel:+LaunchExp:InApp"
+    ))
+}
+
+/// The address Roblox asks for the server to join.
+fn place_launcher(place_id: u64, game_id: Option<&str>, tracker: u64) -> String {
+    let (request, game) = match game_id {
+        None => ("RequestGame", String::new()),
+        Some(id) => ("RequestGameJob", format!("&gameId={id}")),
+    };
+    format!(
+        "https://assetgame.roblox.com/game/PlaceLauncher.ashx?request={request}\
+         &browserTrackerId={tracker}&placeId={place_id}{game}&isPlayTogetherGame=false"
+    )
+}
+
+/// Whether it is 8-4-4-4-12 hex digits. It comes from a log file, so nothing
+/// else may get into a link.
+pub(crate) fn is_game_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(index, b)| match index {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// Percent-encodes all but letters, digits, `-`, `_` and `.`, so that nothing
+/// in it can be taken for a part of the link around it.
+fn encode(text: &str) -> String {
+    let mut encoded = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GAME_ID: &str = "0a1b2c3d-4e5f-6789-ABCD-ef0123456789";
+
+    fn link(place_id: Option<u64>, game_id: Option<&str>) -> String {
+        let target = Target {
+            place_id,
+            game_id: game_id.map(str::to_string),
+            light: false,
+        };
+        launch_link(&Secret::new("T"), &target, 7, 9)
+            .expose()
+            .to_string()
+    }
+
+    /// The link into a game, with its already encoded PlaceLauncher address.
+    fn play(place_launcher: &str) -> String {
+        format!(
+            "roblox-player:1+launchmode:play+gameinfo:T+launchtime:9\
+             +placelauncherurl:{place_launcher}+browsertrackerid:7\
+             +robloxLocale:en_us+gameLocale:en_us+channel:+LaunchExp:InApp"
+        )
+    }
+
+    #[test]
+    fn a_place_is_nothing_an_id_or_a_game_link() {
+        assert_eq!(parse_place(""), Ok(None));
+        assert_eq!(parse_place("   "), Ok(None));
+        assert_eq!(parse_place("  4820173365 "), Ok(Some(4820173365)));
+        // The largest one.
+        let largest = 9007199254740991;
+        assert_eq!(parse_place("9007199254740991"), Ok(Some(largest)));
+        for (link, id) in [
+            ("https://www.roblox.com/games/1818/Crossroads", 1818),
+            ("https://www.roblox.com/de/games/1818", 1818),
+            ("https://www.roblox.com/pt-br/games/1818/x", 1818),
+            ("  https://www.roblox.com/games/1818/x?a=b#c  ", 1818),
+            ("http://www.roblox.com/games/1818", 1818),
+            ("www.roblox.com/games/1818/x", 1818),
+            ("roblox.com/games/1818", 1818),
+            ("HTTPS://WWW.ROBLOX.COM/games/1818", 1818),
+            ("https://web.roblox.com:443/games/1818/", 1818),
+            (
+                "https://www.roblox.com/games/1818?privateServerLinkCode=",
+                1818,
+            ),
+        ] {
+            assert_eq!(parse_place(link), Ok(Some(id)), "{link}");
+        }
+    }
+
+    #[test]
+    fn private_server_links_are_told_apart() {
+        for link in [
+            "https://www.roblox.com/games/1818/x?privateServerLinkCode=9",
+            "roblox.com/games/1818?a=b&privateServerLinkCode=9",
+            "https://www.roblox.com/share?code=abc&type=Server",
+            "https://www.roblox.com/share?type=server&code=abc",
+            "www.roblox.com/share/?code=abc&type=SERVER",
+        ] {
+            assert_eq!(parse_place(link), Err(PlaceError::PrivateServer), "{link}");
+        }
+    }
+
+    #[test]
+    fn anything_else_is_not_a_place() {
+        for bad in [
+            "hello",
+            "0",
+            "-5",
+            "+5",
+            "12 34",
+            "99999999999999999999999",
+            "18446744073709551615",
+            "18446744073709551616",
+            "9007199254740992",
+            "https://www.roblox.com/games/9007199254740992",
+            "https://evil.example/games/1818",
+            "https://evilroblox.com/games/1818",
+            "https://roblox.com.evil.example/games/1818",
+            "https://www.roblox.com@evil.example/games/1818",
+            "https://user@www.roblox.com/games/1818",
+            "https://:pw@www.roblox.com/games/1818",
+            "https://www.roblox.com:8443/games/1818",
+            "ftp://www.roblox.com/games/1818",
+            "roblox-player:1",
+            "https://www.roblox.com/",
+            "https://www.roblox.com/games/",
+            "https://www.roblox.com/games/0",
+            "https://www.roblox.com/games/+5",
+            "https://www.roblox.com/games/abc",
+            "https://www.roblox.com/users/1818",
+            "https://www.roblox.com/users/games/1818",
+            "https://www.roblox.com/share?code=abc&type=ExperienceInvite",
+            "https://evil.example/share?code=abc&type=Server",
+            "https://evil.example/games/1?privateServerLinkCode=9",
+        ] {
+            assert_eq!(parse_place(bad), Err(PlaceError::NotAPlace), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_place_starts_the_game() {
+        let expected = play(
+            "https%3A%2F%2Fassetgame.roblox.com%2Fgame%2FPlaceLauncher.ashx%3F\
+             request%3DRequestGame%26browserTrackerId%3D7%26placeId%3D1818%26\
+             isPlayTogetherGame%3Dfalse",
+        );
+
+        assert_eq!(link(Some(1818), None), expected);
+    }
+
+    #[test]
+    fn a_game_id_joins_that_server() {
+        let expected = play(&format!(
+            "https%3A%2F%2Fassetgame.roblox.com%2Fgame%2FPlaceLauncher.ashx%3F\
+             request%3DRequestGameJob%26browserTrackerId%3D7%26placeId%3D1818%26\
+             gameId%3D{GAME_ID}%26isPlayTogetherGame%3Dfalse"
+        ));
+
+        assert_eq!(link(Some(1818), Some(GAME_ID)), expected);
+    }
+
+    #[test]
+    fn without_a_place_only_the_app_opens() {
+        let expected = "roblox-player:1+launchmode:app+gameinfo:T+launchtime:9\
+                        +browsertrackerid:7+robloxLocale:en_us+gameLocale:en_us\
+                        +channel:+LaunchExp:InApp";
+
+        assert_eq!(link(None, None), expected);
+        assert_eq!(link(None, Some(GAME_ID)), expected);
+    }
+
+    #[test]
+    fn an_invalid_game_id_is_left_out() {
+        let without = link(Some(1818), None);
+        for bad in [
+            "",
+            "abc",
+            "0a1b2c3d-4e5f-6789-abcd-ef012345678",
+            "0a1b2c3d-4e5f-6789-abcd-ef01234567890",
+            "0a1b2c3d4-e5f-6789-abcd-ef0123456789",
+            "0a1b2c3d-4e5f-6789-abcd-ef012345678g",
+            "0a1b2c3d-4e5f-6789-abcd-ef012345678+",
+            "0a1b2c3d-4e5f-6789-abcd-ef01234567é",
+            "------------------------------------",
+        ] {
+            assert_eq!(link(Some(1818), Some(bad)), without, "{bad}");
+        }
+    }
+}
