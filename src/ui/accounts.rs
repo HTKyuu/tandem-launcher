@@ -285,7 +285,7 @@ impl Root {
                     cx.listener(|root, _: &Pressed, window, cx| root.open_all_accounts(window, cx)),
                 )
                 .child(icon(Icon::Friends).color(c.mute))
-                .child("Show all accounts")
+                .child(format!("Show all {}", accounts.len()))
         });
         let add = self
             .add_account_button("pop-add", &c, cx)

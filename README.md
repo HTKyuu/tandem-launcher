@@ -7,7 +7,7 @@ It doesn't change Roblox's program: no injected code, no pretended key presses. 
 ## Use it
 
 1. Close all Roblox windows, then start Tandem Launcher.
-2. Click the icon at the top right and choose **Add account**. **Show all accounts** opens a list of all of them, with a search. You log in on Roblox's own page. The launcher doesn't read your password, only the login that Roblox gives out afterwards.
+2. Click the icon at the top right and choose **Add account**. **Show all** opens a list of all of them, with a search. You log in on Roblox's own page. The launcher doesn't read your password, only the login that Roblox gives out afterwards.
 3. Choose accounts at the bottom, choose a saved game or paste a place ID or game link, and press **Play**.
 4. **Home** shows what is running. You can copy the place ID and game ID there. The **three dots** at an account show or hide its window, let it rejoin or restart, close it, and open **Details** with its processor, memory and graphics use.
 5. **Performance** shows what all accounts use together, and each of them in a table.
