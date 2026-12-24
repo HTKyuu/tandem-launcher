@@ -35,7 +35,7 @@ const SECOND_LOOK_AFTER: Duration = Duration::from_millis(250);
 /// How long after the last question everything is closed and forgotten.
 const CLOSE_AFTER: Duration = Duration::from_secs(10);
 
-const GPU_ENGINES: PCWSTR = w!(r"\GPU Engine(*engtype_3D)\Utilization Percentage");
+const GPU_ENGINES: PCWSTR = w!(r"\GPU Engine(*)\Utilization Percentage");
 const GPU_MEMORY: PCWSTR = w!(r"\GPU Process Memory(*)\Dedicated Usage");
 
 #[derive(Clone, Debug, PartialEq)]
@@ -314,6 +314,10 @@ struct GpuCounters {
 
 impl GpuCounters {
     fn open() -> Option<GpuCounters> {
+        GpuCounters::open_with(GPU_ENGINES)
+    }
+
+    fn open_with(engines: PCWSTR) -> Option<GpuCounters> {
         let mut query = PDH_HQUERY::default();
         // SAFETY: `query` outlives the call, and only the `Owned` closes it.
         let query = unsafe {
@@ -329,7 +333,7 @@ impl GpuCounters {
             let result = unsafe { PdhAddEnglishCounterW(*query, name, 0, &mut counter) };
             (result == 0).then_some(counter)
         };
-        let (engines, memory) = (add(GPU_ENGINES), add(GPU_MEMORY));
+        let (engines, memory) = (add(engines), add(GPU_MEMORY));
         Some(GpuCounters {
             query,
             engines,
@@ -630,6 +634,22 @@ mod tests {
         assert_eq!(pid_in("pid_4_luid_0x00000000_0x0000EC52_phys_0"), Some(4));
         assert_eq!(pid_in("_Total"), None);
         assert_eq!(pid_in("pid_"), None);
+    }
+
+    #[test]
+    fn every_part_of_a_graphics_card_counts() {
+        // Which part Roblox draws with depends on the graphics card and on how it
+        // draws. With Vulkan it may be another one than "3D".
+        let read = |name| {
+            let counters = GpuCounters::open_with(name).unwrap();
+            // Windows has nothing to tell before the second look.
+            counters.read();
+            thread::sleep(Duration::from_millis(100));
+            counters.read().engines.unwrap_or_default().len()
+        };
+        let only_3d = read(w!(r"\GPU Engine(*engtype_3D)\Utilization Percentage"));
+        // A computer without a graphics card has none.
+        assert!(only_3d == 0 || read(GPU_ENGINES) > 2 * only_3d);
     }
 
     #[test]
