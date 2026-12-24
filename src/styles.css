@@ -395,7 +395,7 @@ h2, h3 { font-size: 14px; font-weight: 600; }
 .seg button[aria-checked="true"] { anchor-name: --chosen; color: var(--fg); }
 /* The thumb is as big as in slider.ts and as in the switches. */
 .slider { flex: none; display: flex; align-items: center; }
-.slider .num { width: 46px; text-align: right; }
+.slider .num { width: 54px; text-align: right; }
 .control { width: 168px; height: 28px; cursor: pointer; }
 .track { top: 12px; height: 4px; border-radius: 2px; background: var(--edge); box-shadow: var(--line-glow); }
 .range { height: 100%; border-radius: 2px; background: var(--mute); }

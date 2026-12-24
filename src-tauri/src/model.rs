@@ -91,6 +91,48 @@ pub struct Settings {
     pub transparency: u8,
     /// Whether an account joins again after Roblox kicked it for idling.
     pub rejoin: bool,
+    /// Of accounts that start hidden.
+    pub fps_cap: FpsCap,
+    /// How many MB of RAM each hidden account may have. None is no limit.
+    #[serde(deserialize_with = "ram_limit")]
+    pub ram_limit: Option<u16>,
+}
+
+/// Frames per second.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "f64", into = "u32")]
+pub enum FpsCap {
+    #[default]
+    Fps15,
+    Fps30,
+    Fps60,
+}
+
+impl From<FpsCap> for u32 {
+    fn from(cap: FpsCap) -> u32 {
+        match cap {
+            FpsCap::Fps15 => 15,
+            FpsCap::Fps30 => 30,
+            FpsCap::Fps60 => 60,
+        }
+    }
+}
+
+/// Takes the nearest one: an error would discard the whole file.
+impl From<f64> for FpsCap {
+    fn from(fps: f64) -> FpsCap {
+        match fps {
+            ..22.5 => FpsCap::Fps15,
+            22.5..45.0 => FpsCap::Fps30,
+            _ => FpsCap::Fps60,
+        }
+    }
+}
+
+/// The nearest possible one, for the same reason.
+fn ram_limit<'de, D: Deserializer<'de>>(from: D) -> Result<Option<u16>, D::Error> {
+    let limit = Option::<f64>::deserialize(from)?;
+    Ok(limit.map(|mb| mb.clamp(100.0, 500.0).round() as u16))
 }
 
 /// Takes the nearest percentage: an error would discard the whole file.
@@ -112,6 +154,8 @@ impl Default for Settings {
             windows: Windows::default(),
             transparency: 0,
             rejoin: false,
+            fps_cap: FpsCap::default(),
+            ram_limit: Some(150),
         }
     }
 }

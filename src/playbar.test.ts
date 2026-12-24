@@ -69,6 +69,8 @@ beforeEach(async () => {
       windows: "hideAll",
       transparency: 0,
       rejoin: false,
+      fpsCap: 15,
+      ramLimit: 150,
     },
     autostart: false,
     fishstrapInstalled: true,

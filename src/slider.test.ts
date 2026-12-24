@@ -144,3 +144,29 @@ test("no element gets a style attribute that the security policy blocks", async 
 test("the thumb can be seen before the slider is in the page", () => {
   expect(slider("its-name", vi.fn(), vi.fn()).thumb.style.visibility).toBe("visible");
 });
+
+test("another scale has its own steps, ends and words", async () => {
+  const done = vi.fn();
+  const text = (value: number) => (value === 550 ? "Off" : `${value} MB`);
+  const scale = { min: 100, max: 550, step: 50, page: 100, text };
+  const one = slider("its-name", (value) => one.show(value), done, scale);
+  document.body.replaceChildren(one.element);
+  one.show(150);
+  one.thumb.focus();
+  await settled();
+  const after = async (key: string) => {
+    for (const type of ["keydown", "keyup"]) {
+      one.thumb.dispatchEvent(new KeyboardEvent(type, { key, bubbles: true, cancelable: true }));
+      await settled();
+    }
+    return one.element.textContent;
+  };
+  expect(one.element.textContent).toBe("150 MB");
+  expect(await after("ArrowRight")).toBe("200 MB");
+  expect(await after("PageUp")).toBe("300 MB");
+  expect(await after("Home")).toBe("100 MB");
+  expect(await after("ArrowLeft")).toBe("100 MB");
+  expect(await after("End")).toBe("Off");
+  expect(one.thumb.getAttribute("aria-valuetext")).toBe("Off");
+  expect(done.mock.calls).toEqual([[200], [300], [100], [550]]);
+});

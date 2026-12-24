@@ -1,6 +1,6 @@
 [package]
 name = "tandem-launcher"
-version = "0.3.0"
+version = "0.4.0"
 description = "Starts several Roblox accounts side by side"
 license = "PolyForm-Noncommercial-1.0.0"
 edition = "2024"
@@ -33,6 +33,7 @@ windows = { version = "0.101", features = [
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Memory",
   "Win32_System_Performance",
   "Win32_System_ProcessStatus",
   "Win32_System_Registry",

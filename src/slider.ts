@@ -5,17 +5,27 @@ import { put, run } from "./zag";
 /** As in styles.css. Zag would measure it, but only if it is in the page already. */
 const THUMB = { width: 16, height: 16 };
 
-const percent = (value: number) => `${value} %`;
+type Scale = {
+  min: number;
+  max: number;
+  step: number;
+  /** What the Page keys go. */
+  page: number;
+  text: (value: number) => string;
+};
 
-/** A slider from 0 to 100 %. `label` is the id of its name. Calls `change` with
+const PERCENT: Scale = { min: 0, max: 100, step: 1, page: 10, text: (value) => `${value} %` };
+
+/** `label` is the id of its name. Calls `change` with
  * every value while a person moves it, and `done` with the last one when the mouse
  * button or the key is let go. Only shows a value when `show` is called with it. */
 export function slider(
   label: string,
   change: (value: number) => void,
   done: (value: number) => void,
+  { min, max, step, page, text: inWords }: Scale = PERCENT,
 ) {
-  let value = 0;
+  let value = min;
   let hasMoved = false;
   let keyIsDown = false;
 
@@ -30,9 +40,12 @@ export function slider(
     zagSlider,
     {
       "aria-labelledby": [label],
+      min,
+      max,
+      step,
       value: [value],
       thumbSize: THUMB,
-      getAriaValueText: ({ value }) => percent(value),
+      getAriaValueText: ({ value }) => inWords(value),
       onValueChange: ({ value: [now] }) => {
         hasMoved = true;
         value = now;
@@ -48,11 +61,11 @@ export function slider(
 
   function onkeydown(event: KeyboardEvent): void {
     keyIsDown = true;
-    const step = { PageUp: 10, PageDown: -10 }[event.key];
-    if (step === undefined) return;
-    // Zag would round to the next ten.
+    const by = { PageUp: page, PageDown: -page }[event.key];
+    if (by === undefined) return;
+    // Zag would round to the next one.
     event.preventDefault();
-    zag.api().setThumbValue(0, value + step);
+    zag.api().setThumbValue(0, value + by);
   }
 
   function keyEnds(): void {
@@ -72,7 +85,7 @@ export function slider(
     put(track, api.getTrackProps());
     put(range, api.getRangeProps());
     put(thumb, api.getThumbProps({ index: 0 }));
-    text.textContent = percent(api.value[0]);
+    text.textContent = inWords(api.value[0]);
   }
 
   function show(now: number): void {

@@ -123,6 +123,7 @@ pub fn start(app: &AppHandle, lock: Lock) -> Result<(), Box<dyn Error>> {
         web.clone(),
         requests.clone(),
         folder.join("roblox-is-muted"),
+        folder.join("roblox-files-changed"),
     );
     let computer = ThisComputer {
         app: app.clone(),
@@ -176,7 +177,7 @@ pub fn start(app: &AppHandle, lock: Lock) -> Result<(), Box<dyn Error>> {
 /// The app ends, maybe because Windows shuts down. Then nobody has asked before.
 pub fn on_exit(app: &AppHandle) {
     if let Some(app) = app.try_state::<App>() {
-        app.starter.end_muting();
+        app.starter.end();
     }
 }
 

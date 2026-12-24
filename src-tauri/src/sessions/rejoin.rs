@@ -360,6 +360,7 @@ impl<S: Starter + 'static> Inner<S> {
                 to: Target {
                     place_id: running.place_id,
                     game_id: running.game_id.take().filter(|_| same_server),
+                    light: running.hidden,
                 },
                 handle: entry.handle,
             })

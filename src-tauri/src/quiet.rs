@@ -5,6 +5,10 @@
 //! a client.
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::System::Memory::{
+    QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MAX_ENABLE,
+    QUOTA_LIMITS_HARDWS_MIN_DISABLE, SetProcessWorkingSetSizeEx,
+};
 use windows::Win32::System::Threading::{
     IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
@@ -19,6 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::BOOL;
 
 use crate::processes::{Process, ROBLOX, list};
+
+/// What Windows would keep in RAM at least. Roblox always has more.
+const LEAST_RAM: usize = 1024 * 1024;
 
 /// How large a window is, in the pixels of all screens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +98,23 @@ impl Client {
         }
     }
 
+    /// It never has more than so many bytes in RAM from now on: Windows moves the
+    /// rest to the page file, and back when it is needed. None ends that. Showing
+    /// it does too.
+    pub fn limit_ram(&self, most: Option<u64>) {
+        let (most, limit) = match most {
+            Some(most) => (most as usize, QUOTA_LIMITS_HARDWS_MAX_ENABLE),
+            // Then the number means nothing, but there has to be one.
+            None => (2 * LEAST_RAM, QUOTA_LIMITS_HARDWS_MAX_DISABLE),
+        };
+        let flags = QUOTA_LIMITS_HARDWS_MIN_DISABLE | limit;
+        // Fails only if the client just ended.
+        // SAFETY: the handle is open and has the right to set quotas.
+        let _ = unsafe {
+            SetProcessWorkingSetSizeEx(self.0.handle(), LEAST_RAM, most.max(2 * LEAST_RAM), flags)
+        };
+    }
+
     /// Of the front one of its windows. Of a minimized one, also if `hide` hid it,
     /// the area it has once it is restored.
     pub fn window_area(&self) -> Option<WindowArea> {
@@ -99,14 +123,13 @@ impl Client {
 
     /// The windows that are visible or that `hide` hid.
     fn windows(&self) -> Vec<HWND> {
-        let mut windows = windows_of(self.0.pid);
-        windows.retain(|&window| is_visible(window) || is_hidden_by_us(window));
-        windows
+        windows_to_hide(&[self.0.pid])
     }
 
     fn full_power(&self) {
         self.set_priority(NORMAL_PRIORITY_CLASS);
         self.set_efficiency_mode(false);
+        self.limit_ram(None);
     }
 
     fn set_priority(&self, priority: PROCESS_CREATION_FLAGS) {
@@ -231,6 +254,14 @@ pub(crate) fn is_hidden_by_us(window: HWND) -> bool {
     !is_visible(window) && unsafe { IsIconic(window).as_bool() }
 }
 
+/// The windows of these processes that are visible or that `Client::hide` hid.
+pub(crate) fn windows_to_hide(pids: &[u32]) -> Vec<HWND> {
+    let windows = windows_of_all(pids).into_iter().map(|(_, window)| window);
+    windows
+        .filter(|&window| is_visible(window) || is_hidden_by_us(window))
+        .collect()
+}
+
 /// All windows of the process on the top level, the front one first.
 fn windows_of(pid: u32) -> Vec<HWND> {
     let windows = windows_of_all(&[pid]).into_iter();
@@ -272,6 +303,7 @@ unsafe extern "system" fn add_window(window: HWND, search: LPARAM) -> BOOL {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drawing::Drawing;
     use std::io::{BufRead, BufReader, Write};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
@@ -279,6 +311,7 @@ mod tests {
     use std::{env, fs, thread};
 
     use windows::Win32::Foundation::{LRESULT, POINT, WPARAM};
+    use windows::Win32::System::Memory::GetProcessWorkingSetSizeEx;
     use windows::Win32::System::Threading::{
         GetCurrentThreadId, GetPriorityClass, GetProcessInformation,
     };
@@ -414,6 +447,13 @@ mod tests {
             priority == IDLE_PRIORITY_CLASS.0,
             throttling.StateMask == PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         )
+    }
+
+    fn is_limited(client: &Client) -> bool {
+        let (mut least, mut most, mut flags) = (0, 0, 0);
+        unsafe { GetProcessWorkingSetSizeEx(client.0.handle(), &mut least, &mut most, &mut flags) }
+            .unwrap();
+        flags & QUOTA_LIMITS_HARDWS_MAX_ENABLE.0 != 0
     }
 
     /// Waits until `actual` gives `expected`.
@@ -731,6 +771,63 @@ mod tests {
 
         client.trim(BALLAST / 2);
         soon(|| client.in_ram().unwrap() < BALLAST / 2, true);
+    }
+
+    #[test]
+    fn a_limited_client_stays_below_it_until_it_is_shown() {
+        let helper = Helper::start("normal");
+        let client = helper.client();
+        client.hide();
+
+        client.limit_ram(Some(BALLAST / 2));
+
+        soon(|| client.in_ram().unwrap() <= BALLAST / 2, true);
+        assert!(is_limited(&client));
+
+        client.bring_back();
+        assert!(!is_limited(&client));
+    }
+
+    #[test]
+    fn a_minimized_window_changes_its_height_and_stays_minimized() {
+        let helper = Helper::start("normal");
+        let client = helper.client();
+        soon(|| helper.main(), SHOWN);
+        let height = || match client.window_area() {
+            Some(WindowArea::Exact(area)) => area.bottom - area.top,
+            other => panic!("{other:?}"),
+        };
+        let mut drawing = Drawing::default();
+        drawing.keep(&[helper.pid()]);
+        assert_eq!(height(), 80);
+
+        client.hide();
+        soon(|| helper.main(), HIDDEN);
+        drawing.keep(&[helper.pid()]);
+
+        soon(height, 81);
+        thread::sleep(SETTLED);
+        assert_eq!(helper.main(), HIDDEN);
+        drawing.keep(&[helper.pid()]);
+        thread::sleep(SETTLED);
+        assert_eq!(height(), 81);
+
+        client.bring_back();
+        soon(|| helper.main(), SHOWN);
+        assert_eq!(height(), 81);
+
+        // And on the taskbar.
+        drawing.keep(&[helper.pid()]);
+        minimize(&[helper.window(MAIN)]);
+        let on_the_taskbar = State {
+            visible: true,
+            ..HIDDEN
+        };
+        soon(|| helper.main(), on_the_taskbar);
+        drawing.keep(&[helper.pid()]);
+        soon(height, 80);
+        thread::sleep(SETTLED);
+        assert_eq!(helper.main(), on_the_taskbar);
     }
 
     #[test]

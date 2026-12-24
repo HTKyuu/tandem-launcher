@@ -11,6 +11,8 @@ pub struct Target {
     pub place_id: Option<u64>,
     /// One server of the place, as read from a log file.
     pub game_id: Option<String>,
+    /// It starts hidden, so it should need little of the computer.
+    pub light: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +157,7 @@ mod tests {
         let target = Target {
             place_id,
             game_id: game_id.map(str::to_string),
+            light: false,
         };
         launch_link(&Secret::new("T"), &target, 7, 9)
             .expose()

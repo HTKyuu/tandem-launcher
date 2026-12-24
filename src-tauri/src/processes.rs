@@ -156,6 +156,15 @@ async fn first_list(
     }
 }
 
+/// The folder of the Roblox that `start` opens directly. None if it goes through
+/// Fishstrap, which looks after the files in there itself.
+pub fn version_folder(local: &Path, use_fishstrap: bool) -> Option<PathBuf> {
+    // Only to see which program it would be.
+    let commands = commands(local, &Secret::new(String::new()), use_fishstrap);
+    let first = commands.first().filter(|command| is_roblox(command))?;
+    Some(Path::new(first.get_program()).parent()?.to_path_buf())
+}
+
 fn is_roblox(command: &Command) -> bool {
     Path::new(command.get_program()).ends_with(ROBLOX)
 }

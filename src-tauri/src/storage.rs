@@ -280,6 +280,7 @@ unsafe fn take(output: CRYPT_INTEGER_BLOB) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::FpsCap;
     use crate::model::{Account, Game, Saved, Secret, Settings, Style, Theme, Windows};
     use std::fs::{self, OpenOptions};
     use std::os::windows::fs::OpenOptionsExt;
@@ -330,6 +331,8 @@ mod tests {
                     windows: Windows::OnlyMain,
                     transparency: 30,
                     rejoin: true,
+                    fps_cap: FpsCap::Fps60,
+                    ram_limit: None,
                 };
             })
             .unwrap();
@@ -382,6 +385,8 @@ mod tests {
                 windows: Windows::HideAll,
                 transparency: 0,
                 rejoin: false,
+                fps_cap: FpsCap::Fps15,
+                ram_limit: Some(150),
             }
         );
     }
@@ -406,6 +411,8 @@ mod tests {
         assert_eq!(saved.settings.windows, Windows::HideAll);
         assert_eq!(saved.settings.transparency, 0);
         assert!(!saved.settings.rejoin);
+        assert_eq!(saved.settings.fps_cap, FpsCap::Fps15);
+        assert_eq!(saved.settings.ram_limit, Some(150));
 
         store.update(|_| {}).unwrap();
         let text = fs::read_to_string(dir.path().join("state.json")).unwrap();
@@ -432,6 +439,33 @@ mod tests {
             let settings: Settings = serde_json::from_str(&json).unwrap();
             assert_eq!(settings.transparency, read, "{written}");
         }
+    }
+
+    #[test]
+    fn the_limits_of_hidden_accounts_are_possible_ones_when_read() {
+        let read = |json: &str| serde_json::from_str::<Settings>(json).unwrap();
+        for (written, fps) in [
+            ("-1", 15),
+            ("15", 15),
+            ("30", 30),
+            ("59.9", 60),
+            ("240", 60),
+        ] {
+            let settings = read(&format!(r#"{{"fpsCap":{written}}}"#));
+            assert_eq!(u32::from(settings.fps_cap), fps, "{written}");
+        }
+        for (written, mb) in [
+            ("null", None),
+            ("0", Some(100)),
+            ("250", Some(250)),
+            ("1e300", Some(500)),
+        ] {
+            let settings = read(&format!(r#"{{"ramLimit":{written}}}"#));
+            assert_eq!(settings.ram_limit, mb, "{written}");
+        }
+        let written = serde_json::to_value(Settings::default()).unwrap();
+        assert_eq!(written["fpsCap"], 15);
+        assert_eq!(written["ramLimit"], 150);
     }
 
     #[test]

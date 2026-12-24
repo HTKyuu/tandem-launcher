@@ -18,6 +18,8 @@ const start: Settings = {
   windows: "hideAll",
   transparency: 0,
   rejoin: false,
+  fpsCap: 15,
+  ramLimit: 150,
 };
 
 let page: typeof import("./current-settings");

@@ -49,6 +49,13 @@ export function settingsPage() {
     (windows) => void changeSettings({ windows }),
   );
   windows.setLine("What you see of accounts you start next");
+  const fpsCap = choice<`${Settings["fpsCap"]}`>(
+    "FPS cap",
+    { 15: "15", 30: "30", 60: "60" },
+    (fps) => void changeSettings({ fpsCap: Number(fps) as Settings["fpsCap"] }),
+  );
+  fpsCap.setLine("For accounts that start hidden");
+  const ramLimit = ramSlider();
 
   const sameServer = onOff("Same server", (sameServer) => void changeSettings({ sameServer }));
   const rejoin = onOff("Rejoin after an idle kick", (rejoin) => void changeSettings({ rejoin }));
@@ -69,6 +76,8 @@ export function settingsPage() {
     style.element,
     transparency.element,
     windows.element,
+    fpsCap.element,
+    ramLimit.element,
     sameServer.element,
     rejoin.element,
     fishstrap.element,
@@ -112,12 +121,14 @@ export function settingsPage() {
     style.show(settings.style);
     transparency.show(settings.transparency, windowsTransparency);
     windows.show(settings.windows);
+    fpsCap.show(`${settings.fpsCap}`);
+    ramLimit.show(settings.ramLimit);
     sameServer.show(settings.sameServer, "Accounts started together join the same server");
     rejoin.show(settings.rejoin, "Joins the same game again, but only after a kick for idling");
     // Only shown as off. What is saved counts again once it is installed.
     fishstrap.show(
       fishstrapInstalled && settings.useFishstrap,
-      fishstrapInstalled ? "Keeps your Fishstrap settings and updates" : "Fishstrap isn't installed.",
+      fishstrapInstalled ? "Keeps your Fishstrap settings, but hidden accounts need more memory" : "Fishstrap isn't installed.",
       fishstrapInstalled,
     );
     autostart.show(wantsAutostart ?? state.autostart, "Opens the launcher when you log in");
@@ -155,6 +166,33 @@ function setting(name: string) {
     labels: { "aria-labelledby": id, "aria-describedby": line.id },
   };
 }
+
+/** The step after the last limit. */
+const NO_LIMIT = 550;
+
+function ramSlider() {
+  const { text, line, labels } = setting("RAM limit");
+  setText(line, "For each hidden account, until you show it");
+  const { element: control, thumb, show } = slider(
+    labels["aria-labelledby"],
+    (mb) => trySettings({ ramLimit: limit(mb) }),
+    (mb) => void changeSettings({ ramLimit: limit(mb) }),
+    {
+      min: 100,
+      max: NO_LIMIT,
+      step: 50,
+      page: 100,
+      text: (mb) => (mb === NO_LIMIT ? "Off" : `${mb} MB`),
+    },
+  );
+  thumb.setAttribute("aria-describedby", line.id);
+  return {
+    element: h("div", { class: "li" }, text, control),
+    show: (limit: number | null) => show(limit ?? NO_LIMIT),
+  };
+}
+
+const limit = (mb: number) => (mb === NO_LIMIT ? null : mb);
 
 /** The page follows every step at once. */
 function transparencySlider() {

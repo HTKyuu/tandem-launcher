@@ -941,6 +941,7 @@ async fn an_update_during_a_rejoin_keeps_its_server() {
         let target = Target {
             place_id: Some(PLACE),
             game_id: Some(server_of(1)),
+            light: true,
         };
         assert_eq!(route(), Some(target));
         if works {

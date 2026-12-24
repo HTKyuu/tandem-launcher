@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::{Instant, sleep_until, timeout, timeout_at};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 use crate::link::Target;
 use crate::log_reader::LogEvent;
@@ -37,6 +37,9 @@ const LOADED_AFTER: Duration = Duration::from_secs(60);
 /// A client begins to play at any time, and Windows forgets nothing meanwhile.
 const MUTE_EVERY: Duration = Duration::from_secs(1);
 const TRIM_EVERY: Duration = Duration::from_secs(60);
+/// How often windows are looked at that Roblox draws with Vulkan. Somebody could
+/// minimize one and bring it back.
+const DRAWING_EVERY: Duration = Duration::from_millis(500);
 /// From the second time on. So many bytes are fine.
 const TRIM_ABOVE: u64 = 500 * 1024 * 1024;
 /// How long quitting waits for the windows to be back.
@@ -136,6 +139,9 @@ pub enum Action {
     PutBack,
     /// Frees unused memory if the client has more than so many bytes in RAM.
     Trim { above: u64 },
+    /// Never keeps more than so many bytes in RAM. None ends that, and so does
+    /// showing it.
+    LimitRam(Option<u64>),
 }
 
 /// Opens and closes Roblox, and hides it.
@@ -167,6 +173,11 @@ pub trait Starter: Send + Sync {
     /// how, may begin muted because of that: then it has to be called again.
     fn mute_only(&self, handles: &[u64]) -> impl Future<Output = bool> + Send;
 
+    /// Sees to it that a client that draws with Vulkan still does after its window
+    /// was minimized. True if there is such a client: then it has to be called
+    /// again and again.
+    fn keep_drawing(&self) -> impl Future<Output = bool> + Send;
+
     /// Brings back what a launcher hid that didn't end normally. Blocks for a
     /// moment.
     fn show_leftovers(&self);
@@ -194,6 +205,8 @@ struct Inner<S> {
     quits: AtomicBool,
     /// Accounts rejoin by themselves after an idle kick.
     rejoins: AtomicBool,
+    /// How many bytes a hidden client may have in RAM. 0 is no limit.
+    ram_limit: AtomicU64,
     /// Held by the `play` whose accounts are starting, or while one account starts
     /// again.
     one_group: tokio::sync::Mutex<()>,
@@ -243,6 +256,8 @@ struct Window {
     /// When it got into a game the last time.
     joined_at: Option<Instant>,
     trimmed_at: Option<Instant>,
+    /// What it was told the last time.
+    ram_limit: Option<u64>,
 }
 
 impl Window {
@@ -305,6 +320,18 @@ impl Entry {
     /// once it is in the game.
     fn may_hide(&self) -> bool {
         self.running.hidden && self.handle.is_some() && !self.closing && !self.updating
+    }
+
+    /// What it may have in RAM, if hidden ones may have `limit`. A game that loads
+    /// needs its memory.
+    fn may_have(&self, limit: Option<u64>) -> Option<u64> {
+        let window = &self.window;
+        let has_loaded = match window.joined_at {
+            Some(at) => at.elapsed() >= TRIM_AFTER_JOINING,
+            None => window.had_time_to_load(),
+        };
+        let is_on_the_way = self.running.phase == Phase::Joining;
+        limit.filter(|_| window.hidden && has_loaded && !is_on_the_way)
     }
 
     /// The game id if it is in this place or on its way there.
@@ -398,6 +425,7 @@ impl<S: Starter + 'static> Sessions<S> {
                 runs: AtomicU64::new(0),
                 quits: AtomicBool::new(false),
                 rejoins: AtomicBool::new(false),
+                ram_limit: AtomicU64::new(0),
                 one_group: tokio::sync::Mutex::default(),
                 muting: tokio::sync::Mutex::default(),
             }),
@@ -529,6 +557,15 @@ impl<S: Starter + 'static> Sessions<S> {
         });
     }
 
+    /// How many bytes each hidden client may have in RAM, from now on and also those
+    /// that run. None is no limit.
+    pub fn set_ram_limit(&self, most: Option<u64>) {
+        let most = most.unwrap_or(0);
+        if self.inner.ram_limit.swap(most, Ordering::SeqCst) != most {
+            self.inner.change(|_| {});
+        }
+    }
+
     /// From now on nobody rejoins.
     pub fn begin_to_quit(&self) {
         self.inner.quits.store(true, Ordering::SeqCst);
@@ -551,6 +588,8 @@ impl<S: Starter + 'static> Sessions<S> {
             let _ = timeout(PUT_BACK_WITHIN, changes.wait_for(all_back)).await;
         };
         let _ = tokio::join!(shown, timeout(PUT_BACK_WITHIN, inner.mute_hidden()));
+        // Nobody does it anymore when they are opened later.
+        let _ = timeout(PUT_BACK_WITHIN, inner.starter.keep_drawing()).await;
     }
 
     /// Hides and shows the windows, and mutes the hidden ones. Never ends. One loop
@@ -558,7 +597,11 @@ impl<S: Starter + 'static> Sessions<S> {
     pub fn watch_windows(&self) -> impl Future<Output = ()> + Send + 'static {
         let inner = self.inner.clone();
         async move {
-            tokio::join!(inner.watch_windows(), inner.watch_sound());
+            tokio::join!(
+                inner.watch_windows(),
+                inner.watch_sound(),
+                inner.watch_drawing()
+            );
         }
     }
 
@@ -687,6 +730,14 @@ impl<S> Inner<S> {
         if hidden.is_empty() {
             return Step::Wait(None);
         }
+        let limit = Some(self.ram_limit.load(Ordering::SeqCst)).filter(|&limit| limit > 0);
+        for (entry, handle) in &mut hidden {
+            let may_have = entry.may_have(limit);
+            if entry.window.ram_limit != may_have {
+                entry.window.ram_limit = may_have;
+                return act(entry.run, *handle, Action::LimitRam(may_have));
+            }
+        }
         // One look covers them all, so they share the time of the next one.
         let every = if hidden.iter().any(|(entry, _)| entry.window.is_early()) {
             LOOK_EVERY_EARLY
@@ -701,7 +752,10 @@ impl<S> Inner<S> {
             return Step::Look(hidden.iter().map(|&(_, handle)| handle).collect());
         }
         for (entry, handle) in &mut hidden {
-            if let Some(trim) = entry.window.trim() {
+            // A limit does it all the time.
+            if limit.is_none()
+                && let Some(trim) = entry.window.trim()
+            {
                 entry.window.trimmed_at = Some(now);
                 return act(entry.run, *handle, trim);
             }
@@ -747,12 +801,15 @@ impl<S> Inner<S> {
             }
             _ => group.game_id.clone(),
         };
+        let mut light = false;
         if let Some(me) = entries.iter_mut().find(|entry| entry.run == run) {
             me.sent_to = game_id.clone();
+            light = me.running.hidden;
         }
         Ok(Target {
             place_id: group.place_id,
             game_id,
+            light,
         })
     }
 }
@@ -814,7 +871,10 @@ impl<S: Starter + 'static> Inner<S> {
                 } => {
                     self.starter.act(handle, action).await;
                     if matches!(action, Action::Show | Action::PutBack) {
-                        self.update(run, |entry| entry.window.hidden = false);
+                        self.update(run, |entry| {
+                            entry.window.hidden = false;
+                            entry.window.ram_limit = None;
+                        });
                     }
                 }
                 Step::Look(handles) => {
@@ -842,6 +902,18 @@ impl<S: Starter + 'static> Inner<S> {
             let is_open = self.entries().iter().any(|entry| entry.handle.is_some());
             if is_open || owes {
                 let _ = timeout(MUTE_EVERY, changes.changed()).await;
+            } else {
+                let _ = changes.changed().await;
+            }
+        }
+    }
+
+    async fn watch_drawing(&self) {
+        let mut changes = self.changes.subscribe();
+        loop {
+            changes.mark_unchanged();
+            if self.starter.keep_drawing().await {
+                sleep(DRAWING_EVERY).await;
             } else {
                 let _ = changes.changed().await;
             }
@@ -1079,6 +1151,7 @@ mod tests {
         /// The clients that were looked at, and after how many milliseconds.
         looks: Vec<(Vec<u64>, u128)>,
         shows_leftovers: usize,
+        drawings: usize,
         muted: Vec<u64>,
         sound_hangs: bool,
         mutes: usize,
@@ -1245,7 +1318,7 @@ mod tests {
                 Action::Show | Action::PutBack => {
                     state.visible.insert(handle);
                 }
-                Action::Trim { .. } => {}
+                Action::Trim { .. } | Action::LimitRam(_) => {}
             }
         }
 
@@ -1257,6 +1330,11 @@ mod tests {
                 .iter()
                 .filter(|handle| state.visible.contains(handle));
             visible.copied().collect()
+        }
+
+        async fn keep_drawing(&self) -> bool {
+            self.state().drawings += 1;
+            true
         }
 
         async fn mute_only(&self, handles: &[u64]) -> bool {
@@ -1292,6 +1370,7 @@ mod tests {
             acts: Vec::new(),
             looks: Vec::new(),
             shows_leftovers: 0,
+            drawings: 0,
             muted: Vec::new(),
             sound_hangs: false,
             mutes: 0,
@@ -2151,6 +2230,62 @@ mod tests {
         sessions.set_hidden(&[1], false);
         sleep(5 * 60 * SECOND).await;
         assert_eq!(fake.told(), []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ram_is_limited_only_while_it_is_hidden_and_no_game_loads() {
+        let (sessions, fake) = hidden(&[1]).await;
+        let (most, more) = (Action::LimitRam(Some(150)), Action::LimitRam(Some(200)));
+        sessions.set_ram_limit(Some(150));
+        fake.open_window(1);
+        fake.say(1, LogEvent::Joined).await;
+        sleep(14 * SECOND).await;
+        assert_eq!(fake.told(), [(1, Action::Hide)]);
+        sleep(3 * SECOND).await;
+        assert_eq!(fake.told(), [(1, most)]);
+        // Once is enough, and nothing has to be trimmed.
+        sleep(5 * 60 * SECOND).await;
+        assert_eq!(fake.told(), []);
+
+        sessions.set_ram_limit(Some(200));
+        sleep(SECOND).await;
+        assert_eq!(fake.told(), [(1, more)]);
+
+        // The next game needs its memory while it loads.
+        fake.say(1, joining(&server_of(2), OTHER_PLACE)).await;
+        sleep(SECOND).await;
+        assert_eq!(fake.told(), [(1, Action::LimitRam(None))]);
+        fake.say(1, LogEvent::Joined).await;
+        sleep(14 * SECOND).await;
+        assert_eq!(fake.told(), []);
+        sleep(3 * SECOND).await;
+        assert_eq!(fake.told(), [(1, more)]);
+
+        // Showing it ends the limit, and hiding it brings it back.
+        sessions.set_hidden(&[1], false);
+        sleep(5 * 60 * SECOND).await;
+        assert_eq!(fake.told(), [(1, Action::Show)]);
+        sessions.set_hidden(&[1], true);
+        sleep(5 * SECOND).await;
+        assert_eq!(fake.told(), [(1, Action::Hide), (1, more)]);
+
+        // Without one it is trimmed now and then instead.
+        sessions.set_ram_limit(None);
+        sleep(SECOND).await;
+        assert_eq!(fake.told(), [(1, Action::LimitRam(None)), (1, TRIM)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn minimized_windows_are_kept_drawing_also_at_the_very_end() {
+        let (sessions, fake) = hidden(&[1]).await;
+        sleep(SECOND).await;
+        let before = fake.state().drawings;
+        sleep(10 * SECOND).await;
+        assert_eq!(fake.state().drawings - before, 20);
+
+        fake.state().drawings = 0;
+        sessions.put_back_hidden().await;
+        assert!(fake.state().drawings > 0);
     }
 
     #[tokio::test(start_paused = true)]

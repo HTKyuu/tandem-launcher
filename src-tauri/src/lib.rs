@@ -1,4 +1,6 @@
 pub mod commands;
+pub mod drawing;
+pub mod light;
 pub mod link;
 pub mod lock;
 pub mod log_reader;

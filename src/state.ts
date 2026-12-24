@@ -37,6 +37,10 @@ export type Settings = {
   transparency: number;
   /** Whether an account joins again after Roblox kicked it for idling. */
   rejoin: boolean;
+  /** Frames per second of accounts that start hidden. */
+  fpsCap: 15 | 30 | 60;
+  /** How many MB of RAM each hidden account may have, 100 to 500. null is no limit. */
+  ramLimit: number | null;
 };
 
 export type Running = {

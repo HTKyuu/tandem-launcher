@@ -45,7 +45,9 @@ export const examples: Snapshot[] = [
       "lastPlace": 1818,
       "windows": "onlyMain",
       "transparency": 40,
-      "rejoin": true
+      "rejoin": true,
+      "fpsCap": 15,
+      "ramLimit": 150
     },
     "autostart": true,
     "fishstrapInstalled": true,
@@ -147,7 +149,9 @@ export const examples: Snapshot[] = [
       "lastPlace": null,
       "windows": "hideAll",
       "transparency": 0,
-      "rejoin": false
+      "rejoin": false,
+      "fpsCap": 15,
+      "ramLimit": 150
     },
     "autostart": false,
     "fishstrapInstalled": false,
@@ -168,7 +172,9 @@ export const examples: Snapshot[] = [
       "lastPlace": null,
       "windows": "showAll",
       "transparency": 0,
-      "rejoin": false
+      "rejoin": false,
+      "fpsCap": 15,
+      "ramLimit": 150
     },
     "autostart": false,
     "fishstrapInstalled": false,

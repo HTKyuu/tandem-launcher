@@ -75,7 +75,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         notices: mpsc::UnboundedSender<String>,
     ) -> Arc<Launcher<S, C>> {
         let sessions = Sessions::new(starter);
-        sessions.set_rejoin(store.saved().settings.rejoin);
+        apply(&sessions, &store.saved().settings);
         Arc::new(Launcher {
             store,
             web,
@@ -383,7 +383,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         })
         .await;
         let (saved, revision) = self.on_store(Store::saved_and_revision).await;
-        self.sessions.set_rejoin(saved.settings.rejoin);
+        apply(&self.sessions, &saved.settings);
         SavedSettings {
             settings: saved.settings,
             revision,
@@ -658,6 +658,13 @@ fn would_change(store: &Store, f: impl Fn(&mut Saved)) -> bool {
     next != saved
 }
 
+/// What of the settings also counts for the accounts that run.
+fn apply<S: Starter + 'static>(sessions: &Sessions<S>, settings: &Settings) {
+    sessions.set_rejoin(settings.rejoin);
+    let ram_limit = settings.ram_limit.map(|mb| u64::from(mb) * 1024 * 1024);
+    sessions.set_ram_limit(ram_limit);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -750,8 +757,12 @@ mod tests {
             match action {
                 Action::Hide => clients.hidden.insert(handle),
                 Action::Show | Action::PutBack => clients.hidden.remove(&handle),
-                Action::Trim { .. } => false,
+                Action::Trim { .. } | Action::LimitRam(_) => false,
             };
+        }
+
+        async fn keep_drawing(&self) -> bool {
+            false
         }
 
         /// Each has a window until it is hidden.
@@ -1241,6 +1252,29 @@ mod tests {
         assert_eq!(test.told(), [notice]);
         assert_eq!(test.starts().len(), 4);
         assert_eq!(test.listed(), [1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hidden_accounts_get_the_saved_ram_limit_and_a_new_one_at_once() {
+        let test = Test::watching();
+        let limits = || {
+            let acts = std::mem::take(&mut locked(&test.roblox.0).acts);
+            let limits = acts.into_iter().filter_map(|(_, action)| match action {
+                Action::LimitRam(most) => Some(most),
+                _ => None,
+            });
+            limits.collect::<Vec<_>>()
+        };
+        assert!(test.launcher.play(&[1], "1818").await);
+        sleep(Duration::from_secs(120)).await;
+        assert_eq!(limits(), [Some(150 << 20)]);
+
+        test.set(|settings| settings.ram_limit = Some(200)).await;
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(limits(), [Some(200 << 20)]);
+        test.set(|settings| settings.ram_limit = None).await;
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(limits(), [None]);
     }
 
     #[tokio::test(start_paused = true)]

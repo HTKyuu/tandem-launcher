@@ -155,6 +155,8 @@ const state: Snapshot & { revision: number } = {
     windows: (query.get("windows") as Settings["windows"] | null) ?? "hideAll",
     transparency: Number(query.get("clear") ?? 0),
     rejoin: false,
+    fpsCap: 15,
+    ramLimit: 150,
   },
   autostart: false,
   fishstrapInstalled: !query.has("nofishstrap"),

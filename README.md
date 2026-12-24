@@ -2,7 +2,7 @@
 
 Starts several of your own Roblox accounts side by side, so you can test your multiplayer game alone. Pick accounts, pick a game, press Play once: they join the same server, each in a Roblox of its own. The ones that only stand there stay hidden and need very little.
 
-It doesn't change Roblox: no modified files, no injected code, no pretended key presses.
+It doesn't change Roblox's program: no injected code, no pretended key presses. While a hidden account starts, two settings of Roblox are different for a few seconds, see [What hidden accounts do differently](#what-hidden-accounts-do-differently).
 
 ## Use it
 
@@ -16,6 +16,18 @@ While accounts you started here are running, closing the launcher's window only 
 
 In all other cases closing the window quits the launcher, also if a Roblox window is open that you started yourself. Quitting never closes your Roblox windows: hidden ones come back to the taskbar, minimized. Quit the launcher before updating or uninstalling it.
 
+## What hidden accounts do differently
+
+An account that starts hidden needs less of your PC:
+
+- **It draws with Vulkan.** Windows then reserves about 1 GB for it instead of 1.5 GB. For this the launcher writes `ClientSettings\ClientAppSettings.json` next to Roblox's program, with a flag that Roblox allows. Flags you have there yourself stay.
+- **It has an FPS cap**, 15 unless you choose 30 or 60 in **Settings**. For this the launcher changes `FramerateCap` in Roblox's own `GlobalBasicSettings_….xml`.
+- **It has a RAM limit**, 150 MB unless you choose another one or *Off*. This one isn't in a file. It ends when you show the window.
+
+Both files get back what they had about five seconds after Roblox has started, or when the launcher starts the next time if it was ended in between.
+
+If you show such an account, it keeps Vulkan and the cap. Choose **Rejoin server** while it is shown, and it starts without them. Accounts that start shown are never changed. If you change Roblox's settings inside a capped account, Roblox could save its cap as yours: then set *Maximum Frame Rate* in Roblox again. If you start Roblox through Fishstrap, hidden accounts get the cap and the RAM limit, but not Vulkan.
+
 ## Limits
 
 - Windows only. Tested on Windows 11.
@@ -23,7 +35,8 @@ In all other cases closing the window quits the launcher, also if a Roblox windo
 - Don't open Roblox yourself while an account is starting: the launcher could take that window for the account's.
 - If Roblox doesn't tell within a minute which server the first account is in, the others join any server. The launcher says so.
 - Up to 50 accounts, as many of them at once as your PC has room for. **Home** says about how many more fit, and Play asks before it starts too many.
-- A hidden account needs about 200 to 350 MB of memory, no graphics power and little processor time, but Windows reserves about 1.5 GB for each. So many accounts need a big page file. While it joins, an account needs up to 3 GB for a moment. This was measured with one hidden account for 2 minutes, not with 50.
+- A hidden account needs about 150 MB of memory, no graphics power and about an eighth of a processor core, but Windows reserves about 1 GB for each. So many accounts need a big page file. Each also keeps about 160 MB of video memory. While it joins, an account needs up to 3 GB for a moment. This was measured with one hidden account for a few minutes, not with 50.
+- A window that was maximized comes back in its normal size if the account started hidden. Otherwise it would stay white.
 - Roblox kicks accounts that stand idle for 20 minutes. The launcher then says **Kicked for idling**. *Rejoin after an idle kick* in Settings lets them join again, and is off by default. The launcher recognizes such a kick from reports about Roblox, it hasn't been tried with a real one.
 - The app isn't signed, so Windows may warn you when you install it.
 
@@ -34,6 +47,7 @@ Everything is saved only on this PC, in `%APPDATA%\com.tandemlauncher.app`:
 - `state.json`: account names, games and settings.
 - `sessions.json`: your logins, encrypted by Windows so that only your Windows user can read them. This doesn't protect them from malware that runs as you.
 - `roblox-is-muted`: empty, and only there while hidden accounts are muted. If the PC is switched off meanwhile, the next start sees that Roblox needs its sound back.
+- `roblox-files-changed`: only there while Roblox's two files are different, with what they had before.
 
 If one of them is damaged, it is kept as a copy with `.bad` in its name. The launcher's window keeps its browser files in `%LOCALAPPDATA%\com.tandemlauncher.app`.
 

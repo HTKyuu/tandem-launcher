@@ -12,9 +12,11 @@ use std::{env, fs, io};
 
 use tokio::sync::{Notify, OwnedMutexGuard, mpsc, oneshot, watch};
 use tokio::task::spawn_blocking;
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
 use super::{Action, Notice, Notices, PlayError, Route, Started, Starter, now_ms};
+use crate::drawing::Drawing;
+use crate::light::Light;
 use crate::link::launch_link;
 use crate::log_reader::{LogEvent, find_log, follow};
 use crate::model::Secret;
@@ -32,6 +34,9 @@ const LOG_WITHIN: Duration = Duration::from_secs(15);
 /// didn't join yet. An outdated one ends 2 to 3 seconds after it was found. If two did that at
 /// once, nobody could tell whose client the update opens again.
 const SETTLES_WITHIN: Duration = Duration::from_secs(5);
+/// How long after it was opened a client has read the files that `Light` changes.
+/// Measured: 4 seconds were enough.
+const FILES_READ_WITHIN: Duration = Duration::from_secs(5);
 /// A client that lived longer didn't end for an update.
 const EARLY: Duration = Duration::from_secs(15);
 const EARLY_WITH_PLACE: Duration = Duration::from_secs(60);
@@ -51,7 +56,14 @@ pub trait System: Send + Sync {
         user_id: u64,
         notices: &Notices,
     ) -> impl Future<Output = Result<Secret, PlayError>> + Send;
-    fn open(&self, link: &Secret) -> impl Future<Output = Result<Opened, StartError>> + Send;
+    /// A `light` one needs less of the computer. Then `put_files_back` has to be
+    /// called once it has started.
+    fn open(
+        &self,
+        link: &Secret,
+        light: bool,
+    ) -> impl Future<Output = Result<Opened, StartError>> + Send;
+    fn put_files_back(&self) -> impl Future<Output = ()> + Send;
     /// Returns when this client is gone.
     fn ended(&self, pid: u32) -> impl Future<Output = ()> + Send;
     fn close(&self, pid: u32) -> impl Future<Output = ()> + Send;
@@ -63,6 +75,8 @@ pub trait System: Send + Sync {
     fn visible(&self, pids: Vec<u32>) -> impl Future<Output = Vec<u32>> + Send;
     /// See `Starter::mute_only`.
     fn mute_only(&self, pids: Vec<u32>) -> impl Future<Output = bool> + Send;
+    /// See `Drawing::keep`.
+    fn keep_drawing(&self, pids: Vec<u32>) -> impl Future<Output = ()> + Send;
     /// See `Starter::show_leftovers`.
     fn show_leftovers(&self);
 }
@@ -71,6 +85,8 @@ pub struct Windows {
     store: Arc<Store>,
     logins: Logins,
     sound: Sound,
+    light: Arc<Light>,
+    drawing: Arc<Mutex<Drawing>>,
 }
 
 impl System for Windows {
@@ -78,11 +94,31 @@ impl System for Windows {
         self.logins.ticket(user_id, notices).await
     }
 
-    async fn open(&self, link: &Secret) -> Result<Opened, StartError> {
-        let store = self.store.clone();
-        let settings = spawn_blocking(move || store.saved().settings).await;
+    async fn open(&self, link: &Secret, light: bool) -> Result<Opened, StartError> {
+        let (store, files) = (self.store.clone(), self.light.clone());
+        let prepare = move || {
+            let settings = store.saved().settings;
+            let local = env::var_os("LOCALAPPDATA").unwrap_or_default();
+            if light {
+                let version = processes::version_folder(Path::new(&local), settings.use_fishstrap);
+                files.prepare(version.as_deref(), settings.fps_cap.into());
+            } else {
+                files.put_back();
+            }
+            settings
+        };
+        let settings = spawn_blocking(prepare).await;
         let use_fishstrap = settings.unwrap_or_default().use_fishstrap;
-        processes::start(link, use_fishstrap).await
+        let opened = processes::start(link, use_fishstrap).await;
+        if opened.is_err() {
+            self.put_files_back().await;
+        }
+        opened
+    }
+
+    async fn put_files_back(&self) {
+        let files = self.light.clone();
+        let _ = spawn_blocking(move || files.put_back()).await;
     }
 
     async fn ended(&self, pid: u32) {
@@ -109,6 +145,7 @@ impl System for Windows {
                     Action::Show => client.show(),
                     Action::PutBack => client.put_back(),
                     Action::Trim { above } => client.trim(above),
+                    Action::LimitRam(most) => client.limit_ram(most),
                 }
             }
         };
@@ -124,7 +161,17 @@ impl System for Windows {
         self.sound.mute_only(pids).await
     }
 
+    async fn keep_drawing(&self, pids: Vec<u32>) {
+        let drawing = self.drawing.clone();
+        let keep = move || {
+            let mut drawing = drawing.lock().unwrap_or_else(PoisonError::into_inner);
+            drawing.keep(&pids);
+        };
+        let _ = spawn_blocking(keep).await;
+    }
+
     fn show_leftovers(&self) {
+        self.light.put_back();
         let hidden = quiet::show_leftovers();
         if !hidden.is_empty() {
             self.sound.give_back(hidden);
@@ -228,12 +275,16 @@ struct Client {
     pid: Option<u32>,
     /// No other client may come, and one that does is closed.
     closing: bool,
+    /// It may draw with Vulkan.
+    light: bool,
 }
 
 /// A client that was just found.
 struct Found {
     pid: u32,
     directly: bool,
+    /// See `System::open`.
+    light: bool,
     began: Instant,
     /// Its log isn't older than this.
     since: SystemTime,
@@ -248,12 +299,13 @@ enum Next {
 }
 
 impl RobloxStarter {
-    /// For `muted` see `Sound::of_roblox`.
+    /// For `muted` see `Sound::of_roblox`, for `changed` the note of `Light::new`.
     pub fn new(
         store: Arc<Store>,
         web: Arc<Web>,
         requests: Requests,
         muted: PathBuf,
+        changed: PathBuf,
     ) -> RobloxStarter {
         // Without this folder Roblox isn't installed, which starting it reports.
         let local = env::var_os("LOCALAPPDATA").unwrap_or_default();
@@ -267,13 +319,16 @@ impl RobloxStarter {
             store,
             logins,
             sound: Sound::of_roblox(muted),
+            light: Arc::new(Light::new(folder.clone(), changed)),
+            drawing: Arc::default(),
         };
         RobloxStarter::with(system, folder, requests)
     }
 
-    /// Gives all clients their sound back, because the app ends right now. Blocks
-    /// for a moment.
-    pub fn end_muting(&self) {
+    /// Gives all clients their sound back and Roblox its files, because the app ends
+    /// right now. Blocks for a moment.
+    pub fn end(&self) {
+        self.inner.system.light.put_back();
         self.inner.system.sound.end();
     }
 }
@@ -341,6 +396,10 @@ impl<W: System + 'static> Starter for RobloxStarter<W> {
     }
 
     async fn act(&self, handle: u64, action: Action) {
+        if action == Action::Show {
+            // It could have been minimized only just now.
+            self.keep_drawing().await;
+        }
         for (_, pid) in self.inner.pids(&[handle]) {
             self.inner.system.act(pid, action).await;
         }
@@ -359,6 +418,19 @@ impl<W: System + 'static> Starter for RobloxStarter<W> {
         let clients = self.inner.pids(handles).into_iter();
         let pids = clients.map(|(_, pid)| pid).collect();
         self.inner.system.mute_only(pids).await
+    }
+
+    async fn keep_drawing(&self) -> bool {
+        let light: Vec<u32> = {
+            let clients = self.inner.clients();
+            let light = clients.values().filter(|client| client.light);
+            light.filter_map(|client| client.pid).collect()
+        };
+        let any = !light.is_empty();
+        if any {
+            self.inner.system.keep_drawing(light).await;
+        }
+        any
     }
 
     fn show_leftovers(&self) {
@@ -392,10 +464,11 @@ impl<W> Inner<W> {
     }
 
     /// Notes which client there is now. True if it has to be closed.
-    fn set_client(&self, handle: u64, pid: Option<u32>) -> bool {
+    fn set_client(&self, handle: u64, found: Option<&Found>) -> bool {
         let mut clients = self.clients();
         clients.get_mut(&handle).is_some_and(|client| {
-            client.pid = pid;
+            client.pid = found.map(|found| found.pid);
+            client.light = found.is_some_and(|found| found.light);
             client.closing
         })
     }
@@ -433,6 +506,7 @@ impl<W: System + 'static> Inner<W> {
             user_id,
             pid: Some(client.pid),
             closing: false,
+            light: client.light,
         };
         self.clients().insert(handle, new);
         let (events, receiver) = mpsc::channel(16);
@@ -454,6 +528,10 @@ impl<W: System + 'static> Inner<W> {
             let known = self.system.clients().await;
             let joined = self.watch(&client, &mut turn, &events).await;
             self.set_client(handle, None);
+            if turn.is_some() && client.light {
+                // It ended before `watch` did it.
+                self.system.put_files_back().await;
+            }
             let end = End {
                 directly: client.directly,
                 again,
@@ -477,6 +555,7 @@ impl<W: System + 'static> Inner<W> {
                 (Some(Next::Use(pid)), _) => Found {
                     pid,
                     directly: false,
+                    light: false,
                     began: Instant::now(),
                     since: ended_at,
                     at: Instant::now(),
@@ -495,7 +574,7 @@ impl<W: System + 'static> Inner<W> {
             };
             again = true;
             updating.send_replace(false);
-            if self.set_client(handle, Some(client.pid)) {
+            if self.set_client(handle, Some(&client)) {
                 self.system.close(client.pid).await;
             }
         };
@@ -568,13 +647,18 @@ impl<W: System + 'static> Inner<W> {
         if self.requests.is_closed() {
             return Err(PlayError::Other);
         }
-        let opened = self.system.open(&link).await.map_err(|error| match error {
-            StartError::NotInstalled => PlayError::NotInstalled,
-            StartError::TimedOut => self.timed_out(),
-        })?;
+        let opened = self
+            .system
+            .open(&link, target.light)
+            .await
+            .map_err(|error| match error {
+                StartError::NotInstalled => PlayError::NotInstalled,
+                StartError::TimedOut => self.timed_out(),
+            })?;
         let client = Found {
             pid: opened.pid,
             directly: opened.directly,
+            light: target.light,
             began,
             since,
             at: Instant::now(),
@@ -601,6 +685,10 @@ impl<W: System + 'static> Inner<W> {
             if client.directly {
                 // One that joined isn't outdated.
                 let _ = timeout_at(client.at + SETTLES_WITHIN, joined.notified()).await;
+            }
+            if client.light {
+                sleep_until(client.at + FILES_READ_WITHIN).await;
+                self.system.put_files_back().await;
             }
             *turn = None;
         };
@@ -814,6 +902,12 @@ mod tests {
         acts: Vec<(u32, Action)>,
         shows_leftovers: usize,
         muted: Vec<u32>,
+        /// Which clients were opened as light ones.
+        light: Vec<u32>,
+        /// When the files were put back, in seconds.
+        files_back: Vec<u64>,
+        files_changed: bool,
+        kept_drawing: Vec<u32>,
     }
 
     impl Fake {
@@ -861,9 +955,11 @@ mod tests {
             Ok(Secret::new(format!("ticket-{}", world.tickets)))
         }
 
-        async fn open(&self, link: &Secret) -> Result<Opened, StartError> {
+        async fn open(&self, link: &Secret, light: bool) -> Result<Opened, StartError> {
             {
                 let mut world = self.world();
+                assert!(!world.files_changed, "the last one's files are still there");
+                world.files_changed = light;
                 assert!(!world.opening, "two are opened at once");
                 world.opening = true;
                 // Each start needs a ticket of its own.
@@ -886,6 +982,9 @@ mod tests {
             sleep(2 * SECOND).await;
             let mut world = self.world();
             world.opening = false;
+            if light {
+                world.light.push(pid);
+            }
             Ok(Opened {
                 pid,
                 directly: world.directly,
@@ -924,6 +1023,18 @@ mod tests {
             pids
         }
 
+        async fn put_files_back(&self) {
+            let mut world = self.world();
+            if std::mem::take(&mut world.files_changed) {
+                let after = world.began.elapsed().as_secs();
+                world.files_back.push(after);
+            }
+        }
+
+        async fn keep_drawing(&self, pids: Vec<u32>) {
+            self.world().kept_drawing = pids;
+        }
+
         async fn mute_only(&self, pids: Vec<u32>) -> bool {
             self.world().muted = pids;
             false
@@ -958,6 +1069,10 @@ mod tests {
             acts: Vec::new(),
             shows_leftovers: 0,
             muted: Vec::new(),
+            light: Vec::new(),
+            files_back: Vec::new(),
+            files_changed: false,
+            kept_drawing: Vec::new(),
         };
         let fake = Fake(Arc::new((Mutex::new(world), dir)));
         (
@@ -975,7 +1090,7 @@ mod tests {
         Arc::new(|| {
             Some(Target {
                 place_id: Some(1818),
-                game_id: None,
+                ..Target::default()
             })
         })
     }
@@ -1019,6 +1134,52 @@ mod tests {
         a.ended.await.unwrap().unwrap();
         assert!(!is_over(&mut b));
         assert_eq!(fake.world().opened.len(), 2);
+    }
+
+    /// The way of an account that starts hidden.
+    fn hidden_place() -> Route {
+        let place = place();
+        Arc::new(move || place().map(|to| Target { light: true, ..to }))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_files_are_back_before_the_next_one_starts() {
+        let (starter, fake) = starter(true);
+        let first = starter.start(USER, hidden_place(), &nobody()).await;
+        let second = starter.start(USER + 1, place(), &nobody()).await;
+
+        let world = fake.world();
+        assert!(first.is_ok() && second.is_ok());
+        assert_eq!(world.light, [2]);
+        // It took 2 seconds to open, and has read them 5 seconds later.
+        assert_eq!(world.files_back, [7]);
+        assert!(world.opened[1] >= 7, "{:?}", world.opened);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_files_are_back_at_once_if_the_client_ends() {
+        let (starter, fake) = starter(true);
+        let started = starter.start(USER, hidden_place(), &nobody()).await;
+        sleep(SECOND).await;
+        fake.end(2);
+        let _ = started.unwrap().unwrap().ended.await;
+        assert_eq!(fake.world().files_back, [3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_light_clients_are_kept_drawing_also_right_before_they_are_shown() {
+        let (starter, fake) = starter(true);
+        let _shown = start(&starter, USER).await.unwrap();
+        assert!(!starter.keep_drawing().await);
+
+        let hidden = starter.start(USER + 1, hidden_place(), &nobody()).await;
+        let handle = hidden.unwrap().unwrap().handle;
+        assert!(starter.keep_drawing().await);
+        assert_eq!(fake.world().kept_drawing, [3]);
+
+        fake.world().kept_drawing.clear();
+        starter.act(handle, Action::Show).await;
+        assert_eq!(fake.world().kept_drawing, [3]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1855,9 +2016,13 @@ mod tests {
             Logins::ticket(self, user_id, notices).await
         }
 
-        async fn open(&self, _: &Secret) -> Result<Opened, StartError> {
+        async fn open(&self, _: &Secret, _: bool) -> Result<Opened, StartError> {
             panic!("it must not open anything");
         }
+
+        async fn put_files_back(&self) {}
+
+        async fn keep_drawing(&self, _: Vec<u32>) {}
 
         async fn ended(&self, _: u32) {}
 

@@ -69,6 +69,8 @@ beforeEach(async () => {
       windows: "hideAll",
       transparency: 0,
       rejoin: false,
+      fpsCap: 15,
+      ramLimit: 150,
     },
     autostart: false,
     fishstrapInstalled: true,
@@ -133,6 +135,7 @@ function mounted(change: Change = {}) {
     lineBelow: (name: string) =>
       document.getElementById(group(name).getAttribute("aria-describedby")!)!.textContent,
     thumb: all("[role=slider]")[0],
+    ram: all("[role=slider]")[1],
     /** What stands below the slider, null if nothing does. */
     note: () => {
       const note = all(".note")[0];
@@ -232,7 +235,7 @@ test("Fishstrap switch is off and disabled when not installed", async () => {
   send({ fishstrapInstalled: true });
   expect(isOn(FISHSTRAP)).toBe(true);
   expect(onOff(FISHSTRAP).getAttribute("aria-disabled")).toBe("false");
-  expect(lineOf(FISHSTRAP)).toBe("Keeps your Fishstrap settings and updates");
+  expect(lineOf(FISHSTRAP)).toBe("Keeps your Fishstrap settings, but hidden accounts need more memory");
   onOff(FISHSTRAP).click();
   expect(chosen.useFishstrap).toBe(false);
 });
@@ -603,6 +606,31 @@ test("Roblox windows can be hidden, all but the main one or none", () => {
   choose("Roblox windows", "Show all");
   expect(chosen.windows).toBe("showAll");
   expect(checked("Roblox windows")).toEqual(["Show all"]);
+});
+
+test("the FPS cap is 15, 30 or 60", () => {
+  const { labels, checked, choose, lineBelow } = mounted();
+  expect(labels("FPS cap")).toEqual(["15", "30", "60"]);
+  expect(checked("FPS cap")).toEqual(["15"]);
+  expect(lineBelow("FPS cap")).toBe("For accounts that start hidden");
+  choose("FPS cap", "60");
+  expect(chosen.fpsCap).toBe(60);
+  expect(checked("FPS cap")).toEqual(["60"]);
+});
+
+test("the RAM limit goes from 100 to 500 MB and off", async () => {
+  const { ram, send } = mounted();
+  expect(document.getElementById(ram.getAttribute("aria-labelledby")!)!.textContent).toBe("RAM limit");
+  expect(ram.getAttribute("aria-valuetext")).toBe("150 MB");
+  ram.focus();
+  await slide(ram, "End");
+  expect(chosen.ramLimit).toBe(null);
+  expect(vi.mocked(api.saveSettings)).not.toHaveBeenCalled();
+  await slide(ram, "End", "keyup");
+  expect(vi.mocked(api.saveSettings).mock.calls.pop()![0].ramLimit).toBe(null);
+  expect(ram.getAttribute("aria-valuetext")).toBe("Off");
+  send({ settings: { ramLimit: 500 } });
+  expect(ram.getAttribute("aria-valuetext")).toBe("500 MB");
 });
 
 test("rejoining after an idle kick is off until it is switched on", () => {
