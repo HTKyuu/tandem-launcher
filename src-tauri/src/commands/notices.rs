@@ -1,5 +1,7 @@
 //! The short sentences the person reads.
 
+use std::borrow::Cow;
+
 use crate::friends::FriendNotice;
 use crate::link::PlaceError;
 use crate::login::LoginError;
@@ -15,9 +17,19 @@ pub const NOT_SAVED: &str = "Couldn't save your changes.";
 pub const CLOSE_ROBLOX_FIRST: &str = "Close Roblox first, then start your accounts here.";
 
 /// How the notices call an account.
-pub fn name_of(saved: &Saved, user_id: u64) -> &str {
+pub fn name_of(saved: &Saved, user_id: u64) -> Cow<'_, str> {
     let account = saved.accounts.iter().find(|a| a.user_id == user_id);
-    account.map_or("This account", |account| &account.display_name)
+    let name = account.map(|account| account.display_name.as_str());
+    match name {
+        Some(name) if saved.settings.streamer_mode => Cow::Owned(first_letter(name)),
+        name => Cow::Borrowed(name.unwrap_or("This account")),
+    }
+}
+
+/// What streamer mode makes of a name, like `hideName` in streamer.ts.
+pub fn first_letter(name: &str) -> String {
+    let first = name.chars().next();
+    first.map_or(String::new(), |first| format!("{first}..."))
 }
 
 pub fn close_first(name: &str) -> String {
@@ -111,7 +123,7 @@ pub fn of_game(error: WebError) -> &'static str {
 
 pub fn of_login(error: &LoginError) -> &'static str {
     match error {
-        LoginError::Full => "You can add up to 50 accounts.",
+        LoginError::Full => "You can add up to 999 accounts.",
         LoginError::Web(WebError::NoConnection) => NO_CONNECTION,
         LoginError::Web(_) => ROBLOX_FAILED,
         LoginError::Window(_) => "This account couldn't be added. Try again.",
@@ -121,6 +133,23 @@ pub fn of_login(error: &LoginError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamer_mode_leaves_only_the_first_letter() {
+        let account = |user_id, name: &str| crate::model::Account {
+            user_id,
+            display_name: name.into(),
+            ..Default::default()
+        };
+        let mut saved = Saved {
+            accounts: vec![account(1, "Gamer555"), account(2, "Ödipus"), account(3, "")],
+            ..Default::default()
+        };
+        assert_eq!(name_of(&saved, 1), "Gamer555");
+        saved.settings.streamer_mode = true;
+        let names = [1, 2, 3, 4].map(|user_id| name_of(&saved, user_id).into_owned());
+        assert_eq!(names, ["G...", "Ö...", "", "This account"]);
+    }
 
     #[test]
     fn notice_texts() {
@@ -176,7 +205,7 @@ mod tests {
             ),
             (
                 of_login(&LoginError::Full).into(),
-                "You can add up to 50 accounts.",
+                "You can add up to 999 accounts.",
             ),
             (
                 of_login(&LoginError::Window("C:\\a\\path".into())).into(),

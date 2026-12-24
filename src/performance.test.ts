@@ -109,6 +109,16 @@ test("a click on an account opens its details once, and the focus can come back"
   expect(row(1).contains(document.activeElement)).toBe(true);
 });
 
+test("opening the details never scrolls the page", async () => {
+  const { setVisible, row, details } = mounted();
+  setVisible(true);
+  await settled();
+  // The panel is still outside of the window then, and the browser would go there.
+  const focus = vi.spyOn(details, "focus");
+  row(0).click();
+  expect(focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+});
+
 test("the focus stays with its account when the order changes, and isn't lost when it goes", async () => {
   const { setVisible, row, names, send, head } = mounted();
   setVisible(true);

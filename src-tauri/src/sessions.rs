@@ -102,7 +102,7 @@ pub enum Notice {
     MaybeDifferentServers,
     /// Roblox renewed the account's login, but it couldn't be saved.
     LoginNotSaved(u64),
-    /// It was kicked for idling, and joining again by itself didn't work.
+    /// It fell out of its game, and joining again by itself didn't work.
     RejoinFailed(u64),
     /// Its Roblox didn't close, so it didn't start again.
     NotClosed(u64),
@@ -203,7 +203,7 @@ struct Inner<S> {
     /// The app is quitting. Hidden windows go back on the taskbar instead of being
     /// shown, and nobody rejoins.
     quits: AtomicBool,
-    /// Accounts rejoin by themselves after an idle kick.
+    /// Accounts rejoin by themselves after an idle kick or a lost connection.
     rejoins: AtomicBool,
     /// How many bytes a hidden client may have in RAM. 0 is no limit.
     ram_limit: AtomicU64,
@@ -233,6 +233,9 @@ struct Entry {
     /// Set until its new client is open.
     again: Option<Again>,
     tries: Tries,
+    /// Whether it fell out of its game because the connection broke or its Roblox
+    /// crashed. Then it may rejoin by itself, as after an idle kick.
+    connection_broke: bool,
     /// Only while its client is closed to start again: what `running` would be
     /// otherwise, in case the client doesn't close.
     if_it_stays: Option<Running>,
@@ -668,6 +671,7 @@ impl<S> Inner<S> {
                     hidden_at: Instant::now(),
                     again: None,
                     tries: Tries::default(),
+                    connection_broke: false,
                     if_it_stays: None,
                 });
             }
@@ -1050,7 +1054,12 @@ impl<S: Starter + 'static> Inner<S> {
         }
         let stays = self.change(|entries| {
             let entry = entries.iter_mut().find(|entry| entry.run == run);
-            entry.is_some_and(|entry| entry.stays_after_end(error.is_some()))
+            entry.is_some_and(|entry| {
+                let was_in_game = entry.running.phase == Phase::InGame;
+                heard.client_ended(entry);
+                let rejoins = was_in_game && self.rejoins();
+                rejoins && entry.fell_out() || entry.stays_after_end(error.is_some())
+            })
         });
         if stays {
             self.try_failed(run, error, &notices);

@@ -1,21 +1,14 @@
 import { avatar, h } from "./dom";
 import { icon } from "./icons";
-import { addAccountButton } from "./login";
+import { addAccountButton, openLogin } from "./login";
 import { removeAccount, type Account } from "./state";
 
-const MOST_LISTED = 9;
-export const MOST_ACCOUNTS = 50;
+/** The others are only in the list of all, see account-list.ts. */
+const MOST_LISTED = 7;
 
-type MenuView = { kind: "list"; accounts: Account[] } | { kind: "counter"; text: string };
-
-export function menuView(accounts: Account[]): MenuView {
-  return accounts.length <= MOST_LISTED
-    ? { kind: "list", accounts }
-    : { kind: "counter", text: `Accounts ${accounts.length}/${MOST_ACCOUNTS}` };
-}
-
-/** The avatars at the top right and the menu that opens from them. */
-export function accountMenu() {
+/** The avatars at the top right and the menu that opens from them. `all` is the
+ * list of all accounts. */
+export function accountMenu(all: { open: () => void; close: () => void; toggle: () => void }) {
   const button = h("button", {
     type: "button",
     class: "me",
@@ -25,10 +18,12 @@ export function accountMenu() {
     // Enter and Space also click, but without a click count.
     onclick: (event: MouseEvent) => toggle(!isOpen(), event.detail === 0),
   });
+  const more = h("button", { type: "button", class: "rest num", title: "All accounts", onclick: () => all.toggle() });
   const list = h("div");
+  const every = h("button", { type: "button", class: "every", onclick: showAll }, icon("friends"), h("span"));
   const add = addAccountButton();
-  const panel = h("div", { class: "pop", role: "dialog", "aria-label": "Your accounts" }, list, add);
-  const element = h("div", { class: "accounts" }, button, panel);
+  const panel = h("div", { class: "pop", role: "dialog", "aria-label": "Your accounts" }, list, every, add);
+  const element = h("div", { class: "accounts" }, button, more, panel);
 
   /** The question that is open. */
   let asked: Question | null = null;
@@ -41,11 +36,17 @@ export function accountMenu() {
   const isOpen = () => panel.hasAttribute("data-open");
 
   function toggle(open: boolean, instant: boolean): void {
+    if (open) all.close();
     panel.toggleAttribute("data-instant", instant);
     if (!open) asks(null);
     panel.toggleAttribute("data-open", open);
     button.setAttribute("aria-expanded", String(open));
     (open ? add : button).focus();
+  }
+
+  function showAll(event: MouseEvent): void {
+    toggle(false, event.detail === 0);
+    all.open();
   }
 
   document.addEventListener("keydown", (event) => {
@@ -77,21 +78,31 @@ export function accountMenu() {
     const now = JSON.stringify(accounts);
     if (now === drawn) return;
     drawn = now;
-    const faces = accounts.slice(0, 3).map(avatar);
+    const listed = accounts.slice(0, MOST_LISTED);
+    const others = accounts.length - listed.length;
+    const faces = listed.map(avatar);
     if (faces.length === 0) faces.push(h("span", { class: "av" }, icon("person")));
     button.replaceChildren(...faces);
+    if (others === 0 && document.activeElement === more) button.focus();
+    more.hidden = every.hidden = others === 0;
+    more.textContent = `+${others}`;
+    more.setAttribute("aria-label", `${others} more, show all accounts`);
+    every.querySelector("span")!.textContent = `Show all ${accounts.length}`;
     const hadFocus = list.contains(document.activeElement);
     const userId = asked?.userId;
     asked = null;
     const askAgain = new Map<number, () => void>();
-    list.replaceChildren(content(menuView(accounts), asks, askAgain));
+    list.replaceChildren(h("ul", {}, ...listed.map((account) => row(account, asks, askAgain))));
     // The row with the focus may be gone.
     const again = userId === undefined ? undefined : askAgain.get(userId);
     if (again) again();
     else if (hadFocus) add.focus();
   }
 
-  return { element, show };
+  /** After the list of all is closed. */
+  const focusBack = () => (more.hidden ? button : more).focus();
+
+  return { element, show, focusBack };
 }
 
 type Question = { userId: number; close: () => void };
@@ -99,15 +110,6 @@ type Question = { userId: number; close: () => void };
 type Asks = (now: Question | null) => void;
 
 /** `openers` gets for each account what opens its question. */
-function content(view: MenuView, asks: Asks, openers: Map<number, () => void>): Node {
-  if (view.kind === "counter") {
-    // The word on the left, the numbers on the right.
-    const [word, count] = view.text.split(" ");
-    return h("p", { class: "count" }, h("span", {}, word), " ", h("span", { class: "num" }, count));
-  }
-  return h("ul", {}, ...view.accounts.map((account) => row(account, asks, openers)));
-}
-
 function row(account: Account, asks: Asks, openers: Map<number, () => void>): HTMLElement {
   const { displayName, name, userId } = account;
   const door = h(
@@ -115,10 +117,15 @@ function row(account: Account, asks: Asks, openers: Map<number, () => void>): HT
     { type: "button", class: "x", "aria-label": `Sign out ${displayName}`, title: "Sign out", onclick: ask },
     icon("signOut"),
   );
+  const login = h(
+    "button",
+    { type: "button", class: "again", "aria-label": `Log in again: ${displayName}`, onclick: () => void openLogin() },
+    "Log in",
+  );
   const parts = [
     avatar(account),
     h("span", { class: "name" }, displayName),
-    account.needsLogin ? h("small", {}, "Logged out") : null,
+    account.needsLogin ? login : null,
     door,
   ].filter((part) => part !== null);
 

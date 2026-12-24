@@ -4,8 +4,11 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
+use super::launcher::names_to_hide;
 use super::notices;
 use crate::lock::LockState;
+use crate::log_reader::{LONGEST_REASON, shortened};
+use crate::log_view::Hide;
 use crate::model::{Account, Game, Saved, Settings};
 use crate::sessions::{Phase, Running};
 
@@ -60,9 +63,13 @@ impl RunningAccount {
         });
         let name = notices::name_of(saved, running.user_id);
         let message = match (running.phase, &running.game_id) {
-            (Phase::Failed, Some(_)) => Some(notices::could_not_join(name)),
-            (Phase::Failed, None) => Some(notices::not_joined_yet(name, running.hidden)),
-            _ => running.reason,
+            (Phase::Failed, Some(_)) => Some(notices::could_not_join(&name)),
+            (Phase::Failed, None) => Some(notices::not_joined_yet(&name, running.hidden)),
+            // Games can write names into it.
+            _ => running.reason.map(|reason| {
+                let hide = Hide::new(None, names_to_hide(saved));
+                shortened(hide.clean(&reason), LONGEST_REASON)
+            }),
         };
         RunningAccount {
             user_id: running.user_id,
@@ -103,6 +110,29 @@ mod tests {
             hidden: user_id != 1,
             reason: None,
         }
+    }
+
+    #[test]
+    fn in_streamer_mode_no_name_is_in_the_reason() {
+        let mut saved = Saved {
+            accounts: vec![account(1, "NovaBuilds")],
+            ..Saved::default()
+        };
+        let message = |saved: &Saved, reason: &str| {
+            let running = Running {
+                reason: Some(reason.into()),
+                ..running(1, Some(1818), Some(1), Phase::Disconnected)
+            };
+            let account = RunningAccount::new(running, saved, &Names::new());
+            account.message.unwrap()
+        };
+        let reason = "NovaBuilds was kicked by @novabuilds";
+        assert_eq!(message(&saved, reason), reason);
+        saved.settings.streamer_mode = true;
+        assert_eq!(message(&saved, reason), "N... was kicked by @N...");
+        let long = format!("{} NovaBuilds", "x".repeat(110));
+        assert!(!message(&saved, &long).contains("No"));
+        assert_eq!(message(&saved, &"x ".repeat(200)).chars().count(), 120);
     }
 
     /// With a value in every field, and every phase.

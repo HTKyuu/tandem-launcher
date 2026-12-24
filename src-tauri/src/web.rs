@@ -222,15 +222,22 @@ impl Web {
         user_id: u64,
         others: &[u64],
     ) -> Reply<HashMap<u64, Friendship>, FriendError> {
-        let ids: Vec<String> = others.iter().map(u64::to_string).collect();
-        let path = format!(
-            "/v1/users/{user_id}/friends/statuses?userIds={}",
-            ids.join(",")
-        );
-        let request = self.client.get(self.url("friends", &path));
         let mut session = Session::new(s);
-        let found = self.ask_for_friendships(request, &mut session).await;
-        session.reply(found)
+        let mut found = HashMap::new();
+        // An address can't be of any length.
+        for group in others.chunks(100) {
+            let ids: Vec<String> = group.iter().map(u64::to_string).collect();
+            let path = format!(
+                "/v1/users/{user_id}/friends/statuses?userIds={}",
+                ids.join(",")
+            );
+            let request = self.client.get(self.url("friends", &path));
+            match self.ask_for_friendships(request, &mut session).await {
+                Ok(more) => found.extend(more),
+                Err(error) => return session.reply(Err(error)),
+            }
+        }
+        session.reply(Ok(found))
     }
 
     async fn ask_for_friendships(
@@ -710,6 +717,27 @@ mod tests {
             (4, Friendship::RequestReceived),
         ];
         assert_eq!(reply.value, Ok(HashMap::from(expected)));
+    }
+
+    #[tokio::test]
+    async fn friendships_are_asked_for_in_groups_of_100() {
+        let server = MockServer::start().await;
+        let of = |id: u64| json!({"data": [{"id": id, "status": 1}]});
+        for (id, last) in [(1, "100"), (101, "101")] {
+            Mock::given(move |asked: &wiremock::Request| {
+                asked.url.query().unwrap().ends_with(last)
+            })
+            .respond_with(ok(of(id)))
+            .mount(&server)
+            .await;
+        }
+        let others: Vec<u64> = (1..=101).collect();
+        let web = Web::with_base(&server.uri());
+        let reply = web.friendships(&secret(), 7, &others).await;
+
+        let friends = [1, 101].map(|id| (id, Friendship::Friends));
+        assert_eq!(reply.value, Ok(HashMap::from(friends)));
+        assert_eq!(requests(&server).await.len(), 2);
     }
 
     #[tokio::test]

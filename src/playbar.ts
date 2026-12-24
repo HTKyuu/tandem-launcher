@@ -7,6 +7,7 @@ import { addAccountButton, openLogin, watchLogin } from "./login";
 import { isPrivateServer, placeIn } from "./place";
 import { reorder } from "./reorder";
 import { load, orderAccounts, play, type Account, type Game, type Settings, type Snapshot } from "./state";
+import { shownAccounts } from "./streamer";
 
 const MOST_FACES = 5;
 const CLOSE_ROBLOX_ONCE = "Close Roblox once so several windows can work.";
@@ -164,7 +165,7 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
       for (let asked: number[] | null = null; asked !== order; ) {
         asked = order;
         const saved = await orderAccounts(asked!);
-        state = { ...state!, accounts: saved };
+        state = { ...state!, accounts: shownAccounts(saved) };
       }
     } catch (error) {
       console.error(error);

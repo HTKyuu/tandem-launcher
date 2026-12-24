@@ -42,6 +42,12 @@ export function showNotice(text: string): void {
   restart(notice, SHOWN_MS);
 }
 
+/** They may have names in them that mustn't be seen anymore. */
+export function closeNotices(): void {
+  if (notices.contains(document.activeElement)) before?.focus();
+  for (const notice of shown) close(notice, true);
+}
+
 window.addEventListener("focus", () => {
   for (const notice of shown) restart(notice, notice.left);
 });

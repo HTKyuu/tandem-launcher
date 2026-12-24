@@ -21,6 +21,7 @@ const COMMANDS: &[&str] = &[
     "friending",
     "load",
     "details",
+    "logs",
     "minimize",
     "toggle_maximize",
     "close_window",

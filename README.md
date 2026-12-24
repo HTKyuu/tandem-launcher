@@ -2,17 +2,20 @@
 
 Starts several of your own Roblox accounts side by side, so you can test your multiplayer game alone. Pick accounts, pick a game, press Play once: each joins in a Roblox of its own, all in the same server if you want. The ones that only stand there stay hidden and need very little.
 
-It doesn't change Roblox's program: no injected code, no pretended key presses. While a hidden account starts, two settings of Roblox are different for a few seconds, see [What hidden accounts do differently](#what-hidden-accounts-do-differently).
+It doesn't change Roblox's program: no injected code, no pretended key presses. While an account starts hidden or with *Potato graphics*, some settings of Roblox are different for a few seconds, see [What hidden accounts do differently](#what-hidden-accounts-do-differently).
 
 ## Use it
 
 1. Close all Roblox windows, then start Tandem Launcher.
-2. Click the icon at the top right and choose **Add account**. You log in on Roblox's own page. The launcher doesn't read your password, only the login that Roblox gives out afterwards.
+2. Click the icon at the top right and choose **Add account**. With more than seven accounts, the **+** next to them opens all of them, with a search. You log in on Roblox's own page. The launcher doesn't read your password, only the login that Roblox gives out afterwards.
 3. Choose accounts at the bottom, choose a saved game or paste a place ID or game link, and press **Play**.
 4. **Home** shows what is running. You can copy the place ID and game ID there. The **three dots** at an account show or hide its window, let it rejoin or restart, close it, and open **Details** with its processor, memory and graphics use.
 5. **Performance** shows what all accounts use together, and each of them in a table.
 6. **Friends** makes accounts friends with each other: select them and press **Make friends**. Friends that are there already are skipped.
 7. Drag your main account to the first place in the account list, or move it with Ctrl and the arrow keys. In **Settings**, *Same server* puts accounts you start together into one server, and is off by default. *Roblox windows* decides which windows you see: *Hide all* (the default), *Only first shown* or *Show all*. That counts for accounts you start next. Hidden ones are muted.
+8. *Streamer mode* in **Settings** shows only the first letter of your accounts' names. Their pictures stay.
+9. *Developer mode* in **Settings** adds **Logs** to the three dots of an account: when it joined or was kicked, and what your game's scripts print, warn and get wrong on its side. *Everything* shows all that Roblox writes down. Logins, your Windows user name and addresses are left out.
+10. *Potato graphics* in **Settings** starts all accounts, also shown ones, with the lowest graphics Roblox allows: no anti-aliasing, no grass, simple textures and models, a gray sky and light that doesn't change. Accounts that run already get it when they rejoin or restart.
 
 While accounts you started here are running, closing the launcher's window only hides it. It goes on in the tray, because without it a new Roblox window closes the others. The same goes while accounts are being made friends. Click the tray icon to open it again, or right-click it and choose **Quit**. If you can't find the icon, start the launcher again: that shows the window.
 
@@ -22,7 +25,7 @@ In all other cases closing the window quits the launcher, also if a Roblox windo
 
 An account that starts hidden needs less of your PC:
 
-- **It draws with Vulkan.** Windows then reserves about 1 GB for it instead of 1.5 GB. For this the launcher writes `ClientSettings\ClientAppSettings.json` next to Roblox's program, with a flag that Roblox allows. Flags you have there yourself stay.
+- **It draws with Vulkan.** Windows then reserves about 1 GB for it instead of 1.5 GB. For this the launcher writes `ClientSettings\ClientAppSettings.json` next to Roblox's program, with a flag that Roblox allows. Flags you have there yourself stay. With *Potato graphics* on, the flags for that are written there too, also for accounts that start shown.
 - **It has an FPS cap**, 15 unless you choose 30 or 60 in **Settings**. For this the launcher changes `FramerateCap` in Roblox's own `GlobalBasicSettings_….xml`.
 - **It has a RAM limit**, 150 MB unless you choose another one or *Off*. This one isn't in a file. It ends when you show the window.
 
@@ -37,11 +40,11 @@ If you show such an account, it keeps Vulkan and the cap. Choose **Rejoin server
 - Don't open Roblox yourself while an account is starting: the launcher could take that window for the account's.
 - Roblox is always started directly, not through Fishstrap or others like it.
 - With *Same server* on, if Roblox doesn't tell within a minute which server the first account is in, the others join any server. The launcher says so.
-- Up to 50 accounts, as many of them at once as your PC has room for. **Home** says about how many more fit, and Play asks before it starts too many.
-- A hidden account needs about 150 MB of memory, no graphics power and about an eighth of a processor core, but Windows reserves about 1 GB for each. So many accounts need a big page file. Each also keeps about 160 MB of video memory. While it joins, an account needs up to 3 GB for a moment. This was measured with one hidden account for a few minutes, not with 50.
+- As many accounts at once as your PC has room for. **Performance** says about how many more fit, and Play asks before it starts too many.
+- A hidden account needs about 150 MB of memory, no graphics power and about an eighth of a processor core, but Windows reserves about 1 GB for each. So many accounts need a big page file. Each also keeps about 160 MB of video memory. While it joins, an account needs up to 3 GB for a moment. This was measured with one hidden account for a few minutes.
 - A window that was maximized comes back in its normal size if the account started hidden. Otherwise it would stay white.
 - If you quit the launcher and leave Roblox open, the windows of accounts that started hidden can turn white when you minimize and open them again. Only the launcher prevents that. Then close that Roblox and start the account again.
-- Roblox kicks accounts that stand idle for 20 minutes. The launcher then says **Kicked for idling**. *Rejoin after an idle kick* in Settings lets them join again, and is off by default. The launcher recognizes such a kick from reports about Roblox, it hasn't been tried with a real one.
+- Roblox kicks accounts that stand idle for 20 minutes. The launcher then says **Kicked for idling**. *Auto rejoin* in Settings lets them join again, and is off by default. It also counts for lost connections, and for hidden accounts whose Roblox crashes. If the internet is out, it goes on until that is back, otherwise it gives up after three times in a row. It leaves alone who was kicked by the game or whose server was closed, if Roblox's log says so. If it gives no reason, the account joins again.
 - Each account sends one friend request per second. If Roblox says that's too many, only that account waits, 15 seconds at first and then longer and longer. After six times in a row it gives up. Roblox doesn't say how much it allows, and these requests aren't in its public documentation, so they can stop working. If Roblox wants a human check, the launcher says so, and you do it on roblox.com.
 - The app isn't signed, so Windows may warn you when you install it.
 
@@ -58,7 +61,7 @@ If one of them is damaged, it is kept as a copy with `.bad` in its name. The lau
 
 The window for logging in uses a temporary folder in `%TEMP%\tandem-launcher-login`. It holds the Roblox login while you log in. It is deleted after the login, or at the launcher's next start if that didn't work. If you remove the launcher before that, the folder stays, and you can delete it yourself.
 
-Logins are only ever sent to Roblox. **Sign out**, the door next to an account at the top right or the button in Settings, deletes an account and its login from the two files above. After uninstalling, your saved logins stay on this PC unless you tick `Delete the application data` in the uninstaller.
+Logins are only ever sent to Roblox. **Sign out**, the door next to an account at the top right or the button in the list of all accounts, deletes an account and its login from the two files above. After uninstalling, your saved logins stay on this PC unless you tick `Delete the application data` in the uninstaller.
 
 ## Build it
 

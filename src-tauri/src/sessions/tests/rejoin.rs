@@ -179,8 +179,8 @@ async fn without_a_code_the_sentence_decides_before_the_time() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_kick_by_the_game_never_rejoins() {
-    for code in [KICKED_BY_THE_GAME, 277, 288] {
+async fn what_somebody_ended_never_rejoins() {
+    for code in [KICKED_BY_THE_GAME, 264, 285, 288] {
         let (sessions, fake, mut notices) = in_game(&[1], true).await;
         sessions.set_rejoin(true);
         // Just when Roblox would kick it for idling.
@@ -512,7 +512,7 @@ fn three_tries() -> [(Option<u64>, Option<String>); 3] {
 #[tokio::test(start_paused = true)]
 async fn auto_rejoin_stops_after_three() {
     // It can't be opened, or it never gets into the game.
-    for error in [Some(PlayError::NoConnection), None] {
+    for error in [Some(PlayError::TooManyRequests), None] {
         let (sessions, fake, mut notices) = in_game(&[1], true).await;
         sessions.set_rejoin(true);
         if let Some(error) = error {
@@ -542,7 +542,7 @@ async fn auto_rejoin_stops_after_three() {
 async fn a_row_without_roblox_can_be_closed() {
     let (sessions, fake, _notices) = in_game(&[1], true).await;
     sessions.set_rejoin(true);
-    fake.state().errors.insert(1, PlayError::NoConnection);
+    fake.state().errors.insert(1, PlayError::TooManyRequests);
     idle_kick(&fake, 1).await;
     sleep(MINUTE).await;
     assert_eq!(one(&sessions).phase, Phase::Kicked);
@@ -948,7 +948,7 @@ async fn an_update_during_a_rejoin_keeps_its_server() {
             fake.update(1, false).await;
             join(&fake, 1, &server_of(1)).await;
         } else {
-            fake.end(1, Err(PlayError::NoConnection)).await;
+            fake.end(1, Err(PlayError::Other)).await;
         }
         sleep(MINUTE / 2).await;
 
@@ -979,4 +979,160 @@ async fn a_failed_teleport_after_a_rejoin_is_left_alone() {
 
     assert_eq!(one(&sessions).phase, Phase::Failed);
     assert_eq!(starts_again(&fake, 1).len(), 1);
+}
+
+const LOST: u32 = 277;
+
+/// The connection breaks. Until that is noted.
+async fn lose_connection(fake: &Fake, user_id: u64) {
+    fake.say(user_id, reason(Some(LOST), None)).await;
+    disconnect(fake, user_id).await;
+    sleep(5 * SECOND).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_connection_rejoins_if_the_person_wants_that() {
+    let said = [
+        vec![reason(Some(LOST), None)],
+        // The client may answer with a code of its own.
+        vec![reason(Some(285), None), reason(Some(LOST), None)],
+        vec![reason(None, Some("Lost connection to the server"))],
+        // No reason at all.
+        vec![],
+    ];
+    for lines in said {
+        for wanted in [true, false] {
+            let (sessions, fake, mut notices) = in_game(&[1], true).await;
+            sessions.set_rejoin(wanted);
+            sleep(3 * MINUTE).await;
+            for line in &lines {
+                fake.say(1, line.clone()).await;
+            }
+            disconnect(&fake, 1).await;
+            sleep(5 * SECOND).await;
+            if !wanted {
+                assert_eq!(one(&sessions).phase, Phase::Disconnected);
+                sleep(60 * MINUTE).await;
+                assert_eq!(starts_again(&fake, 1), []);
+                continue;
+            }
+            sleep(5 * SECOND).await;
+            assert_eq!(starts_again(&fake, 1), three_tries()[..1], "{lines:?}");
+            join(&fake, 1, &server_of(1)).await;
+            sleep(MINUTE).await;
+            assert_eq!(one(&sessions).phase, Phase::InGame);
+            assert!(one(&sessions).hidden);
+            assert_eq!(all(&mut notices), []);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_breaks_again_and_again_is_left_alone() {
+    let (sessions, fake, mut notices) = in_game(&[1], true).await;
+    sessions.set_rejoin(true);
+    for _ in 0..4 {
+        lose_connection(&fake, 1).await;
+        sleep(20 * SECOND).await;
+        if starts_again(&fake, 1).len() < 3 || one(&sessions).phase != Phase::Disconnected {
+            join(&fake, 1, &server_of(1)).await;
+            sleep(MINUTE).await;
+        }
+    }
+    sleep(60 * MINUTE).await;
+
+    assert_eq!(starts_again(&fake, 1), three_tries());
+    assert_eq!(all(&mut notices), [Notice::RejoinFailed(1)]);
+    assert_eq!(one(&sessions).phase, Phase::Disconnected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_internet_it_goes_on_until_that_is_back() {
+    let (sessions, fake, mut notices) = in_game(&[1], true).await;
+    sessions.set_rejoin(true);
+    fake.state().errors.insert(1, PlayError::NoConnection);
+    lose_connection(&fake, 1).await;
+    sleep(30 * MINUTE).await;
+
+    // It isn't called an idle kick meanwhile.
+    assert_eq!(one(&sessions).phase, Phase::Disconnected);
+    assert_eq!(sessions.open(), 1);
+    assert_eq!(all(&mut notices), []);
+    let tries = starts_again(&fake, 1).len();
+    assert!((50..=61).contains(&tries), "{tries}");
+
+    fake.state().errors.clear();
+    sleep(MINUTE).await;
+    assert_eq!(starts_again(&fake, 1).last(), Some(&three_tries()[0]));
+    join(&fake, 1, &server_of(1)).await;
+    assert_eq!(one(&sessions).phase, Phase::InGame);
+
+    // All tries are still there.
+    fake.state().errors.insert(1, PlayError::TooManyRequests);
+    let before = starts_again(&fake, 1).len();
+    sleep(11 * MINUTE).await;
+    lose_connection(&fake, 1).await;
+    sleep(10 * MINUTE).await;
+    assert_eq!(starts_again(&fake, 1).len(), before + 3);
+    assert_eq!(all(&mut notices), [Notice::RejoinFailed(1)]);
+    // Without a Roblox and without a plan it doesn't count as open.
+    assert_eq!(sessions.open(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn turning_it_off_ends_the_waiting_for_the_internet() {
+    let (sessions, fake, _notices) = in_game(&[1], true).await;
+    sessions.set_rejoin(true);
+    fake.state().errors.insert(1, PlayError::NoConnection);
+    lose_connection(&fake, 1).await;
+    sleep(MINUTE).await;
+    sessions.set_rejoin(false);
+    let before = starts_again(&fake, 1).len();
+    sleep(60 * MINUTE).await;
+    assert_eq!(starts_again(&fake, 1).len(), before);
+    assert_eq!(sessions.open(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hidden_one_that_crashes_in_the_game_rejoins() {
+    for (hidden, wanted) in [(true, true), (true, false), (false, true)] {
+        let (sessions, fake, mut notices) = in_game(&[1], hidden).await;
+        sessions.set_rejoin(wanted);
+        sleep(3 * MINUTE).await;
+
+        fake.end(1, Ok(())).await;
+        sleep(10 * SECOND).await;
+
+        // The person may have closed a window that was shown.
+        let rejoins = hidden && wanted;
+        let tries = usize::from(rejoins);
+        assert_eq!(starts_again(&fake, 1), three_tries()[..tries]);
+        assert_eq!(sessions.running().len(), tries);
+        assert_eq!(all(&mut notices), []);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_that_ends_just_after_a_kick_by_the_game_goes() {
+    for (code, tries) in [(KICKED_BY_THE_GAME, 0), (LOST, 1), (IDLE, 1)] {
+        let (sessions, fake, _notices) = in_game(&[1], true).await;
+        sessions.set_rejoin(true);
+        fake.say(1, reason(Some(code), None)).await;
+        sleep(SECOND).await;
+        fake.end(1, Ok(())).await;
+        sleep(10 * SECOND).await;
+        assert_eq!(starts_again(&fake, 1).len(), tries, "{code}");
+        assert_eq!(sessions.running().len(), tries);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_the_person_closes_never_rejoins() {
+    let (sessions, fake, _notices) = in_game(&[1], true).await;
+    sessions.set_rejoin(true);
+    sleep(3 * MINUTE).await;
+    sessions.close(1).await;
+    sleep(MINUTE).await;
+    assert_eq!(starts_again(&fake, 1), []);
+    assert_eq!(sessions.running(), []);
 }

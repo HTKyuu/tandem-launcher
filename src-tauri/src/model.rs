@@ -88,13 +88,19 @@ pub struct Settings {
     /// Of the launcher's own window, in percent.
     #[serde(deserialize_with = "percent")]
     pub transparency: u8,
-    /// Whether an account joins again after Roblox kicked it for idling.
+    /// Whether accounts start with the lowest graphics Roblox allows.
+    pub potato_graphics: bool,
+    /// Whether an account joins again after an idle kick or a lost connection.
     pub rejoin: bool,
     /// Of accounts that start hidden.
     pub fps_cap: FpsCap,
     /// How many MB of RAM each hidden account may have. None is no limit.
     #[serde(deserialize_with = "ram_limit")]
     pub ram_limit: Option<u16>,
+    /// Whether names are hidden, up to the first letter.
+    pub streamer_mode: bool,
+    /// Whether the logs can be seen.
+    pub developer_mode: bool,
 }
 
 /// Frames per second.
@@ -151,9 +157,12 @@ impl Default for Settings {
             last_place: None,
             windows: Windows::default(),
             transparency: 0,
+            potato_graphics: false,
             rejoin: false,
             fps_cap: FpsCap::default(),
             ram_limit: Some(150),
+            streamer_mode: false,
+            developer_mode: false,
         }
     }
 }

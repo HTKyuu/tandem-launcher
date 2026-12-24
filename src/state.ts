@@ -34,12 +34,18 @@ export type Settings = {
   windows: "hideAll" | "onlyMain" | "showAll";
   /** Of the launcher's own window, 0 to 100. */
   transparency: number;
-  /** Whether an account joins again after Roblox kicked it for idling. */
+  /** Whether accounts start with the lowest graphics Roblox allows. */
+  potatoGraphics: boolean;
+  /** Whether an account joins again after an idle kick or a lost connection. */
   rejoin: boolean;
   /** Frames per second of accounts that start hidden. */
   fpsCap: 15 | 30 | 60;
   /** How many MB of RAM each hidden account may have, 100 to 500. null is no limit. */
   ramLimit: number | null;
+  /** Whether only the first letter of names is shown, see streamer.ts. */
+  streamerMode: boolean;
+  /** Whether the logs of accounts can be opened. */
+  developerMode: boolean;
 };
 
 export type Running = {
@@ -218,6 +224,23 @@ export const load = () => invoke<Load>("load");
 
 /** null if the account's Roblox isn't open. */
 export const details = (userId: number) => invoke<Details | null>("details", { userId });
+
+export type LogLine = {
+  /** null if it goes on from the line before. */
+  time: string | null;
+  /** "other" only when everything is asked for. */
+  kind: "event" | "print" | "warning" | "error" | "other";
+  text: string;
+};
+
+/** Only Rust knows what is in there. */
+export type LogProgress = { log: string };
+
+/** What an account's Roblox has written down since `from`: what happened in the
+ * game and what the game printed, or everything. `fresh` lines take the place of
+ * those before. null without a log, and without developer mode. */
+export const logs = (userId: number, from: LogProgress | null, everything: boolean) =>
+  invoke<{ progress: LogProgress; fresh: boolean; lines: LogLine[] } | null>("logs", { userId, from, everything });
 
 /** How the accounts get on that are made friends with each other. */
 export type FriendProgress = {

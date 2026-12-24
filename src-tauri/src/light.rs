@@ -1,6 +1,6 @@
-//! Lets a Roblox client that starts hidden need less of the computer, with two
-//! files that Roblox reads for a moment while it starts: the flags it officially
-//! allows and its own settings.
+//! Lets a Roblox client that starts need less of the computer, with two files that
+//! Roblox reads for a moment while it starts: the flags it officially allows and its
+//! own settings.
 //!
 //! All clients share these files. So they only differ for that moment, and get
 //! back what they had. What was changed is noted in a file of the launcher
@@ -26,6 +26,27 @@ const VULKAN: &str = "FFlagDebugGraphicsPreferVulkan";
 const OTHERS: [&str; 2] = [
     "FFlagDebugGraphicsPreferD3D11",
     "FFlagDebugGraphicsPreferOpenGL",
+];
+/// Potato graphics: the lowest that the flags of Roblox's official list allow. It
+/// ignores those that aren't on the list, see
+/// https://devforum.roblox.com/t/allowlist-for-local-client-configuration-via-fast-flags/3966569
+const POTATO: [(&str, &str); 13] = [
+    ("DFIntDebugFRMQualityLevelOverride", "1"),
+    ("DFFlagTextureQualityOverrideEnabled", "True"),
+    ("DFIntTextureQualityOverride", "0"),
+    // One sample is no anti-aliasing.
+    ("FIntDebugForceMSAASamples", "1"),
+    // The light stays as it is.
+    ("DFFlagDebugPauseVoxelizer", "True"),
+    ("FFlagDebugSkyGray", "True"),
+    ("FIntFRMMinGrassDistance", "0"),
+    ("FIntFRMMaxGrassDistance", "0"),
+    ("FIntGrassMovementReducedMotionFactor", "0"),
+    // From this distance on models are drawn simpler.
+    ("DFIntCSGLevelOfDetailSwitchingDistance", "0"),
+    ("DFIntCSGLevelOfDetailSwitchingDistanceL12", "0"),
+    ("DFIntCSGLevelOfDetailSwitchingDistanceL23", "0"),
+    ("DFIntCSGLevelOfDetailSwitchingDistanceL34", "0"),
 ];
 const FPS_CAP: (&str, &str) = (r#"<int name="FramerateCap">"#, "</int>");
 
@@ -54,6 +75,16 @@ struct Cap {
     now: Vec<String>,
 }
 
+/// How the next client starts.
+#[derive(Clone, Copy, Default)]
+pub struct Start {
+    pub vulkan: bool,
+    /// The lowest graphics there are.
+    pub potato: bool,
+    /// At most so many frames per second.
+    pub fps: Option<u32>,
+}
+
 pub struct Light {
     /// Roblox's own folder.
     roblox: PathBuf,
@@ -72,18 +103,24 @@ impl Light {
         }
     }
 
-    /// The next client that starts gets at most so many frames per second. It also
-    /// draws with Vulkan if `version` is given, the folder of its program. What
-    /// doesn't work out is left as it is: the client then only needs more.
-    pub fn prepare(&self, version: Option<&Path>, fps: u32) {
+    /// For the next client that starts. `version` is the folder of its program,
+    /// without it there is only the frame limit. What doesn't work out is left as it
+    /// is: the client then only needs more.
+    pub fn prepare(&self, version: Option<&Path>, start: Start) {
         let mut starts = self.lock();
         let Ok(known) = with_retries(|| self.undo()) else {
             return;
         };
         let changes = Changes {
-            flags: version.and_then(|version| with_vulkan(version.join(FLAGS))),
-            cap: newest_settings(&self.roblox)
-                .and_then(|(number, file)| capped(number, &file, fps, known.as_ref()))
+            flags: version
+                .filter(|_| start.vulkan || start.potato)
+                .and_then(|version| with_flags(version.join(FLAGS), start)),
+            cap: start
+                .fps
+                .and_then(|fps| {
+                    let (number, file) = newest_settings(&self.roblox)?;
+                    capped(number, &file, fps, known.as_ref())
+                })
                 .or(known),
         };
         // Never changes what couldn't be undone.
@@ -95,7 +132,9 @@ impl Light {
             let _ = flags.file.parent().map(fs::create_dir_all);
             let _ = write(&flags.file, flags.now.as_bytes());
         }
-        if let Some((_, file)) = newest_settings(&self.roblox) {
+        if let Some(fps) = start.fps
+            && let Some((_, file)) = newest_settings(&self.roblox)
+        {
             let _ = change_cap(&file, |_| Some(fps.to_string()));
         }
     }
@@ -114,6 +153,11 @@ impl Light {
         if !*self.lock() {
             let _ = self.undo();
         }
+    }
+
+    /// Whether a client starts that has to find changed files.
+    pub fn is_prepared(&self) -> bool {
+        *self.lock()
     }
 
     pub fn is_noted(&self) -> bool {
@@ -203,8 +247,8 @@ impl Flags {
     }
 }
 
-/// The person's own flags, and Vulkan. None if they can't be read.
-fn with_vulkan(file: PathBuf) -> Option<Flags> {
+/// The person's own flags, and those for this start. None if they can't be read.
+fn with_flags(file: PathBuf, start: Start) -> Option<Flags> {
     let before = match fs::read_to_string(&file) {
         Ok(before) => Some(before),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -214,10 +258,15 @@ fn with_vulkan(file: PathBuf) -> Option<Flags> {
         Some(before) => serde_json::from_str(before).ok()?,
         None => Map::new(),
     };
-    for other in OTHERS {
-        flags.remove(other);
+    if start.vulkan {
+        for other in OTHERS {
+            flags.remove(other);
+        }
+        flags.insert(VULKAN.into(), "True".into());
     }
-    flags.insert(VULKAN.into(), "True".into());
+    if start.potato {
+        flags.extend(POTATO.map(|(name, value)| (name.into(), value.into())));
+    }
     let now = serde_json::to_string(&flags).ok()?;
     Some(Flags { file, before, now })
 }
@@ -323,7 +372,15 @@ mod tests {
         }
 
         fn prepare(&self, fps: u32) {
-            self.light.prepare(Some(&self.path("version-1")), fps);
+            self.start(Start {
+                vulkan: true,
+                potato: false,
+                fps: Some(fps),
+            });
+        }
+
+        fn start(&self, start: Start) {
+            self.light.prepare(Some(&self.path("version-1")), start);
         }
 
         fn settings(&self) -> String {
@@ -366,6 +423,59 @@ mod tests {
         assert!(test.is_as_before());
         test.light.put_back();
         assert!(test.is_as_before());
+    }
+
+    #[test]
+    fn potato_graphics_come_alone_or_with_the_rest() {
+        let test = Test::new();
+        fs::create_dir(test.path("version-1/ClientSettings")).unwrap();
+        let own = r#"{"FFlagDebugSkyGray":"False","FFlagDebugGraphicsPreferD3D11":"True"}"#;
+        fs::write(test.flags_file(), own).unwrap();
+        let mut expected: Map<String, Value> = serde_json::from_str(own).unwrap();
+        expected.extend(POTATO.map(|(name, value)| (name.into(), value.into())));
+
+        // A shown one draws as the person wants, without a frame limit.
+        test.start(Start {
+            potato: true,
+            ..Start::default()
+        });
+        assert!(test.light.is_prepared());
+        assert_eq!(test.flags(), Value::Object(expected.clone()));
+        assert_eq!(test.settings(), SETTINGS);
+        assert!(test.light.put_back());
+        assert!(!test.light.is_prepared() && !test.light.is_noted());
+        assert_eq!(fs::read_to_string(test.flags_file()).unwrap(), own);
+
+        test.start(Start {
+            vulkan: true,
+            potato: true,
+            fps: Some(15),
+        });
+        expected.remove("FFlagDebugGraphicsPreferD3D11");
+        expected.insert(VULKAN.into(), "True".into());
+        assert_eq!(test.flags(), Value::Object(expected));
+        assert_eq!(test.settings(), SETTINGS.replace("240", "15"));
+        // The launcher crashed meanwhile.
+        Test::launcher(&test.dir).put_back();
+        assert_eq!(fs::read_to_string(test.flags_file()).unwrap(), own);
+        assert_eq!(test.settings(), SETTINGS);
+    }
+
+    /// A shown one starts while a hidden one with a cap still runs.
+    #[test]
+    fn potato_graphics_alone_keep_looking_after_a_cap() {
+        let test = Test::new();
+        test.prepare(15);
+        test.light.put_back();
+        test.start(Start {
+            potato: true,
+            ..Start::default()
+        });
+        assert_eq!(test.settings(), SETTINGS);
+        test.light.put_back();
+        test.save("15");
+        test.light.look_after();
+        assert_eq!(test.settings(), SETTINGS);
     }
 
     #[test]
@@ -547,7 +657,12 @@ mod tests {
     #[test]
     fn without_a_version_only_the_frames_are_limited() {
         let test = Test::new();
-        test.light.prepare(None, 30);
+        let start = Start {
+            vulkan: true,
+            potato: true,
+            fps: Some(30),
+        };
+        test.light.prepare(None, start);
         assert_eq!(test.settings(), SETTINGS.replace("240", "30"));
         assert!(!test.flags_file().exists());
         test.light.put_back();

@@ -1,5 +1,5 @@
 //! Closes accounts and starts them again: because the person wants it, or by
-//! itself after Roblox kicked one for idling.
+//! itself after Roblox kicked one for idling or its connection broke.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -19,6 +19,9 @@ const STAYED_AFTER: Duration = Duration::from_secs(10 * 60);
 /// How long nothing is tried after a failed try, because Roblox or the internet
 /// may need a moment.
 const TRY_AGAIN_AFTER: Duration = Duration::from_secs(10);
+/// The same while Roblox can't be reached at all. Such a try doesn't count, so it
+/// goes on until the internet is back.
+const OFFLINE_FOR: Duration = Duration::from_secs(30);
 /// How long the others wait for one that doesn't close. Roblox gets 5 seconds to
 /// do it by itself, and is ended then.
 const CLOSE_WITHIN: Duration = Duration::from_secs(15);
@@ -35,7 +38,7 @@ pub(super) struct Again {
 #[derive(Default)]
 pub(super) struct Tries {
     count: u32,
-    /// Where it was kicked.
+    /// Where it fell out.
     server: Option<String>,
     /// The person chose "Show window" during the last one.
     pub(super) person_looked: bool,
@@ -65,7 +68,8 @@ impl Entry {
 
     /// Whether quitting the launcher would leave a Roblox open or stop a start.
     pub(super) fn is_open_or_starts(&self) -> bool {
-        self.handle.is_some() || self.again.is_some() || self.running.phase != Phase::Kicked
+        let fell_out = matches!(self.running.phase, Phase::Kicked | Phase::Disconnected);
+        self.handle.is_some() || self.again.is_some() || !fell_out
     }
 
     fn rejoins_by_itself(&self) -> bool {
@@ -92,10 +96,39 @@ impl Entry {
     }
 
     /// Stays listed without a client, so that the person sees it.
-    fn stay_kicked(&mut self) {
+    fn stay_listed(&mut self) {
         self.remove_client();
-        self.running.phase = Phase::Kicked;
+        self.running.phase = if self.connection_broke {
+            Phase::Disconnected
+        } else {
+            Phase::Kicked
+        };
         self.know_server();
+    }
+
+    /// Whoever stayed in the game for long has all tries again.
+    fn forget_old_tries(&mut self) {
+        let joined_at = self.window.joined_at;
+        if joined_at.is_some_and(|at| at.elapsed() >= STAYED_AFTER) {
+            self.tries = Tries::default();
+        }
+    }
+
+    /// Its client ended by itself while it was in the game. True if it stays listed
+    /// to rejoin. Nobody can close a hidden window by hand, so then it crashed.
+    pub(super) fn fell_out(&mut self) -> bool {
+        if self.closing || !self.running.hidden {
+            return false;
+        }
+        match self.running.phase {
+            Phase::InGame => self.connection_broke = true,
+            Phase::Kicked => {}
+            Phase::Disconnected if self.connection_broke => {}
+            _ => return false,
+        }
+        self.forget_old_tries();
+        self.stay_listed();
+        true
     }
 
     /// "Rejoin server" needs the game id also after a failed try.
@@ -118,25 +151,25 @@ impl Entry {
         let stays = (self.rejoins_by_itself() || self.did_not_get_in())
             && (self.running.hidden || update_failed);
         if stays {
-            self.stay_kicked();
+            self.stay_listed();
         }
         stays
     }
 
-    /// What follows after an idle kick or a failed try. None if it is neither.
-    fn next_try(&mut self, is_wanted: bool) -> Option<Next> {
+    /// What follows after an idle kick, a lost connection or a failed try. None if
+    /// it is none of them.
+    fn next_try(&mut self, is_wanted: bool, is_offline: bool) -> Option<Next> {
         match self.running.phase {
-            Phase::Kicked => {
-                let joined_at = self.window.joined_at;
-                if joined_at.is_some_and(|at| at.elapsed() >= STAYED_AFTER) {
-                    self.tries = Tries::default();
-                }
-            }
+            Phase::Kicked => self.forget_old_tries(),
+            Phase::Disconnected if self.connection_broke => self.forget_old_tries(),
             Phase::Failed if self.did_not_get_in() => self.know_server(),
             _ => return None,
         }
         if !is_wanted || self.closing || self.again.is_some() {
             return None;
+        }
+        if is_offline {
+            self.tries.count = self.tries.count.saturating_sub(1);
         }
         if self.tries.count == TRIES {
             self.tries = Tries::default();
@@ -153,7 +186,9 @@ impl Entry {
             same_server: is_first,
             by_itself: true,
         });
-        let wait = if is_first {
+        let wait = if is_offline {
+            OFFLINE_FOR
+        } else if is_first {
             Duration::ZERO
         } else {
             TRY_AGAIN_AFTER
@@ -192,7 +227,8 @@ impl<S: Starter + 'static> Sessions<S> {
         });
     }
 
-    /// Whether accounts rejoin by themselves after an idle kick. Off at first.
+    /// Whether accounts rejoin by themselves after an idle kick or a lost
+    /// connection. Off at first.
     pub fn set_rejoin(&self, on: bool) {
         self.inner.rejoins.store(on, Ordering::SeqCst);
     }
@@ -203,16 +239,20 @@ impl<S: Starter + 'static> Inner<S> {
         self.quits.load(Ordering::SeqCst)
     }
 
-    fn rejoins(&self) -> bool {
+    pub(super) fn rejoins(&self) -> bool {
         self.rejoins.load(Ordering::SeqCst) && !self.quits()
     }
 
-    /// Call it when the account may have been kicked for idling, or when a try to
+    /// Call it when the account may have fallen out of its game, or when a try to
     /// rejoin may have failed.
     pub(super) fn rejoin_by_itself(self: &Arc<Self>, run: u64, notices: &Notices) {
+        self.try_next(run, false, notices);
+    }
+
+    fn try_next(self: &Arc<Self>, run: u64, is_offline: bool, notices: &Notices) {
         let next = self.change(|entries| {
             let entry = entries.iter_mut().find(|entry| entry.run == run)?;
-            entry.next_try(self.rejoins())
+            entry.next_try(self.rejoins(), is_offline)
         });
         match next {
             Some(Next::TryAfter(wait)) => {
@@ -231,7 +271,7 @@ impl<S: Starter + 'static> Inner<S> {
     }
 
     /// The account's client is gone or couldn't be opened, and the account stays
-    /// listed as kicked. Tries again unless that can't help.
+    /// listed. Tries again unless that can't help.
     pub(super) fn try_failed(
         self: &Arc<Self>,
         run: u64,
@@ -239,12 +279,13 @@ impl<S: Starter + 'static> Inner<S> {
         notices: &Notices,
     ) {
         let Some(error @ (PlayError::LoginExpired | PlayError::NotInstalled)) = error else {
-            return self.rejoin_by_itself(run, notices);
+            return self.try_next(run, error == Some(PlayError::NoConnection), notices);
         };
         let user_id = self.change(|entries| {
             let mut entries = entries.iter_mut().filter(|entry| entry.run == run);
             // One that starts again by now finds out itself.
-            let entry = entries.find(|entry| entry.running.phase == Phase::Kicked)?;
+            let entry = entries
+                .find(|entry| matches!(entry.running.phase, Phase::Kicked | Phase::Disconnected))?;
             entry.stop_rejoining();
             Some(entry.running.user_id)
         });
@@ -319,7 +360,7 @@ impl<S: Starter + 'static> Inner<S> {
         if turn.by_itself {
             self.update(run, |entry| {
                 entry.again = None;
-                entry.stay_kicked();
+                entry.stay_listed();
             });
             self.try_failed(run, Some(error), notices);
         } else if self.remove(run).is_some() {

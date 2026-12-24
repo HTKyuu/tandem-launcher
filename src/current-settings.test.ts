@@ -16,9 +16,12 @@ const start: Settings = {
   lastPlace: null,
   windows: "hideAll",
   transparency: 0,
+  potatoGraphics: false,
   rejoin: false,
   fpsCap: 15,
   ramLimit: 150,
+  streamerMode: false,
+  developerMode: false,
 };
 
 let page: typeof import("./current-settings");

@@ -4,7 +4,10 @@
 //   s=plain|tone   style
 //   clear=…        transparency, 0 without it
 //   tab=…          home, games, friends, performance or settings
-//   cat=…          the category in Settings: general, look, roblox, performance or accounts
+//   dev            developer mode
+//   streamer       streamer mode
+//   all            opens the list of all accounts
+//   logs           opens the logs of the first account, with dev
 //   n=…            number of accounts, 5 without it
 //   menu           opens the account menu
 //   expired        the second account has to log in again
@@ -22,7 +25,7 @@
 //   games=…        number of saved games, 3 without it
 //   noblur         "Transparency effects" is off in Windows
 //   nostart        Start with Windows can't be switched
-//   ask            opens the question of the third account in Settings
+//   ask            opens the question of the third account in the list of all
 //   fixed          another order of the accounts can't be saved
 //   late=…         milliseconds until an order is saved
 //   notice=…       shows this notice, also several times
@@ -31,7 +34,7 @@
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { placeIn } from "../place";
-import type { Account, Details, Game, Load, Running, Settings, Snapshot, Usage } from "../state";
+import type { Account, Details, Game, Load, LogLine, Running, Settings, Snapshot, Usage } from "../state";
 
 type Phase = Running["phase"];
 
@@ -153,9 +156,12 @@ const state: Snapshot & { revision: number } = {
     lastPlace: lastPlace === "" ? null : Number(lastPlace),
     windows: (query.get("windows") as Settings["windows"] | null) ?? "hideAll",
     transparency: Number(query.get("clear") ?? 0),
+    potatoGraphics: false,
     rejoin: false,
     fpsCap: 15,
     ramLimit: 150,
+    streamerMode: query.has("streamer"),
+    developerMode: query.has("dev"),
   },
   autostart: false,
   windowsTransparency: !query.has("noblur"),
@@ -238,6 +244,8 @@ async function answer(command: string, args: unknown): Promise<unknown> {
       return load();
     case "details":
       return details((args as { userId: number }).userId);
+    case "logs":
+      return logs(args as { from: { at: number } | null; everything: boolean });
     case "toggle_maximize":
       maximized = !maximized;
       return emit("maximized", maximized);
@@ -284,6 +292,37 @@ function load(): Load {
 function details(userId: number): Details | null {
   const one = state.running.find((running) => running.userId === userId);
   return one && isOpen(one) ? { pid: 10_000 + userId * 4, window: { width: 816, height: 638 } } : null;
+}
+
+/** Everything once, and then a print every 3 seconds. */
+function logs({ from, everything }: { from: { at: number } | null; everything: boolean }) {
+  const line = (ago: number, kind: LogLine["kind"], text: string): LogLine => ({
+    time: new Date(Date.now() - ago * 1000).toISOString(),
+    kind,
+    text,
+  });
+  const at = Math.floor(Date.now() / 3000);
+  const progress = { log: "last.log", at };
+  const news = (n: number) => line(0, everything ? "other" : "print", `${everything ? "[Output] " : ""}Wave ${n % 100} started`);
+  if (from) return { progress, fresh: false, lines: from.at < at ? [news(at)] : [] };
+  const lines = everything
+    ? Array.from({ length: 200 }, (_, i) => line(200 - i, "other", `[Graphics] Vulkan frame ${i} presented`))
+    : [
+        line(724, "event", "Joining Harbor Tycoon"),
+        line(719, "event", "Joined Harbor Tycoon"),
+        line(718, "print", "Loading data for the player"),
+        line(716, "print", "Data loaded in 0.42 s"),
+        line(690, "warning", "DataStore request was added to queue. If request queue fills, further requests will be dropped."),
+        line(402, "error", "ServerScriptService.Shop.Handler:41: attempt to index nil with 'Price'"),
+        { time: null, kind: "error" as const, text: "Stack Begin" },
+        { time: null, kind: "error" as const, text: "Script 'ServerScriptService.Shop.Handler', Line 41 - function buy" },
+        { time: null, kind: "error" as const, text: "Stack End" },
+        line(120, "event", "Kicked for idling"),
+        line(96, "event", "Joining Harbor Tycoon"),
+        line(91, "event", "Joined Harbor Tycoon"),
+        line(60, "print", "Wave 12 started"),
+      ];
+  return { progress, fresh: true, lines };
 }
 
 let befriending: { userIds: number[]; began: number } | null = null;
@@ -424,11 +463,17 @@ async function play({ userIds, placeText }: { userIds: number[]; placeText: stri
 function followAddress(): void {
   document.querySelector<HTMLElement>(`#tab-${query.get("tab") ?? "home"}`)?.click();
   if (query.has("menu") || query.has("login")) document.querySelector<HTMLElement>(".me")?.click();
+  // As if the mouse had opened it.
+  (document.activeElement as HTMLElement).blur();
   if (query.has("login")) document.querySelector<HTMLElement>(".add")?.click();
-  const category = query.get("cat") ?? (query.has("ask") ? "accounts" : "general");
-  document.querySelector<HTMLElement>(`#tab-settings-${category}`)?.click();
-  if (query.has("ask")) {
-    document.querySelector<HTMLElement>("#page-settings li:nth-child(3) .quiet")?.click();
+  if (query.has("all") || query.has("ask")) document.querySelector<HTMLElement>(".rest")?.click();
+  if (query.has("ask")) document.querySelector<HTMLElement>(".over li:nth-child(3) .quiet")?.click();
+  if (query.has("logs")) {
+    document.querySelector<HTMLElement>("#page-home li .more")?.click();
+    setTimeout(() => {
+      const entries = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")];
+      entries.find((entry) => entry.textContent === "Logs")?.click();
+    }, 100);
   }
   if (query.get("busy")) {
     setTimeout(() => {

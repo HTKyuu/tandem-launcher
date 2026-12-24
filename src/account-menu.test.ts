@@ -1,5 +1,5 @@
 import { beforeEach, expect, test, vi } from "vitest";
-import { accountMenu, menuView } from "./account-menu";
+import { accountMenu } from "./account-menu";
 import { addAccount, removeAccount, type Account } from "./state";
 
 vi.mock("./state", () => ({ addAccount: vi.fn(), removeAccount: vi.fn() }));
@@ -15,7 +15,8 @@ const accounts = (count: number, over: Partial<Account> = {}): Account[] =>
   }));
 
 function mounted(list: Account[]) {
-  const menu = accountMenu();
+  const all = { open: vi.fn(), close: vi.fn(), toggle: vi.fn() };
+  const menu = accountMenu(all);
   menu.show(list);
   const outside = document.createElement("button");
   document.body.replaceChildren(menu.element, outside);
@@ -28,7 +29,9 @@ function mounted(list: Account[]) {
     expect(button.getAttribute("aria-expanded")).toBe(String(open));
     return open;
   };
-  return { ...menu, button, panel, add, names, isOpen, outside };
+  const more = menu.element.querySelector<HTMLButtonElement>(".rest")!;
+  const every = panel.querySelector<HTMLButtonElement>(".every")!;
+  return { ...menu, all, button, more, every, panel, add, names, isOpen, outside };
 }
 
 const press = (key: string) =>
@@ -39,24 +42,36 @@ beforeEach(() => {
   vi.mocked(removeAccount).mockReset().mockResolvedValue();
 });
 
-test("9 accounts are listed", () => {
-  const list = accounts(9);
-  expect(menuView(list)).toEqual({ kind: "list", accounts: list });
-  expect(mounted(list).names()).toHaveLength(9);
+test("7 accounts are all shown, and nothing says that there are more", () => {
+  const { names, button, more, every } = mounted(accounts(7));
+  expect(names()).toHaveLength(7);
+  expect(button.querySelectorAll(".av")).toHaveLength(7);
+  expect(more.hidden && every.hidden).toBe(true);
 });
 
-test('10 accounts become "Accounts 10/50"', () => {
-  expect(menuView(accounts(10))).toEqual({ kind: "counter", text: "Accounts 10/50" });
-  const { panel, names, add } = mounted(accounts(10));
-  expect(names()).toEqual([]);
-  expect(panel.textContent).toContain("Accounts 10/50");
-  expect(panel.contains(add)).toBe(true);
+test("of 12 accounts 7 are shown, and the others are one click away", () => {
+  const { names, button, more, every, all, isOpen, focusBack } = mounted(accounts(12));
+  expect(names()).toHaveLength(7);
+  expect(button.querySelectorAll(".av")).toHaveLength(7);
+  expect(more.textContent).toBe("+5");
+  expect(every.textContent).toBe("Show all 12");
+  more.click();
+  expect(all.toggle).toHaveBeenCalledOnce();
+  button.click();
+  // Not both at once.
+  expect(all.close).toHaveBeenCalledOnce();
+  every.click();
+  expect(all.open).toHaveBeenCalledOnce();
+  expect(isOpen()).toBe(false);
+  focusBack();
+  expect(document.activeElement).toBe(more);
 });
 
-test("the button shows up to three accounts, and is there without any", () => {
-  expect(mounted(accounts(5)).button.querySelectorAll(".av")).toHaveLength(3);
-  expect(mounted(accounts(1)).button.querySelectorAll(".av")).toHaveLength(1);
-  expect(mounted([]).button.querySelectorAll("svg")).toHaveLength(1);
+test("without any account the button is still there", () => {
+  const { button, focusBack } = mounted([]);
+  expect(button.querySelectorAll("svg")).toHaveLength(1);
+  focusBack();
+  expect(document.activeElement).toBe(button);
 });
 
 test("a name from Roblox stays text", () => {
@@ -65,11 +80,13 @@ test("a name from Roblox stays text", () => {
   expect(panel.querySelector("img")).toBeNull();
 });
 
-test("an account that has to log in again is marked", () => {
+test("an account that is logged out can log in again", () => {
   const [first, second] = accounts(2);
   const { panel } = mounted([first, { ...second, needsLogin: true }]);
-  const rows = [...panel.querySelectorAll("li")].map((row) => row.querySelector("small")?.textContent);
-  expect(rows).toEqual([undefined, "Logged out"]);
+  const rows = [...panel.querySelectorAll("li")].map((row) => row.querySelector<HTMLElement>(".again"));
+  expect(rows[0]).toBeNull();
+  rows[1]!.click();
+  expect(addAccount).toHaveBeenCalledOnce();
 });
 
 test("the focus goes into the menu, and Escape brings it back", () => {
@@ -268,4 +285,14 @@ test("the second click of a double-click doesn't open the login window", () => {
   expect(addAccount).not.toHaveBeenCalled();
   click(add, 1);
   expect(addAccount).toHaveBeenCalledOnce();
+});
+
+test("the focus isn't lost when the circle for the others goes", () => {
+  const { show, element } = signingOut();
+  show(accounts(8));
+  const more = element.querySelector<HTMLElement>(".rest")!;
+  more.focus();
+  expect(document.activeElement).toBe(more);
+  show(accounts(7));
+  expect(document.activeElement).toBe(element.querySelector(".me"));
 });

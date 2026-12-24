@@ -26,6 +26,7 @@ use windows::Win32::Foundation::RECT;
 
 use crate::friends::Friending;
 use crate::lock::{Lock, LockState};
+use crate::log_view::{LogPart, Progress};
 use crate::login;
 use crate::meter::Meter;
 use crate::model::Settings;
@@ -375,6 +376,18 @@ pub async fn details(app: AppHandle, user_id: u64) -> Option<Details> {
         Some(Details { pid, window })
     };
     spawn_blocking(look).await.ok()?
+}
+
+/// What is new in the account's log since `from`, or all of it.
+#[tauri::command]
+pub async fn logs(
+    app: AppHandle,
+    user_id: u64,
+    from: Option<Progress>,
+    everything: bool,
+) -> Option<LogPart> {
+    let path = app.state::<App>().starter.log(user_id)?;
+    launcher(&app).read_log(path, from, everything).await
 }
 
 // These fail only if the window is gone.

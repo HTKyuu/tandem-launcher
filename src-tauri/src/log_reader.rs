@@ -31,7 +31,8 @@ pub enum LogEvent {
     /// Why Roblox ended the connection. One end can bring several of these.
     Disconnected {
         code: Option<u32>,
-        /// Plain text for the person, without links and secrets.
+        /// Plain text for the person, without links and secrets. It can be long:
+        /// names have to be hidden before it is cut, or half of one would stay.
         reason: Option<String>,
         /// Whether the whole sentence speaks of idling, if there is one.
         for_idling: Option<bool>,
@@ -42,7 +43,7 @@ const READ_EVERY: Duration = Duration::from_millis(500);
 /// A longer line is dropped, the lines the launcher needs are short.
 const LONGEST_LINE: usize = 64 * 1024;
 /// Of the reason for the person, in characters.
-const LONGEST_REASON: usize = 120;
+pub(crate) const LONGEST_REASON: usize = 120;
 const LONGEST_WORD: usize = 30;
 /// Numbers with this many digits are ids.
 const DIGITS_OF_AN_ID: usize = 6;
@@ -121,7 +122,7 @@ fn read_end(message: &str) -> Option<LogEvent> {
 }
 
 /// The tag and the message of `time,seconds,thread,level[,word] [tag] message`.
-fn split_line(line: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_line(line: &str) -> Option<(&str, &str)> {
     let (prefix, rest) = line.trim_end().split_once(" [")?;
     if prefix.contains(char::is_whitespace) || prefix.split(',').count() < 4 {
         return None;
@@ -136,18 +137,23 @@ fn speaks_of_idling(sentence: &str) -> Option<bool> {
     (!sentence.is_empty()).then_some(speaks)
 }
 
-/// Shortens the reason and leaves out what looks like a link, an id, a
-/// ticket or a cookie. None if nothing is left.
+/// Leaves out what looks like a link, an id, a ticket or a cookie. None if nothing
+/// is left.
 fn plain_reason(sentence: &str) -> Option<String> {
     let words = sentence.split_whitespace().filter(|word| is_harmless(word));
     let reason = words.collect::<Vec<_>>().join(" ");
-    let mut reason: String = reason.chars().filter(|c| !c.is_control()).collect();
-    if let Some((cut, _)) = reason.char_indices().nth(LONGEST_REASON) {
-        let last = reason[..cut].char_indices().next_back()?.0;
-        reason.truncate(last);
-        reason.push('…');
-    }
+    let reason: String = reason.chars().filter(|c| !c.is_control()).collect();
     (!reason.is_empty()).then_some(reason)
+}
+
+/// At most so many characters.
+pub(crate) fn shortened(mut text: String, most: usize) -> String {
+    if text.chars().count() > most {
+        let cut = text.char_indices().nth(most.saturating_sub(1));
+        text.truncate(cut.map_or(0, |(cut, _)| cut));
+        text.push('…');
+    }
+    text
 }
 
 /// Links have a slash, a dot between letters or a colon inside, and tickets and
@@ -256,7 +262,8 @@ impl Log {
             }
             let mut chunk = vec![0; LONGEST_LINE];
             while let Ok(length @ 1..) = file.read(&mut chunk) {
-                self.lines.add(&chunk[..length], &mut events);
+                let mut hear = |line: &str| events.extend(read_line(line));
+                self.lines.add(&chunk[..length], &mut hear);
             }
         }
         events
@@ -270,15 +277,18 @@ fn is_shorter(file: &mut File) -> io::Result<bool> {
 
 /// Puts lines together from pieces of any size.
 #[derive(Default)]
-struct Lines {
+pub(crate) struct Lines {
     /// The beginning of a line whose end hasn't been read yet.
     unfinished: Vec<u8>,
     /// The current line got too long, so the rest of it is skipped too.
     too_long: bool,
+    /// How much of the current line there was, also if it is skipped.
+    read: usize,
 }
 
 impl Lines {
-    fn add(&mut self, bytes: &[u8], events: &mut Vec<LogEvent>) {
+    /// Calls `each` with every line that is complete.
+    pub(crate) fn add(&mut self, bytes: &[u8], each: &mut impl FnMut(&str)) {
         for piece in bytes.split_inclusive(|&byte| byte == b'\n') {
             self.too_long |= self.unfinished.len() + piece.len() > LONGEST_LINE;
             if self.too_long {
@@ -286,12 +296,19 @@ impl Lines {
             } else {
                 self.unfinished.extend_from_slice(piece);
             }
+            self.read += piece.len();
             if piece.ends_with(b"\n") {
-                events.extend(read_line(&String::from_utf8_lossy(&self.unfinished)));
+                self.read = 0;
+                each(&String::from_utf8_lossy(&self.unfinished));
                 self.unfinished.clear();
                 self.too_long = false;
             }
         }
+    }
+
+    /// How many bytes wait for the end of their line.
+    pub(crate) fn unfinished(&self) -> usize {
+        self.read
     }
 }
 
@@ -544,10 +561,11 @@ mod tests {
             assert_eq!(plain_reason(sentence).as_deref(), expected, "{sentence}");
         }
 
-        let short = plain_reason(&long).unwrap();
+        let short = shortened(plain_reason(&long).unwrap(), LONGEST_REASON);
         assert_eq!(short.chars().count(), LONGEST_REASON);
         assert!(short.ends_with('…'));
-        assert!(plain_reason(&"ö ".repeat(300)).is_some());
+        assert_eq!(shortened("öäü".into(), 3), "öäü");
+        assert_eq!(shortened("öäüß".into(), 3), "öä…");
     }
 
     #[test]

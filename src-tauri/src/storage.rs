@@ -329,9 +329,12 @@ mod tests {
                     last_place: Some(10),
                     windows: Windows::OnlyMain,
                     transparency: 30,
+                    potato_graphics: true,
                     rejoin: true,
                     fps_cap: FpsCap::Fps60,
                     ram_limit: None,
+                    streamer_mode: true,
+                    developer_mode: true,
                 };
             })
             .unwrap();
@@ -382,9 +385,12 @@ mod tests {
                 last_place: None,
                 windows: Windows::HideAll,
                 transparency: 0,
+                potato_graphics: false,
                 rejoin: false,
                 fps_cap: FpsCap::Fps15,
                 ram_limit: Some(150),
+                streamer_mode: false,
+                developer_mode: false,
             }
         );
     }

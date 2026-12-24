@@ -602,13 +602,23 @@ impl Run {
     fn progress(&self) -> Friending {
         let state = self.state();
         let now = Instant::now();
+        // Of all pairs of each account, and of those that are friends. There can be
+        // half a million pairs.
+        let mut counts: HashMap<u64, (usize, usize)> = HashMap::new();
+        for pair in &state.pairs {
+            for user_id in [pair.sender, pair.accepter] {
+                let (all, friends) = counts.entry(user_id).or_default();
+                *all += 1;
+                *friends += usize::from(pair.step == Step::Friends);
+            }
+        }
         let progress = |&user_id: &u64| {
-            let mine = || state.pairs.iter().filter(|pair| pair.has(user_id));
+            let (others, friends) = counts.get(&user_id).copied().unwrap_or_default();
             let wait = state.waiting.get(&user_id);
             Progress {
                 user_id,
-                friends: mine().filter(|pair| pair.step == Step::Friends).count(),
-                others: mine().count(),
+                friends,
+                others,
                 wait_ms: wait.map(|until| (*until - now).as_millis() as u64),
                 problem: state.problems.get(&user_id).copied(),
             }

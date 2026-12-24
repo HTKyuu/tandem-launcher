@@ -22,7 +22,7 @@ use crate::web::{SESSION_COOKIE, Web, WebError};
 
 const LABEL: &str = "login";
 const LOGIN_PAGE: &str = "https://www.roblox.com/login";
-const MOST_ACCOUNTS: usize = 50;
+const MOST_ACCOUNTS: usize = 999;
 const CHECK_EVERY: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 1000 });
 /// How often a login is checked again when the check itself failed.
 const RETRIES: usize = 3;
@@ -35,7 +35,7 @@ static ONE_LOGIN: Mutex<()> = Mutex::const_new(());
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoginError {
-    /// There are 50 accounts already.
+    /// There are too many accounts already.
     Full,
     Web(WebError),
     /// The window or saving the login failed, with the reason.
@@ -503,20 +503,20 @@ mod tests {
     }
 
     #[test]
-    fn the_51st_account_is_refused() {
+    fn the_1000th_account_is_refused() {
         let dir = tempdir().unwrap();
-        let store = store_with(dir.path(), 49);
+        let store = store_with(dir.path(), 998);
 
-        remember(&store, account(50), &secret("fifty")).unwrap();
-        let refused = remember(&store, account(51), &secret("one too many"));
+        remember(&store, account(999), &secret("last")).unwrap();
+        let refused = remember(&store, account(1000), &secret("one too many"));
         assert_eq!(refused, Err(LoginError::Full));
-        assert_eq!(store.saved().accounts.len(), 50);
-        assert_eq!(store.session(51), None);
+        assert_eq!(store.saved().accounts.len(), 999);
+        assert_eq!(store.session(1000), None);
 
         // Logging in again still works.
-        remember(&store, account(50), &secret("again")).unwrap();
-        assert_eq!(store.saved().accounts.len(), 50);
-        assert_eq!(store.session(50), Some(secret("again")));
+        remember(&store, account(999), &secret("again")).unwrap();
+        assert_eq!(store.saved().accounts.len(), 999);
+        assert_eq!(store.session(999), Some(secret("again")));
     }
 
     #[test]

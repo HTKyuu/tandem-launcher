@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { notices, showNotice } from "./notices";
+import { closeNotices, notices, showNotice } from "./notices";
 
 const texts = () =>
   [...notices.querySelectorAll(".notice:not([data-out]) p")].map((p) => p.textContent);
@@ -158,4 +158,16 @@ test("a notice that comes behind another window has its 5 seconds once it is loo
   expect(texts()).toEqual(["a"]);
   vi.advanceTimersByTime(200);
   expect(texts()).toEqual([]);
+});
+
+test("all can be closed at once, and the focus goes back", () => {
+  const field = document.body.appendChild(document.createElement("input"));
+  field.focus();
+  showNotice("One");
+  showNotice("Two");
+  notices.querySelector("button")!.focus();
+  closeNotices();
+  expect(notices.childElementCount).toBe(0);
+  expect(document.activeElement).toBe(field);
+  field.remove();
 });

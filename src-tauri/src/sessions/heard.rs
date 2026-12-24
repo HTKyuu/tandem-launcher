@@ -19,6 +19,14 @@ const MOVES_WITHIN: Duration = Duration::from_secs(5);
 
 /// Roblox's code for a kick because nobody touched the account.
 const IDLE_CODE: u32 = 278;
+/// The client's own answer. It says nothing about why.
+const CLIENT_CODE: u32 = 285;
+/// Roblox's codes for a connection that broke, from its list of `ConnectionError`:
+/// timeouts, errors while sending or receiving, and "connection lost". The code of
+/// a kick by the game (267) or of a closed server (288) isn't here.
+const LOST_CODES: [u32; 10] = [260, 261, 262, 266, 277, 279, 290, 296, 297, 298];
+/// One of these is in a sentence about a lost connection, in English or German.
+const LOST_WORDS: [&str; 2] = ["connection", "verbindung"];
 /// When that kick comes, for ends without a code. Roblox does it after 20 minutes.
 const IDLE_FROM: Duration = Duration::from_secs(19 * 60);
 const IDLE_TO: Duration = Duration::from_secs(22 * 60);
@@ -43,6 +51,30 @@ struct Lost {
     for_idling: Option<bool>,
     /// It ended when Roblox kicks hidden accounts for idling.
     in_idle_time: bool,
+}
+
+impl Lost {
+    /// The code tells most surely, then the sentence, and the time only without
+    /// both.
+    fn is_idle(&self) -> bool {
+        match self.code {
+            Some(code) => code == IDLE_CODE,
+            None => self.for_idling.unwrap_or(self.in_idle_time),
+        }
+    }
+
+    /// Whether the connection broke, and nobody ended it. No log on the computer
+    /// this was made on ever told why, so without a word it counts as broken.
+    fn is_broken(&self) -> bool {
+        match (self.code, self.for_idling) {
+            (Some(code), _) => LOST_CODES.contains(&code),
+            (None, None) => true,
+            (None, Some(_)) => self.reason.as_ref().is_some_and(|reason| {
+                let reason = reason.to_lowercase();
+                LOST_WORDS.iter().any(|word| reason.contains(word))
+            }),
+        }
+    }
 }
 
 impl Heard {
@@ -151,7 +183,8 @@ impl Heard {
                 for_idling,
             } => {
                 if let Some(lost) = self.lose(entry) {
-                    if lost.code.is_none() || code == Some(IDLE_CODE) {
+                    let says_little = matches!(lost.code, None | Some(CLIENT_CODE));
+                    if says_little || code == Some(IDLE_CODE) {
                         lost.code = code.or(lost.code);
                     }
                     lost.reason = lost.reason.take().or(reason);
@@ -194,18 +227,21 @@ impl Heard {
             running.phase = Phase::Failed;
             return;
         };
-        // The code tells most surely, then the sentence, and the time only without
-        // both.
-        let is_idle = match lost.code {
-            Some(code) => code == IDLE_CODE,
-            None => lost.for_idling.unwrap_or(lost.in_idle_time),
-        };
+        let is_idle = lost.is_idle();
+        entry.connection_broke = !is_idle && lost.is_broken();
         running.phase = if is_idle {
             Phase::Kicked
         } else {
             Phase::Disconnected
         };
         running.reason = lost.reason;
+    }
+
+    /// Its client is gone, so nothing can follow anymore.
+    pub fn client_ended(&mut self, entry: &mut Entry) {
+        if self.lost.is_some() {
+            self.time_is_up(entry);
+        }
     }
 }
 

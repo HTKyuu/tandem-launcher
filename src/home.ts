@@ -1,12 +1,10 @@
 import { copying } from "./copy";
+import { watchSettings } from "./current-settings";
 import { avatar, h } from "./dom";
-import { bytes } from "./format";
 import { menu, type Entry } from "./menu";
-import { poll } from "./poll";
 import { isSeen, watchPage } from "./seen";
 import {
   closeRunning,
-  load,
   rejoin,
   setHidden,
   type Account,
@@ -16,7 +14,6 @@ import {
 
 /** As long as the way out takes in styles.css. */
 export const LEAVING_MS = 130;
-const LOAD_EVERY_MS = 5000;
 /** Between two that come in together, and after how many the rest comes at once. */
 const [WAIT_MS, MOST_WAITS] = [40, 7];
 /** Rust gives Roblox 5 seconds to close by itself. */
@@ -134,12 +131,19 @@ export const stillStarting = (running: Running[]) =>
 /** What can be done with one account besides opening its details. */
 export type Actions = { window: Entry; rejoin: Entry; close: Entry };
 
-/** The running Roblox windows. Shows nothing until the first state. `openDetails`
- * is called when the person wants to see what an account uses, and returns what
- * gets the focus then. */
-export function homePage(openDetails: (userId: number) => HTMLElement) {
+/** What opens the panels of an account. Each returns what gets the focus then. */
+type Open = { details: (userId: number) => HTMLElement; logs: (userId: number) => HTMLElement };
+
+/** The logs are only for developers. */
+let isDeveloper = false;
+watchSettings(({ developerMode }) => {
+  isDeveloper = developerMode;
+});
+
+/** The running Roblox windows. Shows nothing until the first state. */
+export function homePage(open: Open) {
   const heading = h("h2", { tabindex: "-1" }, "Running");
-  const totals = h("p", { class: "num" });
+  const total = h("p", { class: "num" });
   const copies = copying();
   const list = h("div");
   const empty = h(
@@ -151,7 +155,7 @@ export function homePage(openDetails: (userId: number) => HTMLElement) {
   const element = h(
     "div",
     {},
-    h("div", { class: "hd" }, heading, totals),
+    h("div", { class: "hd" }, heading, total),
     copies.said,
     list,
     empty,
@@ -204,7 +208,7 @@ export function homePage(openDetails: (userId: number) => HTMLElement) {
     for (const group of now) {
       const card = cards.get(group.key)!;
       const its = group.running.map((one) => {
-        const row = rows.get(one.userId) ?? newRow(one.userId, dots, openDetails);
+        const row = rows.get(one.userId) ?? newRow(one.userId, dots, open);
         rows.set(one.userId, row);
         row.show(one, accounts.find(({ userId }) => userId === one.userId));
         return row;
@@ -217,6 +221,7 @@ export function homePage(openDetails: (userId: number) => HTMLElement) {
     }
     if (!isFirst) enter(added);
     showEmpty(isFirst);
+    setText(total, rows.size === 0 ? "" : rows.size === 1 ? "1 account" : `${rows.size} accounts`);
     dots.refresh();
 
     if (opener === null && (focused !== document.activeElement || focused.closest("[data-out]"))) {
@@ -267,18 +272,7 @@ export function homePage(openDetails: (userId: number) => HTMLElement) {
       clearInterval(timer);
       timer = 0;
     }
-    if (rows.size === 0) setText(totals, "");
-    measure(isVisible && rows.size > 0);
   }
-
-  const measure = poll(LOAD_EVERY_MS, async () => {
-    const { accounts, totalRam, roomFor } = await load();
-    const more = Math.max(0, roomFor - stillStarting((shown ?? []).flatMap(({ running }) => running)));
-    const room = more > 0 ? `room for about ${more} more` : "no room for more";
-    // The last one can be gone by now, or none be open yet.
-    const isThere = accounts.length > 0 && rows.size > 0;
-    setText(totals, isThere ? `${accounts.length} open, ${bytes(totalRam)}, ${room}` : "");
-  });
 
   function tick(): void {
     for (const row of rows.values()) row.tick();
@@ -359,7 +353,7 @@ const hide = (userIds: number[], hidden: boolean) =>
 const start = (userIds: number[], sameServer: boolean) =>
   void rejoin(userIds, sameServer).catch(console.error);
 
-function newRow(userId: number, dots: Menu, openDetails: (userId: number) => HTMLElement) {
+function newRow(userId: number, dots: Menu, open: Open) {
   const face = h("span", { class: "face" });
   const name = h("span", { class: "name" });
   const reason = h("p");
@@ -431,8 +425,10 @@ function newRow(userId: number, dots: Menu, openDetails: (userId: number) => HTM
   function entries(): Entry[][] {
     const { window, restart } = can();
     const now = actions();
+    const details: Entry = { icon: "details", label: "Details", isOff: !window, act: () => open.details(userId) };
+    const logs: Entry = { icon: "logs", label: "Logs", isOff: !window, act: () => open.logs(userId) };
     return [
-      [{ icon: "details", label: "Details", isOff: !window, act: () => openDetails(userId) }, now.window],
+      [details, ...(isDeveloper ? [logs] : []), now.window],
       [
         now.rejoin,
         { icon: "restart", label: "Restart", isOff: !restart, act: () => start([userId], false) },

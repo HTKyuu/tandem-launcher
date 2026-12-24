@@ -1,7 +1,9 @@
 //! What the commands do. Tauri isn't needed here, so tests can run it.
 
+use std::env;
 use std::future::poll_fn;
 use std::io;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
@@ -15,6 +17,7 @@ use super::snapshot::{Names, RunningAccount, SavedSettings, Snapshot};
 use crate::friends::Friends;
 use crate::link::parse_place;
 use crate::lock::LockState;
+use crate::log_view::{self, Hide, LogPart, Progress};
 use crate::login::LoginError;
 use crate::model::{Account, Game, Saved, Secret, Settings, Windows};
 use crate::requests::Requests;
@@ -260,6 +263,33 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         true
     }
 
+    /// What is new in the log of an account since `from`. None if the person can't
+    /// see logs, or if there is none.
+    pub async fn read_log(
+        self: &Arc<Self>,
+        path: PathBuf,
+        from: Option<Progress>,
+        everything: bool,
+    ) -> Option<LogPart> {
+        let this = self.clone();
+        let read = move || {
+            let saved = this.store.saved();
+            if !saved.settings.developer_mode {
+                return None;
+            }
+            let home = env::var("USERPROFILE").ok();
+            let hide = Hide::new(home.as_deref(), names_to_hide(&saved));
+            let game = |place_id| {
+                let game = saved.games.iter().find(|game| game.place_id == place_id);
+                game.map(|game| game.name.clone())
+                    .or_else(|| locked(&this.names).get(&place_id)?.clone())
+            };
+            // It may not be there yet.
+            log_view::read(&path, from, everything, &hide, game).ok()
+        };
+        spawn_blocking(read).await.ok()?
+    }
+
     /// How the notices call the account.
     pub(super) async fn name_of(&self, user_id: u64) -> String {
         let saved = self.on_store(Store::saved).await;
@@ -344,7 +374,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         let _one_at_a_time = self.one_at_a_time.lock().await;
         if self.is_running(user_id) {
             let saved = self.on_store(Store::saved).await;
-            self.tell(notices::close_first(notices::name_of(&saved, user_id)));
+            self.tell(notices::close_first(&notices::name_of(&saved, user_id)));
             return;
         }
         self.friends.leave(user_id);
@@ -576,8 +606,8 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
                 told.push(once);
             }
             let saved = self.on_store(Store::saved).await;
-            let name = user_of(notice).map_or("", |user_id| notices::name_of(&saved, user_id));
-            self.tell(notices::of_play(notice, name));
+            let name = user_of(notice).map(|user_id| notices::name_of(&saved, user_id));
+            self.tell(notices::of_play(notice, &name.unwrap_or_default()));
         }
     }
 
@@ -603,6 +633,19 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     spawn_blocking(f).await.expect("it doesn't panic")
+}
+
+/// In streamer mode, with what stands in their place.
+pub(super) fn names_to_hide(saved: &Saved) -> Vec<(String, String)> {
+    if !saved.settings.streamer_mode {
+        return Vec::new();
+    }
+    let of = |account: &Account| {
+        let hidden = |name: &String| (name.clone(), notices::first_letter(name));
+        let id = (account.user_id.to_string(), "...".to_string());
+        [hidden(&account.display_name), hidden(&account.name), id]
+    };
+    saved.accounts.iter().flat_map(of).collect()
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1268,7 +1311,7 @@ mod tests {
         sleep(2 * OPENING).await;
         locked(&test.roblox.0)
             .errors
-            .insert(1, PlayError::NoConnection);
+            .insert(1, PlayError::TooManyRequests);
 
         idle_kick(&test, 1).await;
         sleep(Duration::from_secs(60)).await;
@@ -1356,7 +1399,7 @@ mod tests {
         sleep(2 * OPENING).await;
         locked(&test.roblox.0)
             .errors
-            .insert(1, PlayError::NoConnection);
+            .insert(1, PlayError::TooManyRequests);
 
         idle_kick(&test, 1).await;
         // It will be tried again soon.
@@ -1417,6 +1460,38 @@ mod tests {
         assert!(test.starts().is_empty());
         assert!(test.listed().is_empty());
         assert_eq!(test.saved().settings, Settings::default());
+    }
+
+    #[tokio::test]
+    async fn logs_are_only_for_developers_and_hide_names_from_viewers() {
+        let test = Test::new();
+        let path = test.folder.path().join("last.log");
+        let write = |second: u32, text: &str| {
+            format!("2026-12-24T12:00:0{second}.000Z,1.5,6c34,6 {text}\n")
+        };
+        let log = write(1, "[FLog::Network] serverId: 10.0.0.1|51536")
+            + &write(2, "[FLog::Output] User 1 has 5 coins");
+        std::fs::write(&path, log).unwrap();
+        let read = async || {
+            let part = test.launcher.read_log(path.clone(), None, false).await?;
+            Some(
+                part.lines
+                    .into_iter()
+                    .map(|line| line.text)
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        assert_eq!(read().await, None);
+        test.set(|settings| settings.developer_mode = true).await;
+        assert_eq!(
+            read().await.unwrap(),
+            ["Joined the game", "User 1 has 5 coins"]
+        );
+        test.set(|settings| settings.streamer_mode = true).await;
+        assert_eq!(read().await.unwrap()[1], "U... has 5 coins");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read().await, None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1744,7 +1819,7 @@ mod tests {
         assert!(test.told().is_empty());
 
         test.launcher.login_ended(Err(LoginError::Full)).await;
-        assert_eq!(test.told(), ["You can add up to 50 accounts."]);
+        assert_eq!(test.told(), ["You can add up to 999 accounts."]);
     }
 
     /// Every change is told at once if the last one is long ago, and otherwise

@@ -23,6 +23,7 @@
     "allow-friending",
     "allow-load",
     "allow-details",
+    "allow-logs",
     "allow-minimize",
     "allow-toggle-maximize",
     "allow-close-window",

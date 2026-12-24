@@ -89,7 +89,7 @@ export function performancePage(openDetails: (userId: number) => HTMLElement) {
     const lines = running.map(({ userId }) => {
       const account = accounts.find((one) => one.userId === userId) ?? unknown(userId);
       const usage = usages?.get(userId);
-      const row = rows.get(userId) ?? newRow(() => openDetails(userId).focus());
+      const row = rows.get(userId) ?? newRow(() => openDetails(userId).focus({ preventScroll: true }));
       rows.set(userId, row);
       row.show(account, usage, usages !== null);
       return { userId, name: account.displayName, usage };

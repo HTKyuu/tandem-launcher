@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { takeSettings } from "./current-settings";
 import { clock, groups, homePage } from "./home";
 import { notices } from "./notices";
-import { closeRunning, load, rejoin, setHidden, type Account, type Load, type Running } from "./state";
+import { examples } from "./state.example";
+import { closeRunning, rejoin, setHidden, type Account, type Running } from "./state";
 
-vi.mock("./state", () => ({ closeRunning: vi.fn(), load: vi.fn(), rejoin: vi.fn(), setHidden: vi.fn() }));
+vi.mock("./state", () => ({ closeRunning: vi.fn(), rejoin: vi.fn(), setHidden: vi.fn() }));
 
 const NOW = 1_766_500_000_000;
 const [X, Y] = ["0a1b2c3d-x", "0a1b2c3d-y"];
@@ -59,7 +61,6 @@ beforeEach(() => {
     vi.mocked(command).mockReset().mockResolvedValue();
   }
   // Without an answer there is no timer for the next question.
-  vi.mocked(load).mockReset().mockReturnValue(new Promise(() => {}));
   // jsdom has no layout.
   Element.prototype.scrollTo = vi.fn();
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
@@ -74,7 +75,8 @@ afterEach(() => {
 /** Home in a page, with something outside of it. */
 function mounted(running: Running[] = []) {
   const openDetails = vi.fn();
-  const home = homePage(openDetails);
+  const openLogs = vi.fn();
+  const home = homePage({ details: openDetails, logs: openLogs });
   const outside = document.createElement("button");
   document.body.replaceChildren(home.element, outside, notices);
   const accounts = [1, 2, 3, 4, 5].map((userId) => account(userId));
@@ -103,6 +105,7 @@ function mounted(running: Running[] = []) {
   return {
     ...home,
     openDetails,
+    openLogs,
     outside,
     list,
     dots,
@@ -272,7 +275,7 @@ test("under the name stands why an account is out, and only a kick for idling is
 const heading = document.createElement("h2");
 
 test("without Roblox windows it says so, but not before the first state", () => {
-  const { element } = homePage(() => heading);
+  const { element } = homePage({ details: () => heading, logs: () => heading });
   expect(element.querySelector<HTMLElement>(".empty")!.hidden).toBe(true);
   const home = mounted();
   expect(home.empty().hidden).toBe(false);
@@ -381,58 +384,16 @@ test("one timer, only while Home is visible, and only the time changes", async (
   expect(vi.getTimerCount()).toBe(0);
 });
 
-const loadOf = (count: number, over: Partial<Load> = {}) =>
-  ({
-    accounts: Array.from({ length: count }, () => ({})),
-    totalCpu: 0,
-    totalRam: 3.9 * 1024 ** 3,
-    roomFor: 8,
-    ...over,
-  }) as Load;
-const totals = (home: { element: HTMLElement }) => home.element.querySelector(".hd p")!.textContent;
-
-test("the heading sums up what all accounts use and how many more fit", async () => {
-  vi.mocked(load).mockResolvedValue(loadOf(12));
-  const home = mounted([one(1)]);
-  await settled();
-  expect(totals(home)).toBe("12 open, 3.9 GB, room for about 8 more");
-  vi.mocked(load).mockResolvedValue(loadOf(1, { totalRam: 204 * 1024 ** 2, roomFor: 0 }));
-  await vi.advanceTimersByTimeAsync(4900);
-  expect(load).toHaveBeenCalledTimes(1);
-  await vi.advanceTimersByTimeAsync(100);
-  expect(load).toHaveBeenCalledTimes(2);
-  expect(totals(home)).toBe("1 open, 204 MB, no room for more");
-  // None is open yet.
-  vi.mocked(load).mockResolvedValue(loadOf(0));
-  await vi.advanceTimersByTimeAsync(5000);
-  expect(totals(home)).toBe("");
-});
-
-test("it only asks while Home can be seen and something runs", async () => {
-  vi.mocked(load).mockResolvedValue(loadOf(1));
+test("the heading says how many accounts run", () => {
   const home = mounted();
-  await settled();
-  expect(load).not.toHaveBeenCalled();
+  const total = () => home.element.querySelector(".hd p")!.textContent;
+  expect(total()).toBe("");
   home.send([one(1)]);
-  await settled();
-  expect(load).toHaveBeenCalledTimes(1);
-  home.setVisible(false);
-  await vi.advanceTimersByTimeAsync(20_000);
-  expect(load).toHaveBeenCalledTimes(1);
-  home.setVisible(true);
-  await settled();
-  expect(load).toHaveBeenCalledTimes(2);
-  // Its answer comes when nothing runs anymore.
-  let answer = (_: Load) => {};
-  vi.mocked(load).mockReturnValue(new Promise((done) => (answer = done)));
-  await vi.advanceTimersByTimeAsync(5000);
-  expect(load).toHaveBeenCalledTimes(3);
+  expect(total()).toBe("1 account");
+  home.send([one(1), starting(2)]);
+  expect(total()).toBe("2 accounts");
   home.send([]);
-  expect(totals(home)).toBe("");
-  answer(loadOf(1));
-  await vi.advanceTimersByTimeAsync(20_000);
-  expect(totals(home)).toBe("");
-  expect(load).toHaveBeenCalledTimes(3);
+  expect(total()).toBe("");
 });
 
 const all = ["Details", "Hide window", "Rejoin server", "Restart", "Close Roblox"];
@@ -462,6 +423,20 @@ test("each entry of a row does it for that account", async () => {
   expect(closeRunning).not.toHaveBeenCalled();
   await home.choose(home.dots(2), "Close Roblox");
   expect(vi.mocked(closeRunning).mock.calls).toEqual([[2]]);
+});
+
+test("Logs are in the menu only in developer mode", async () => {
+  const [{ settings }] = examples;
+  const home = mounted([one(1, { gameId: X })]);
+  takeSettings({ ...settings, developerMode: true });
+  await home.choose(home.dots(1), "Logs");
+  expect(home.openLogs.mock.calls).toEqual([[1]]);
+  await home.open(home.dots(1));
+  expect(home.entries()).toEqual(["Details", "Logs", ...all.slice(1)]);
+  takeSettings({ ...settings, developerMode: false });
+  await home.open(home.dots(1));
+  home.send([one(1, { gameId: X })]);
+  expect(home.entries()).toEqual(all);
 });
 
 test("a right click on a row opens its menu", async () => {
@@ -739,11 +714,4 @@ test("those that come in together follow each other, but the last one doesn't wa
   );
   expect(waits.slice(0, 3)).toEqual(["0ms", "40ms", "80ms"]);
   expect(waits.slice(7)).toEqual(Array(5).fill("280ms"));
-});
-
-test("the room for more leaves out what those that are starting will need", async () => {
-  vi.mocked(load).mockResolvedValue(loadOf(1));
-  const home = mounted([one(1), one(2, { phase: "starting" }), one(3, { phase: "starting" })]);
-  await settled();
-  expect(totals(home)).toBe("1 open, 3.9 GB, room for about 6 more");
 });

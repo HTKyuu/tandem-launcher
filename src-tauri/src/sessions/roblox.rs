@@ -16,7 +16,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
 use super::{Action, Notice, Notices, PlayError, Route, Started, Starter, now_ms};
 use crate::drawing::Drawing;
-use crate::light::Light;
+use crate::light::{Light, Start};
 use crate::link::launch_link;
 use crate::log_reader::{LogEvent, find_log, follow};
 use crate::model::Secret;
@@ -58,13 +58,15 @@ pub trait System: Send + Sync {
         user_id: u64,
         notices: &Notices,
     ) -> impl Future<Output = Result<Secret, PlayError>> + Send;
-    /// Gives the process id. A `light` one needs less of the computer. Then `put_files_back` has to be
-    /// called once it has started.
+    /// Gives the process id. A `light` one needs less of the computer. If
+    /// `files_are_changed` then, `put_files_back` has to be called once it has started.
     fn open(
         &self,
         link: &Secret,
         light: bool,
     ) -> impl Future<Output = Result<u32, StartError>> + Send;
+    /// Whether Roblox's files are different for a client that starts.
+    fn files_are_changed(&self) -> bool;
     fn put_files_back(&self) -> impl Future<Output = ()> + Send;
     /// Returns when this client is gone.
     fn ended(&self, pid: u32) -> impl Future<Output = ()> + Send;
@@ -100,24 +102,32 @@ impl System for Windows {
     }
 
     async fn open(&self, link: &Secret, light: bool) -> Result<u32, StartError> {
-        if !light {
-            self.put_files_back().await;
-        }
-        let (store, files) = (self.store.clone(), self.light.clone());
-        let prepare = move || {
-            if light {
+        let settings = self.store.saved().settings;
+        let start = Start {
+            vulkan: light,
+            potato: settings.potato_graphics,
+            fps: light.then(|| settings.fps_cap.into()),
+        };
+        if light || start.potato {
+            let files = self.light.clone();
+            let prepare = move || {
                 let local = env::var_os("LOCALAPPDATA").unwrap_or_default();
                 let version = processes::version_folder(Path::new(&local));
-                let fps_cap = store.saved().settings.fps_cap;
-                files.prepare(version.as_deref(), fps_cap.into());
-            }
-        };
-        let _ = spawn_blocking(prepare).await;
+                files.prepare(version.as_deref(), start);
+            };
+            let _ = spawn_blocking(prepare).await;
+        } else {
+            self.put_files_back().await;
+        }
         let opened = processes::start(link).await;
         if opened.is_err() {
             self.put_files_back().await;
         }
         opened
+    }
+
+    fn files_are_changed(&self) -> bool {
+        self.light.is_prepared()
     }
 
     async fn put_files_back(&self) {
@@ -290,6 +300,8 @@ struct Inner<W> {
     clients: Mutex<HashMap<u64, Client>>,
     /// Counts the handles. Windows reuses process ids, so those won't do.
     handles: AtomicU64,
+    /// The newest one of each account, also when its client is gone.
+    logs: Mutex<HashMap<u64, PathBuf>>,
 }
 
 /// Only who has this may open a client or look for its log, or two could get
@@ -380,6 +392,11 @@ impl<W> RobloxStarter<W> {
         own.max_by_key(|&(handle, _)| handle)?.1.pid
     }
 
+    /// The log of the account's client, or of the one it had last.
+    pub fn log(&self, user_id: u64) -> Option<PathBuf> {
+        self.inner.logs().get(&user_id).cloned()
+    }
+
     fn with(system: W, folder: PathBuf, requests: Requests) -> RobloxStarter<W> {
         RobloxStarter {
             inner: Arc::new(Inner {
@@ -390,6 +407,7 @@ impl<W> RobloxStarter<W> {
                 timeouts: AtomicU64::new(0),
                 clients: Mutex::default(),
                 handles: AtomicU64::new(0),
+                logs: Mutex::default(),
             }),
         }
     }
@@ -473,6 +491,10 @@ impl<W> Inner<W> {
         self.clients.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn logs(&self) -> MutexGuard<'_, HashMap<u64, PathBuf>> {
+        self.logs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Those of the clients that are open, each with its process id.
     fn pids(&self, handles: &[u64]) -> Vec<(u64, u32)> {
         let clients = self.clients();
@@ -539,6 +561,8 @@ impl<W: System + 'static> Inner<W> {
             light: client.light,
         };
         self.clients().insert(handle, new);
+        // Not the one of before while there is no new one.
+        self.logs().remove(&user_id);
         let (events, receiver) = mpsc::channel(16);
         let (ended, end) = oneshot::channel();
         let (updating, is_updating) = watch::channel(false);
@@ -556,9 +580,9 @@ impl<W: System + 'static> Inner<W> {
         let mut again = false;
         let result = loop {
             let known = self.system.clients().await;
-            let joined = self.watch(&client, &mut turn, &events).await;
+            let joined = self.watch(user_id, &client, &mut turn, &events).await;
             self.set_client(handle, None);
-            if turn.is_some() && client.light {
+            if turn.is_some() && self.system.files_are_changed() {
                 // It ended before `watch` did it.
                 self.system.put_files_back().await;
             }
@@ -699,6 +723,7 @@ impl<W: System + 'static> Inner<W> {
     /// turn away once the next one can start. Returns whether it joined a game.
     async fn watch(
         &self,
+        user_id: u64,
         client: &Found,
         turn: &mut Option<Turn>,
         events: &mpsc::Sender<LogEvent>,
@@ -709,13 +734,14 @@ impl<W: System + 'static> Inner<W> {
             if let Some(taken) = turn
                 && let Some(path) = self.log_since(client.since, taken).await
             {
+                self.logs().insert(user_id, path.clone());
                 tokio::spawn(follow(path, sender));
             }
             if !client.by_update {
                 // One that joined isn't outdated.
                 let _ = timeout_at(client.at + SETTLES_WITHIN, joined.notified()).await;
             }
-            if client.light {
+            if self.system.files_are_changed() {
                 sleep_until(client.at + FILES_READ_WITHIN).await;
                 self.system.put_files_back().await;
             }
@@ -934,6 +960,8 @@ mod tests {
         /// When the files were put back, in seconds.
         files_back: Vec<u64>,
         files_changed: bool,
+        /// The setting of the same name.
+        potato_graphics: bool,
         kept_drawing: Vec<u32>,
         looks_after: bool,
     }
@@ -987,7 +1015,7 @@ mod tests {
             {
                 let mut world = self.world();
                 assert!(!world.files_changed, "the last one's files are still there");
-                world.files_changed = light;
+                world.files_changed = light || world.potato_graphics;
                 assert!(!world.opening, "two are opened at once");
                 world.opening = true;
                 // Each start needs a ticket of its own.
@@ -1048,6 +1076,10 @@ mod tests {
             pids
         }
 
+        fn files_are_changed(&self) -> bool {
+            self.world().files_changed
+        }
+
         async fn put_files_back(&self) {
             let mut world = self.world();
             if std::mem::take(&mut world.files_changed) {
@@ -1100,6 +1132,7 @@ mod tests {
             light: Vec::new(),
             files_back: Vec::new(),
             files_changed: false,
+            potato_graphics: false,
             kept_drawing: Vec::new(),
             looks_after: false,
         };
@@ -1157,9 +1190,13 @@ mod tests {
             Some(LogEvent::Joining { .. })
         ));
         assert_eq!(b.events.recv().await, Some(LogEvent::Joined));
+        assert_eq!(starter.log(2), Some(fake.log(3)));
+        assert_eq!(starter.log(3), None);
         // Its end is told, and it stays closed.
         fake.end(2);
         a.ended.await.unwrap().unwrap();
+        // The person can still read why.
+        assert_eq!(starter.log(1), Some(fake.log(2)));
         assert!(!is_over(&mut b));
         assert_eq!(fake.world().opened.len(), 2);
     }
@@ -2050,6 +2087,9 @@ mod tests {
             panic!("it must not open anything");
         }
 
+        fn files_are_changed(&self) -> bool {
+            false
+        }
         async fn put_files_back(&self) {}
 
         async fn look_after_files(&self, _: bool) {}

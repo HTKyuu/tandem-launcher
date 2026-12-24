@@ -44,9 +44,12 @@ export const examples: Snapshot[] = [
       "lastPlace": 1818,
       "windows": "onlyMain",
       "transparency": 40,
+      "potatoGraphics": false,
       "rejoin": true,
       "fpsCap": 15,
-      "ramLimit": 150
+      "ramLimit": 150,
+      "streamerMode": false,
+      "developerMode": false
     },
     "autostart": true,
     "windowsTransparency": true,
@@ -146,9 +149,12 @@ export const examples: Snapshot[] = [
       "lastPlace": null,
       "windows": "hideAll",
       "transparency": 0,
+      "potatoGraphics": false,
       "rejoin": false,
       "fpsCap": 15,
-      "ramLimit": 150
+      "ramLimit": 150,
+      "streamerMode": false,
+      "developerMode": false
     },
     "autostart": false,
     "windowsTransparency": false,
@@ -167,9 +173,12 @@ export const examples: Snapshot[] = [
       "lastPlace": null,
       "windows": "showAll",
       "transparency": 0,
+      "potatoGraphics": false,
       "rejoin": false,
       "fpsCap": 15,
-      "ramLimit": 150
+      "ramLimit": 150,
+      "streamerMode": false,
+      "developerMode": false
     },
     "autostart": false,
     "windowsTransparency": false,

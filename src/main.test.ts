@@ -6,7 +6,9 @@ vi.mock("./state", () => ({
   details: vi.fn(async () => null),
   friending: vi.fn(async () => ({ running: false, accounts: [] })),
   load: vi.fn(async () => ({ accounts: [], totalCpu: 0, totalRam: 0, roomFor: 8 })),
+  logs: vi.fn(async () => null),
   minimize: vi.fn(),
+  saveSettings: vi.fn(async (settings) => settings),
   toggleMaximize: vi.fn(),
   watchMaximized: vi.fn(),
   watchNotices: vi.fn(),
@@ -120,4 +122,53 @@ test("details opened in Performance close with the tab and give the focus back t
   click("#page-performance tbody button");
   click("#tab-home");
   expect(isOpen()).toBe(false);
+});
+
+const many = (count: number) =>
+  Array.from({ length: count }, (_, i) => ({ ...examples[0].accounts[0], userId: i + 1, name: `gamer${i}`, displayName: `Gamer${i}` }));
+
+test("in streamer mode no name is anywhere on the page", async () => {
+  const [snapshot] = examples;
+  const settings = { ...snapshot.settings, streamerMode: true };
+  vi.mocked(state.watchState).mockImplementation(async (show) => show({ ...snapshot, accounts: many(12), settings }));
+  await import("./main");
+  await vi.waitFor(() => expect(document.querySelectorAll(".over li")).toHaveLength(12));
+  expect(document.body.outerHTML).not.toMatch(/gamer\d/i);
+  expect(document.querySelector(".pop li .name")!.textContent).toBe("G...");
+});
+
+test("switching streamer mode changes the names at once", async () => {
+  const [snapshot] = examples;
+  vi.mocked(state.watchState).mockImplementation(async (show) => show({ ...snapshot, accounts: many(2) }));
+  await import("./main");
+  const name = () => document.querySelector(".pop li .name")?.textContent;
+  await vi.waitFor(() => expect(name()).toBe("Gamer0"));
+  const row = [...document.querySelectorAll("#page-settings .li")].find((row) => row.textContent!.includes("Streamer mode"))!;
+  const [on, off] = row.querySelectorAll("button");
+  const { notices, showNotice } = await import("./notices");
+  showNotice("Gamer0 is already running.");
+  // Before Rust has answered.
+  on.click();
+  expect(notices.textContent).toBe("");
+  expect(name()).toBe("G...");
+  off.click();
+  expect(name()).toBe("Gamer0");
+});
+
+test("the list of all accounts closes the details, and gives the focus back", async () => {
+  const [snapshot] = examples;
+  vi.mocked(state.watchState).mockImplementation(async (show) => show({ ...snapshot, accounts: many(12) }));
+  await import("./main");
+  const click = (selector: string) => document.querySelector<HTMLElement>(selector)!.click();
+  const isOpen = (selector: string) => document.querySelector(selector)!.hasAttribute("data-open");
+  await vi.waitFor(() => expect(document.querySelector("#page-performance tbody button")).not.toBeNull());
+  click("#page-performance tbody button");
+  click(".rest");
+  expect([isOpen(".side"), isOpen(".over")]).toEqual([false, true]);
+  click(".rest");
+  expect(isOpen(".over")).toBe(false);
+  expect(document.activeElement).toBe(document.querySelector(".rest"));
+  click(".me");
+  click(".every");
+  expect([isOpen(".pop"), isOpen(".over")]).toEqual([false, true]);
 });

@@ -5,6 +5,7 @@ pub mod light;
 pub mod link;
 pub mod lock;
 pub mod log_reader;
+pub mod log_view;
 pub mod login;
 pub mod meter;
 pub mod model;
@@ -50,6 +51,7 @@ pub fn run() {
         commands::friending,
         commands::load,
         commands::details,
+        commands::logs,
         commands::minimize,
         commands::toggle_maximize,
         commands::close_window,
