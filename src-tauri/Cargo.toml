@@ -1,6 +1,6 @@
 [package]
 name = "tandem-launcher"
-version = "0.2.0"
+version = "0.3.0"
 description = "Starts several Roblox accounts side by side"
 edition = "2024"
 
