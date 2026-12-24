@@ -94,6 +94,8 @@ pub struct Settings {
     pub selected: Vec<u64>,
     pub last_place: Option<u64>,
     pub windows: Windows,
+    /// Between the starts of two accounts.
+    pub start_cooldown: StartCooldown,
     pub closing: Closing,
     /// Of the launcher's own window, in percent.
     #[serde(deserialize_with = "percent")]
@@ -107,6 +109,8 @@ pub struct Settings {
     /// How many MB of RAM each hidden account may have. None is no limit.
     #[serde(deserialize_with = "ram_limit")]
     pub ram_limit: Option<u16>,
+    /// How much memory Windows may reserve for an account before Home warns.
+    pub memory_warning: MemoryWarning,
     /// Whether names are hidden, up to the first letter.
     pub streamer_mode: bool,
     /// Whether the logs can be seen.
@@ -144,6 +148,68 @@ impl From<f64> for FpsCap {
     }
 }
 
+/// In seconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "f64", into = "u32")]
+pub enum StartCooldown {
+    #[default]
+    One,
+    Five,
+    Ten,
+}
+
+impl From<StartCooldown> for u32 {
+    fn from(cooldown: StartCooldown) -> u32 {
+        match cooldown {
+            StartCooldown::One => 1,
+            StartCooldown::Five => 5,
+            StartCooldown::Ten => 10,
+        }
+    }
+}
+
+/// The nearest one, like the others.
+impl From<f64> for StartCooldown {
+    fn from(seconds: f64) -> StartCooldown {
+        match seconds {
+            ..3.0 => StartCooldown::One,
+            3.0..7.5 => StartCooldown::Five,
+            _ => StartCooldown::Ten,
+        }
+    }
+}
+
+/// In MB.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "f64", into = "u32")]
+pub enum MemoryWarning {
+    Mb1536,
+    #[default]
+    Mb2048,
+    Mb3072,
+}
+
+impl From<MemoryWarning> for u32 {
+    fn from(warning: MemoryWarning) -> u32 {
+        match warning {
+            MemoryWarning::Mb1536 => 1536,
+            MemoryWarning::Mb2048 => 2048,
+            MemoryWarning::Mb3072 => 3072,
+        }
+    }
+}
+
+/// The nearest one, like the others.
+impl From<f64> for MemoryWarning {
+    fn from(mb: f64) -> MemoryWarning {
+        match mb {
+            ..1792.0 => MemoryWarning::Mb1536,
+            1792.0..2560.0 => MemoryWarning::Mb2048,
+            _ => MemoryWarning::Mb3072,
+        }
+    }
+}
+
 /// The nearest possible one, for the same reason.
 fn ram_limit<'de, D: Deserializer<'de>>(from: D) -> Result<Option<u16>, D::Error> {
     let limit = Option::<f64>::deserialize(from)?;
@@ -166,12 +232,14 @@ impl Default for Settings {
             selected: Vec::new(),
             last_place: None,
             windows: Windows::default(),
+            start_cooldown: StartCooldown::default(),
             transparency: 0,
             potato_graphics: false,
             rejoin: false,
             closing: Closing::default(),
             fps_cap: FpsCap::default(),
             ram_limit: Some(150),
+            memory_warning: MemoryWarning::default(),
             streamer_mode: false,
             developer_mode: false,
         }

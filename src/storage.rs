@@ -281,7 +281,7 @@ unsafe fn take(output: CRYPT_INTEGER_BLOB) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::model::{Account, Game, Saved, Secret, Settings, Style, Theme, Windows};
-    use crate::model::{Closing, FpsCap};
+    use crate::model::{Closing, FpsCap, MemoryWarning, StartCooldown};
     use std::fs::{self, OpenOptions};
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::Path;
@@ -328,12 +328,14 @@ mod tests {
                     selected: vec![1],
                     last_place: Some(10),
                     windows: Windows::OnlyMain,
+                    start_cooldown: StartCooldown::Ten,
                     closing: Closing::Exit,
                     transparency: 30,
                     potato_graphics: true,
                     rejoin: true,
                     fps_cap: FpsCap::Fps60,
                     ram_limit: None,
+                    memory_warning: MemoryWarning::Mb3072,
                     streamer_mode: true,
                     developer_mode: true,
                 };
@@ -385,12 +387,14 @@ mod tests {
                 selected: vec![],
                 last_place: None,
                 windows: Windows::HideAll,
+                start_cooldown: StartCooldown::One,
                 closing: Closing::Tray,
                 transparency: 0,
                 potato_graphics: false,
                 rejoin: false,
                 fps_cap: FpsCap::Fps15,
                 ram_limit: Some(150),
+                memory_warning: MemoryWarning::Mb2048,
                 streamer_mode: false,
                 developer_mode: false,
             }
@@ -469,7 +473,17 @@ mod tests {
             let settings = read(&format!(r#"{{"ramLimit":{written}}}"#));
             assert_eq!(settings.ram_limit, mb, "{written}");
         }
+        for (written, seconds) in [("-1", 1), ("1", 1), ("5", 5), ("9", 10), ("99", 10)] {
+            let settings = read(&format!(r#"{{"startCooldown":{written}}}"#));
+            assert_eq!(u32::from(settings.start_cooldown), seconds, "{written}");
+        }
+        for (written, mb) in [("0", 1536), ("1536", 1536), ("2048", 2048), ("9999", 3072)] {
+            let settings = read(&format!(r#"{{"memoryWarning":{written}}}"#));
+            assert_eq!(u32::from(settings.memory_warning), mb, "{written}");
+        }
         let written = serde_json::to_value(Settings::default()).unwrap();
+        assert_eq!(written["startCooldown"], 1);
+        assert_eq!(written["memoryWarning"], 2048);
         assert_eq!(written["fpsCap"], 15);
         assert_eq!(written["ramLimit"], 150);
     }

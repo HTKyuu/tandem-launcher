@@ -2,21 +2,24 @@
 //! account.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{Context, Div, MouseButton, MouseDownEvent, Role, Window, div, prelude::*, px};
 
+use super::dock::small_button;
 use super::draw::moved;
 use super::face::Shape;
 use super::groups::{Group, can, groups, has_time, is_coming, reason_of, status_of};
-use super::icons::Icon;
+use super::heavy::Heavy;
+use super::icons::{Icon, icon};
 use super::menu::{Act, Entry, Owner};
 use super::motion::fade;
 use super::parts::{BOLD, MEDIUM, Pressed, digits, icon_button, name};
 use super::stay::Stay;
-use super::words::accounts;
+use super::words::{accounts, bytes};
 use super::{Root, Tab, heading, nothing, now_ms, tip};
 use crate::app::snapshot::RunningAccount;
+use crate::app::usage::Load;
 use crate::sessions::Phase;
 
 #[derive(Default)]
@@ -27,7 +30,11 @@ pub struct Home {
     last_key: u64,
     /// Those that were told to close, since when.
     pub closing: HashMap<u64, Instant>,
+    pub heavy: Heavy,
 }
+
+/// How often it is looked how much memory the accounts need.
+const MEASURED_EVERY: Duration = Duration::from_secs(5);
 
 impl Root {
     pub fn running(&self) -> &[RunningAccount] {
@@ -60,6 +67,7 @@ impl Root {
         }
         let is_there = |id: &u64| running.iter().any(|one| one.user_id == *id);
         home.closing.retain(|id, _| is_there(id));
+        home.heavy.sweep(&running, now_ms());
 
         // The row with the focus is gone: it goes to the one that follows, or else
         // to the one before.
@@ -91,6 +99,60 @@ impl Root {
     /// Whether Home shows how long something has been open.
     pub fn home_has_time(&self) -> bool {
         self.tab == Tab::Home && self.running().iter().any(has_time)
+    }
+
+    pub fn home_measures(&self) -> bool {
+        self.tab == Tab::Home && !self.running().is_empty()
+    }
+
+    /// Whether the last look is long enough ago.
+    pub fn home_looks_again(&self) -> bool {
+        let is_old = |at: Instant| at.elapsed() + Duration::from_millis(100) >= MEASURED_EVERY;
+        self.home_measures() && self.measured_at.is_none_or(is_old)
+    }
+
+    pub fn home_load(&mut self, load: &Load) {
+        let limit = u32::from(self.store.settings().memory_warning);
+        let limit = u64::from(limit) * 1024 * 1024;
+        let running = self.store.state().map_or(&[][..], |state| &state.running);
+        self.home.heavy.take(load, limit, running, now_ms());
+    }
+
+    /// How many accounts need too much memory, with a button that restarts them.
+    fn draw_heavy(&mut self, cx: &mut Context<Root>) -> Option<Div> {
+        let count = self.home.heavy.left(self.running()).len();
+        if count == 0 {
+            return None;
+        }
+        let c = self.look.page;
+        // Yellow can't be read over everything.
+        let ground = (c.clear > 0.).then_some(self.look.solid);
+        let focus = self.handle("restart-heavy", 0, cx);
+        let text = digits(div())
+            .id("heavy")
+            .role(Role::Status)
+            .font_weight(MEDIUM)
+            .text_color(ground.unwrap_or(c).warn)
+            .when_some(ground, |text, solid| {
+                text.px(px(8.)).py(px(3.)).rounded(px(8.)).bg(solid.float)
+            })
+            .child(format!("{count} high memory"));
+        let button = small_button("restart-heavy", &c, "Restart")
+            .focus(&focus)
+            .on_press(cx.listener(|root, pressed: &Pressed, window, cx| {
+                if pressed.count > 1 {
+                    return;
+                }
+                let users = root.home.heavy.left(root.running());
+                root.home.heavy.told(&users);
+                root.backend.rejoin(users, false);
+                // The button goes.
+                root.focus.focus(window, cx);
+                cx.notify();
+            }));
+        let there = self.motion.from(("heavy", 0), 0., 1., fade(200));
+        let both = div().flex().items_center().gap(px(10.));
+        Some(div().child(moved(both.child(text).child(button)).opacity(there)))
     }
 
     fn can(&self, one: &RunningAccount) -> super::groups::Can {
@@ -203,6 +265,7 @@ impl Root {
             let there = self.motion.from(("home-empty", 0), 0., 1., fade(240));
             moved(nothing("No Roblox windows open", None, &c)).opacity(there)
         });
+        let heavy = self.draw_heavy(cx);
         div()
             .child(
                 div()
@@ -212,7 +275,15 @@ impl Root {
                     .min_h(px(30.))
                     .child(heading("Running"))
                     .when(count > 0, |head| {
-                        head.child(digits(div()).text_color(c.mute).child(accounts(count)))
+                        let count = digits(div()).text_color(c.mute).child(accounts(count));
+                        head.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .children(heavy)
+                                .child(count),
+                        )
                     }),
             )
             .children(drawn)
@@ -238,7 +309,8 @@ impl Root {
         let mut drawn = Vec::new();
         for row in rows.all() {
             let shown = row.shown(&mut self.motion);
-            let is_warning = row.item.phase == Phase::Kicked && c.clear > 0.;
+            let is_heavy = self.home.heavy.of(row.id).is_some();
+            let is_warning = (is_heavy || row.item.phase == Phase::Kicked) && c.clear > 0.;
             let content = self.draw_row(&row.item, window, cx);
             drawn.push(
                 moved(content)
@@ -335,7 +407,9 @@ impl Root {
         cx: &mut Context<Root>,
     ) -> Div {
         let page = self.look.page;
-        let is_warning = one.phase == Phase::Kicked;
+        let is_kicked = one.phase == Phase::Kicked;
+        let heavy = self.home.heavy.of(one.user_id);
+        let is_warning = is_kicked || heavy.is_some();
         let is_glass = page.clear > 0.;
         // Yellow can't be read over everything, so over glass it takes its ground
         // along.
@@ -365,7 +439,20 @@ impl Root {
             format!("Actions for {}", account.display_name),
             cx,
         );
-        let reason_color = if is_warning { c.warn } else { c.mute };
+        let reason_color = if is_kicked { c.warn } else { c.mute };
+        let heavy = heavy.map(|reserved| {
+            let there = self.motion.from(("row-heavy", id), 0., 1., fade(200));
+            let text = digits(div())
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4.))
+                .text_size(px(10.8))
+                .text_color(c.warn)
+                .child(icon(Icon::Warning).size(14.))
+                .child(bytes(reserved as f64));
+            moved(text).opacity(there)
+        });
         div()
             .flex()
             .items_center()
@@ -419,6 +506,7 @@ impl Root {
                         )
                     }),
             )
+            .children(heavy)
             .when(!status.is_empty(), |row| {
                 row.child(
                     digits(div())

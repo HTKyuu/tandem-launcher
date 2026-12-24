@@ -19,6 +19,7 @@
 //!   running=1,2    accounts that are running
 //!   home=…         what Home shows: usual, states, unheard, out, mixed, many or
 //!                  long. With n= above 12, many has as many as that
+//!   heavy=1,2      accounts that need too much memory
 //!   stuck          a Roblox that is closed stays open
 //!   windows=…      which Roblox windows are hidden: hideAll, onlyMain or showAll
 //!   place=…        the last place ID, that of the first game without it
@@ -771,7 +772,13 @@ impl Backend for Demo {
                 .running
                 .iter()
                 .filter(|one| one.phase != Phase::Starting);
-            let accounts: Vec<Usage> = open.map(usage).collect();
+            let mut accounts: Vec<Usage> = open.map(usage).collect();
+            let heavy = fake.query.ids("heavy", "");
+            for one in &mut accounts {
+                if heavy.contains(&one.user_id) {
+                    one.reserved = 3170 * MB;
+                }
+            }
             Some(Load {
                 total_cpu: accounts.iter().map(|usage| usage.cpu).sum(),
                 total_ram: accounts.iter().map(|usage| usage.ram).sum(),

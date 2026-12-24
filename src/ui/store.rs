@@ -5,7 +5,8 @@ use std::mem::discriminant;
 
 use crate::app::notices::first_letter;
 use crate::app::snapshot::{SavedSettings, Snapshot};
-use crate::model::{Account, Closing, FpsCap, Settings, Style, Theme, Windows};
+use crate::model::{Account, Closing, FpsCap, MemoryWarning, Settings, StartCooldown};
+use crate::model::{Style, Theme, Windows};
 
 /// `last_place` is what was last played, so only the backend changes it.
 #[derive(Clone, Debug, PartialEq)]
@@ -16,12 +17,14 @@ pub enum Change {
     PlayersOpen(bool),
     Selected(Vec<u64>),
     Windows(Windows),
+    StartCooldown(StartCooldown),
     Closing(Closing),
     Transparency(u8),
     PotatoGraphics(bool),
     Rejoin(bool),
     FpsCap(FpsCap),
     RamLimit(Option<u16>),
+    MemoryWarning(MemoryWarning),
     StreamerMode(bool),
     DeveloperMode(bool),
 }
@@ -35,12 +38,14 @@ impl Change {
             Change::PlayersOpen(on) => settings.players_open = on,
             Change::Selected(selected) => settings.selected = selected,
             Change::Windows(windows) => settings.windows = windows,
+            Change::StartCooldown(cooldown) => settings.start_cooldown = cooldown,
             Change::Closing(closing) => settings.closing = closing,
             Change::Transparency(percent) => settings.transparency = percent,
             Change::PotatoGraphics(on) => settings.potato_graphics = on,
             Change::Rejoin(on) => settings.rejoin = on,
             Change::FpsCap(cap) => settings.fps_cap = cap,
             Change::RamLimit(limit) => settings.ram_limit = limit,
+            Change::MemoryWarning(warning) => settings.memory_warning = warning,
             Change::StreamerMode(on) => settings.streamer_mode = on,
             Change::DeveloperMode(on) => settings.developer_mode = on,
         }

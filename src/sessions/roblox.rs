@@ -2,7 +2,8 @@
 //! a client back that ended because Roblox updated itself.
 //!
 //! The first client starts alone, until it is clear that Roblox isn't outdated. The
-//! ones after it start quickly, one every second, without waiting for each other.
+//! ones after it start quickly, one every second or as set, without waiting for each
+//! other.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
@@ -46,8 +47,6 @@ const FILES_READ_WITHIN: Duration = Duration::from_secs(5);
 const FILES_READ_QUICKLY_WITHIN: Duration = Duration::from_secs(10);
 /// How long after the last client the next one may start quickly.
 const QUICK_FOR: Duration = Duration::from_secs(60);
-/// Between two that start quickly.
-const QUICK_EVERY: Duration = Duration::from_secs(1);
 /// How long one that started quickly has to name its account in its log.
 const ACCOUNT_WITHIN: Duration = Duration::from_secs(60);
 /// After the first "too many requests". Then twice as long each time.
@@ -101,6 +100,8 @@ pub trait System: Send + Sync {
         light: bool,
         quickly: bool,
     ) -> impl Future<Output = Result<processes::Client, StartError>> + Send;
+    /// How long to wait at least between two that are opened.
+    fn cooldown(&self) -> Duration;
     /// Whether Roblox's files are different for a client that starts.
     fn files_are_changed(&self) -> bool;
     fn put_files_back(&self) -> impl Future<Output = ()> + Send;
@@ -169,6 +170,11 @@ impl System for Windows {
             self.put_files_back().await;
         }
         opened
+    }
+
+    fn cooldown(&self) -> Duration {
+        let seconds: u32 = self.store.saved().settings.start_cooldown.into();
+        Duration::from_secs(seconds.into())
     }
 
     fn files_are_changed(&self) -> bool {
@@ -367,8 +373,8 @@ struct Line {
     /// Until then clients may start quickly: Roblox isn't outdated, and its program
     /// is the client itself.
     quick_until: Option<Instant>,
-    /// When the next one may be opened.
-    next: Option<Instant>,
+    /// When the last one was opened.
+    last: Option<Instant>,
     limit: Option<Limit>,
 }
 
@@ -803,8 +809,16 @@ impl<W: System + 'static> Inner<W> {
         let Some(ticket) = self.ticket(user_id, notices, turn, &cancelled).await? else {
             return Ok(None);
         };
-        if let Some(next) = turn.next {
-            sleep_until(next).await;
+        // It can be set differently meanwhile.
+        while let Some(last) = turn.last
+            && let next = last + self.system.cooldown()
+            && Instant::now() < next
+            && !self.requests.is_closed()
+        {
+            if cancelled() {
+                return Ok(None);
+            }
+            sleep_until(next.min(Instant::now() + LOOK_EVERY)).await;
         }
         // The logs there are now belong to other clients, also if those ended
         // before their log was found.
@@ -855,8 +869,8 @@ impl<W: System + 'static> Inner<W> {
             began,
             until: began + FILES_READ_QUICKLY_WITHIN,
         });
+        turn.last = Some(began);
         if quickly {
-            turn.next = Some(began + QUICK_EVERY);
             turn.quick_until = Some(began + QUICK_FOR);
         }
         let client = Found {
@@ -1216,6 +1230,8 @@ mod tests {
         files_changed: bool,
         /// The setting of the same name.
         potato_graphics: bool,
+        /// The same.
+        cooldown: Duration,
         kept_drawing: Vec<u32>,
         looks_after: bool,
     }
@@ -1349,6 +1365,10 @@ mod tests {
             pids
         }
 
+        fn cooldown(&self) -> Duration {
+            self.world().cooldown
+        }
+
         fn files_are_changed(&self) -> bool {
             self.world().files_changed
         }
@@ -1410,6 +1430,7 @@ mod tests {
             files_back: Vec::new(),
             files_changed: false,
             potato_graphics: false,
+            cooldown: SECOND,
             kept_drawing: Vec::new(),
             looks_after: false,
         };
@@ -1530,6 +1551,45 @@ mod tests {
         fake.world().began = Instant::now();
         start_all(&starter, &[(5, place()), (6, place())]).await;
         assert_eq!(fake.world().opened, [0, 7]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_cooldown_is_between_any_two() {
+        let (starter, fake) = direct_starter();
+        fake.world().cooldown = 10 * SECOND;
+        let users = [1, 2, 3].map(|user_id| (user_id, hidden_place()));
+        let _started = start_all(&starter, &users).await;
+        assert_eq!(fake.world().opened, [0, 10, 20]);
+
+        // Set differently while one waits.
+        let nobody = nobody();
+        let shorter = async {
+            sleep(3 * SECOND).await;
+            fake.world().cooldown = 5 * SECOND;
+        };
+        let (started, ()) = tokio::join!(starter.start(4, hidden_place(), &nobody), shorter);
+        assert!(started.unwrap().is_some());
+        assert_eq!(fake.world().opened, [0, 10, 20, 25]);
+        sleep(11 * SECOND).await;
+        assert!(!fake.world().files_changed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quitting_doesnt_wait_for_the_cooldown() {
+        let (starter, fake) = direct_starter();
+        fake.world().cooldown = 10 * SECOND;
+        let _started = start_all(&starter, &[(1, place())]).await;
+        sleep(8 * SECOND).await;
+        fake.world().cooldown = 600 * SECOND;
+        let nobody = nobody();
+        let quit = async {
+            sleep(2 * SECOND).await;
+            starter.inner.requests.close();
+        };
+        let (second, ()) = tokio::join!(starter.start(2, place(), &nobody), quit);
+        assert_eq!(second.err(), Some(PlayError::Other));
+        assert!(fake.world().began.elapsed() < 20 * SECOND);
+        assert_eq!(fake.world().opened, [0]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2602,6 +2662,10 @@ mod tests {
             _: bool,
         ) -> Result<processes::Client, StartError> {
             panic!("it must not open anything");
+        }
+
+        fn cooldown(&self) -> Duration {
+            Duration::ZERO
         }
 
         fn files_are_changed(&self) -> bool {

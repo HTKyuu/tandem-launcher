@@ -38,6 +38,7 @@ pub enum Icon {
     Restart,
     Dots,
     Play,
+    Warning,
     /// Three quarters of a circle.
     Ring,
 }
@@ -46,6 +47,7 @@ impl Icon {
     fn path(self) -> String {
         let line = match self {
             Icon::Logo => "M3.5 5.5H8a2 2 0 0 1 2 2V19M20.5 5.5H16a2 2 0 0 0-2 2V19",
+            Icon::Warning => "M12 4.5 21 19.5H3zM12 10v4.5M12 17v.01",
             Icon::Home => "M4 11 12 4l8 7v9h-5v-6H9v6H4z",
             Icon::Games => {
                 return [(4, 4), (13, 4), (4, 13), (13, 13)]

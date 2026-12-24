@@ -9,6 +9,7 @@ mod field;
 mod friends;
 mod games;
 mod groups;
+mod heavy;
 mod home;
 mod icons;
 mod menu;
@@ -111,6 +112,7 @@ pub struct Root {
     is_seen: bool,
     is_ticking: bool,
     is_measuring: bool,
+    measured_at: Option<Instant>,
     dock_spot: Spot,
 }
 
@@ -193,6 +195,7 @@ impl Root {
             is_seen: true,
             is_ticking: false,
             is_measuring: false,
+            measured_at: None,
             dock_spot: Spot::default(),
         };
         root.notices_active(window.is_window_active(), cx);
@@ -263,8 +266,13 @@ impl Root {
     ) {
         let now = self.store.settings();
         let hides_names = now.streamer_mode && !before.streamer_mode;
+        let is_other_limit = now.memory_warning != before.memory_warning;
         if now.streamer_mode != before.streamer_mode {
             self.names_changed(cx);
+        }
+        if is_other_limit {
+            self.home.heavy = Default::default();
+            self.measured_at = None;
         }
         if hides_names {
             self.close_notices();
@@ -344,6 +352,7 @@ impl Root {
     fn has_ticks(&self) -> bool {
         self.is_seen
             && (self.home_has_time()
+                || self.home_measures()
                 || self.perf_measures()
                 || self.tab == Tab::Friends
                 || self.side.is_open())
@@ -353,7 +362,7 @@ impl Root {
         if self.tab == Tab::Friends {
             self.ask_friends(cx);
         }
-        if self.perf_measures() || self.side.has_details() {
+        if self.perf_measures() || self.side.has_details() || self.home_looks_again() {
             self.measure(cx);
         }
         self.ask_side(cx);
@@ -365,6 +374,7 @@ impl Root {
         if std::mem::replace(&mut self.is_measuring, true) {
             return;
         }
+        self.measured_at = Some(Instant::now());
         let answer = self.backend.load();
         cx.spawn(async move |root, cx| {
             let load = answer.await.ok().flatten();
@@ -372,6 +382,7 @@ impl Root {
                 root.is_measuring = false;
                 if let Some(load) = load {
                     root.take_load(&load);
+                    root.home_load(&load);
                     root.side_load(&load);
                     cx.notify();
                 }

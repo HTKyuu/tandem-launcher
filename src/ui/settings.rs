@@ -9,7 +9,8 @@ use super::dock::small_button;
 use super::parts::{BOLD, MEDIUM, Pressed, Scale, Slide, Slider, choice, on_off};
 use super::store::Change;
 use super::{Listener, Root};
-use crate::model::{Closing, FpsCap, Settings, Style, Theme, Windows};
+use crate::model::{Closing, FpsCap, MemoryWarning, Settings, StartCooldown};
+use crate::model::{Style, Theme, Windows};
 use crate::shell::glass::{self, Behind};
 
 /// The state with the new autostart comes within this time after the answer.
@@ -166,6 +167,22 @@ impl Root {
             |at| Change::Windows([Windows::HideAll, Windows::OnlyMain, Windows::ShowAll][at]),
             cx,
         );
+        let cooldown = pick(
+            "cooldown",
+            "Start cooldown",
+            None,
+            vec!["1s", "5s", "10s"],
+            match now.start_cooldown {
+                StartCooldown::One => 0,
+                StartCooldown::Five => 1,
+                StartCooldown::Ten => 2,
+            },
+            |at| {
+                let all = [StartCooldown::One, StartCooldown::Five, StartCooldown::Ten];
+                Change::StartCooldown(all[at])
+            },
+            cx,
+        );
         let closing = pick(
             "closing",
             "When closing",
@@ -189,6 +206,22 @@ impl Root {
                 FpsCap::Fps60 => 2,
             },
             |at| Change::FpsCap([FpsCap::Fps15, FpsCap::Fps30, FpsCap::Fps60][at]),
+            cx,
+        );
+        let memory = pick(
+            "memory",
+            "Memory warning",
+            None,
+            vec!["1.5 GB", "2 GB", "3 GB"],
+            match now.memory_warning {
+                MemoryWarning::Mb1536 => 0,
+                MemoryWarning::Mb2048 => 1,
+                MemoryWarning::Mb3072 => 2,
+            },
+            |at| {
+                use MemoryWarning::{Mb1536, Mb2048, Mb3072};
+                Change::MemoryWarning([Mb1536, Mb2048, Mb3072][at])
+            },
             cx,
         );
 
@@ -259,12 +292,22 @@ impl Root {
             .child(part(
                 "General",
                 true,
-                vec![start, closing, same_server, streamer, developer],
+                vec![start, closing, streamer, developer],
                 &c,
             ))
             .child(part("Look", false, vec![theme, style, transparency], &c))
-            .child(part("Roblox", false, vec![windows, rejoin], &c))
-            .child(part("Performance", false, vec![potato, fps, ram], &c))
+            .child(part(
+                "Roblox",
+                false,
+                vec![windows, cooldown, same_server, rejoin],
+                &c,
+            ))
+            .child(part(
+                "Performance",
+                false,
+                vec![potato, fps, ram, memory],
+                &c,
+            ))
     }
 
     /// The name of a setting and maybe a line below it.
