@@ -2,13 +2,15 @@
   "name": "tandem-launcher",
   "private": true,
   "version": "0.3.0",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "test": "vitest run",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "licenses": "node scripts/third-party.mjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "~2.13",

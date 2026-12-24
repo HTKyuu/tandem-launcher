@@ -52,11 +52,21 @@ npm run tauri build
 
 The installer is then in `src-tauri/target/release/bundle/nsis`. It installs for your Windows user only and needs no administrator rights. The first build downloads NSIS, which makes the installer.
 
-To work on it, use `npm run tauri dev`. The tests run with `npm test` and, in `src-tauri`, `cargo test`.
+To work on it, use `npm run tauri dev`. The tests run with `npm test` and, in `src-tauri`, `cargo test`. After changing dependencies, `npm run licenses` writes `THIRD-PARTY.md` again.
 
 ## Not made by Roblox
 
 Tandem Launcher is not made by, connected with or approved by Roblox. Roblox doesn't officially support several windows at once and can change that at any time. Use it at your own risk and follow Roblox's terms of use.
+
+## License
+
+Copyright 2026 HTKyuu. The launcher is under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). In short, and only the license itself counts:
+
+- You may use, change and share it for anything that isn't commercial. Whoever gets a copy from you also has to get the license and its `Required Notice`.
+- Commercial use needs my permission first. That can include testing a game you earn money with.
+- The license doesn't cover the name "Tandem Launcher" and the logo. If you share a changed version, give it its own name and logo.
+
+The parts by others keep their own licenses. They are all in [THIRD-PARTY.md](THIRD-PARTY.md).
 
 ## Made with
 

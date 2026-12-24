@@ -43,6 +43,10 @@
     "targets": ["nsis"],
     "publisher": "Tandem Launcher",
     "icon": ["../assets/logo/tandem.ico"],
+    "resources": {
+      "../LICENSE.md": "LICENSE.md",
+      "../THIRD-PARTY.md": "THIRD-PARTY.md"
+    },
     "windows": {
       "nsis": {
         "installMode": "currentUser",
