@@ -77,6 +77,9 @@ pub trait System: Send + Sync {
     fn visible(&self, pids: Vec<u32>) -> impl Future<Output = Vec<u32>> + Send;
     /// See `Starter::mute_only`.
     fn mute_only(&self, pids: Vec<u32>) -> impl Future<Output = bool> + Send;
+    /// See `Light::look_after`. `light_runs` is whether a client runs that was opened
+    /// as a light one.
+    fn look_after_files(&self, light_runs: bool) -> impl Future<Output = ()> + Send;
     /// See `Drawing::keep`.
     fn keep_drawing(&self, pids: Vec<u32>) -> impl Future<Output = ()> + Send;
     /// See `Starter::show_leftovers`.
@@ -170,6 +173,21 @@ impl System for Windows {
 
     async fn mute_only(&self, pids: Vec<u32>) -> bool {
         self.sound.mute_only(pids).await
+    }
+
+    async fn look_after_files(&self, light_runs: bool) {
+        let files = self.light.clone();
+        let look_after = move || {
+            files.look_after();
+            // One could be left from before this launcher.
+            let runs = light_runs || processes::list(processes::ROBLOX) != Some(Vec::new());
+            if !runs {
+                files.forget();
+            }
+        };
+        if self.light.is_noted() {
+            let _ = spawn_blocking(look_after).await;
+        }
     }
 
     async fn keep_drawing(&self, pids: Vec<u32>) {
@@ -439,6 +457,7 @@ impl<W: System + 'static> Starter for RobloxStarter<W> {
             light.filter_map(|client| client.pid).collect()
         };
         let any = !light.is_empty();
+        self.inner.system.look_after_files(any).await;
         if any {
             self.inner.system.keep_drawing(light).await;
         }
@@ -920,6 +939,7 @@ mod tests {
         files_back: Vec<u64>,
         files_changed: bool,
         kept_drawing: Vec<u32>,
+        looks_after: bool,
     }
 
     impl Fake {
@@ -1043,6 +1063,10 @@ mod tests {
             }
         }
 
+        async fn look_after_files(&self, light_runs: bool) {
+            self.world().looks_after = light_runs;
+        }
+
         async fn keep_drawing(&self, pids: Vec<u32>) {
             self.world().kept_drawing = pids;
         }
@@ -1085,6 +1109,7 @@ mod tests {
             files_back: Vec::new(),
             files_changed: false,
             kept_drawing: Vec::new(),
+            looks_after: false,
         };
         let fake = Fake(Arc::new((Mutex::new(world), dir)));
         (
@@ -1188,12 +1213,18 @@ mod tests {
         let handle = hidden.unwrap().unwrap().handle;
         assert!(starter.keep_drawing().await);
         assert_eq!(fake.world().kept_drawing, [3]);
+        assert!(fake.world().looks_after);
 
         for action in [Action::Show, Action::PutBack] {
             fake.world().kept_drawing.clear();
             starter.act(handle, action).await;
             assert_eq!(fake.world().kept_drawing, [3]);
         }
+
+        fake.end(3);
+        sleep(SECOND).await;
+        assert!(!starter.keep_drawing().await);
+        assert!(!fake.world().looks_after);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2035,6 +2066,8 @@ mod tests {
         }
 
         async fn put_files_back(&self) {}
+
+        async fn look_after_files(&self, _: bool) {}
 
         async fn keep_drawing(&self, _: Vec<u32>) {}
 

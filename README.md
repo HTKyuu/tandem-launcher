@@ -24,9 +24,9 @@ An account that starts hidden needs less of your PC:
 - **It has an FPS cap**, 15 unless you choose 30 or 60 in **Settings**. For this the launcher changes `FramerateCap` in Roblox's own `GlobalBasicSettings_….xml`.
 - **It has a RAM limit**, 150 MB unless you choose another one or *Off*. This one isn't in a file. It ends when you show the window.
 
-Both files get back what they had some seconds after Roblox has started (later if Fishstrap updates Roblox first), or when the launcher starts the next time if it was ended in between.
+Both files get back what they had some seconds after Roblox has started (later if Fishstrap updates Roblox first), or when the launcher starts the next time if it was ended in between. Roblox saves its cap as your own frame limit whenever you use such an account. The launcher notices that and gives you yours back. If you quit the launcher and leave Roblox open, it does so at its next start.
 
-If you show such an account, it keeps Vulkan and the cap. Choose **Rejoin server** while it is shown, and it starts without them. Accounts that start shown get neither. The RAM limit counts for every hidden account. If you change Roblox's settings inside a capped account, Roblox could save its cap as yours: then set *Maximum Frame Rate* in Roblox again. If you start Roblox through Fishstrap, hidden accounts get the cap and the RAM limit, but not Vulkan. The same can happen once right after Roblox has updated itself: then restart the account.
+If you show such an account, it keeps Vulkan and the cap. Choose **Rejoin server** while it is shown, and it starts without them. Accounts that start shown get neither. The RAM limit counts for every hidden account. If you start Roblox through Fishstrap, hidden accounts get the cap and the RAM limit, but not Vulkan. Right after Roblox has updated itself, one hidden account can start without Vulkan and the cap: then restart it.
 
 ## Limits
 
@@ -48,7 +48,7 @@ Everything is saved only on this PC, in `%APPDATA%\com.tandemlauncher.app`:
 - `state.json`: account names, games and settings.
 - `sessions.json`: your logins, encrypted by Windows so that only your Windows user can read them. This doesn't protect them from malware that runs as you.
 - `roblox-is-muted`: empty, and only there while hidden accounts are muted. If the PC is switched off meanwhile, the next start sees that Roblox needs its sound back.
-- `roblox-files-changed`: only there while Roblox's two files are different, with what they had before.
+- `roblox-files-changed`: only there while accounts with an FPS cap run, with what Roblox's two files had before.
 
 If one of them is damaged, it is kept as a copy with `.bad` in its name. The launcher's window keeps its browser files in `%LOCALAPPDATA%\com.tandemlauncher.app`.
 

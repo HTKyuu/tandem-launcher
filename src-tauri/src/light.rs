@@ -5,6 +5,9 @@
 //! All clients share these files. So they only differ for that moment, and get
 //! back what they had. What was changed is noted in a file of the launcher
 //! first, so that the next launcher can undo it if this one can't.
+//!
+//! A client also saves the cap it started with whenever somebody uses it. So the
+//! person's own is looked after as long as such a client runs.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -41,19 +44,23 @@ struct Flags {
     now: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Cap {
-    file: PathBuf,
+    /// This is the oldest settings file it is about.
+    number: u32,
+    /// The person's own.
     before: String,
-    now: String,
+    /// Those of all clients since. They save theirs whenever somebody uses them.
+    now: Vec<String>,
 }
 
 pub struct Light {
     /// Roblox's own folder.
     roblox: PathBuf,
-    /// Is there as long as something is changed.
+    /// Is there as long as something is changed, or a client could still do it.
     note: PathBuf,
-    one_at_a_time: Mutex<()>,
+    /// Whether a client starts that has to find the changed files.
+    starts: Mutex<bool>,
 }
 
 impl Light {
@@ -61,7 +68,7 @@ impl Light {
         Light {
             roblox,
             note,
-            one_at_a_time: Mutex::default(),
+            starts: Mutex::default(),
         }
     }
 
@@ -69,69 +76,112 @@ impl Light {
     /// draws with Vulkan if `version` is given, the folder of its program. What
     /// doesn't work out is left as it is: the client then only needs more.
     pub fn prepare(&self, version: Option<&Path>, fps: u32) {
-        let _one = self.lock();
-        if !self.undo() {
+        let mut starts = self.lock();
+        let Ok(known) = with_retries(|| self.undo()) else {
             return;
-        }
+        };
         let changes = Changes {
             flags: version.and_then(|version| with_vulkan(version.join(FLAGS))),
-            cap: newest_settings(&self.roblox).and_then(|(_, file)| capped(file, fps)),
+            cap: newest_settings(&self.roblox)
+                .and_then(|(number, file)| capped(number, &file, fps, known.as_ref()))
+                .or(known),
         };
         // Never changes what couldn't be undone.
-        let noted = serde_json::to_vec(&changes).map(|note| write(&self.note, &note));
-        if !matches!(noted, Ok(Ok(()))) {
-            let _ = fs::remove_file(&self.note);
+        if self.write_note(&changes).is_err() {
             return;
         }
+        *starts = true;
         if let Some(flags) = &changes.flags {
             let _ = flags.file.parent().map(fs::create_dir_all);
             let _ = write(&flags.file, flags.now.as_bytes());
         }
-        if let Some(cap) = &changes.cap {
-            let _ = replace_cap(&cap.file, &cap.before, &cap.now);
+        if let Some((_, file)) = newest_settings(&self.roblox) {
+            let _ = change_cap(&file, |_| Some(fps.to_string()));
         }
     }
 
     /// Gives the files back what they had. Does nothing if nothing is changed.
     /// False if a file is blocked, even after some tries. Blocks meanwhile.
     pub fn put_back(&self) -> bool {
-        let _one = self.lock();
-        self.undo()
+        let mut starts = self.lock();
+        *starts = false;
+        with_retries(|| self.undo()).is_ok()
     }
 
-    fn lock(&self) -> MutexGuard<'_, ()> {
-        let lock = self.one_at_a_time.lock();
-        lock.unwrap_or_else(PoisonError::into_inner)
+    /// Has to be called again and again while a client with a cap runs: it saves
+    /// its cap as the person's own whenever somebody uses it.
+    pub fn look_after(&self) {
+        if !*self.lock() {
+            let _ = self.undo();
+        }
     }
 
-    /// Leaves alone what somebody else has changed since. False if something is
-    /// still to be undone.
-    fn undo(&self) -> bool {
-        let note = match fs::read(&self.note) {
-            Ok(note) => note,
-            Err(error) => return error.kind() == io::ErrorKind::NotFound,
-        };
-        let Ok(changes) = serde_json::from_slice::<Changes>(&note) else {
-            // Nobody can tell what it said, but a person may want to look.
-            return fs::rename(&self.note, self.note.with_extension("bad")).is_ok();
-        };
-        let mut done = true;
-        if let Some(flags) = changes.flags {
-            done &= with_retries(|| flags.undo()).is_ok();
-        }
-        if let Some(cap) = changes.cap {
-            done &= with_retries(|| replace_cap(&cap.file, &cap.now, &cap.before)).is_ok();
-            // Roblox may have gone on with a new file, and taken the cap along.
-            if let Some((number, newer)) = newest_settings(&self.roblox)
-                && number_of(&cap.file).is_some_and(|old| old < number)
-            {
-                done &= with_retries(|| replace_cap(&newer, &cap.now, &cap.before)).is_ok();
-            }
-        }
-        if done {
+    pub fn is_noted(&self) -> bool {
+        self.note.exists()
+    }
+
+    /// Call it when no Roblox runs that could still save a cap.
+    pub fn forget(&self) {
+        let starts = self.lock();
+        if !*starts && self.undo().is_ok() {
             let _ = fs::remove_file(&self.note);
         }
-        done
+    }
+
+    fn lock(&self) -> MutexGuard<'_, bool> {
+        self.starts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_note(&self, changes: &Changes) -> io::Result<()> {
+        write(&self.note, &serde_json::to_vec(changes)?)
+    }
+
+    /// Leaves alone what somebody else has changed since. Fails if something is
+    /// still to be undone. Gives what a client could still change.
+    fn undo(&self) -> io::Result<Option<Cap>> {
+        let note = match fs::read(&self.note) {
+            Ok(note) => note,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Ok(Changes { flags, cap }) = serde_json::from_slice(&note) else {
+            // Nobody can tell what it said, but a person may want to look.
+            fs::rename(&self.note, self.note.with_extension("bad"))?;
+            return Ok(None);
+        };
+        // The second one is also tried if the first one fails.
+        let flags_undone = flags.as_ref().map_or(Ok(()), Flags::undo);
+        let known = cap.clone().map(|cap| self.undo_cap(cap)).transpose()?;
+        flags_undone?;
+        if known.is_none() {
+            fs::remove_file(&self.note)?;
+        } else if flags.is_some() || known != cap {
+            self.write_note(&Changes {
+                flags: None,
+                cap: known.clone(),
+            })?;
+        }
+        Ok(known)
+    }
+
+    fn undo_cap(&self, mut cap: Cap) -> io::Result<Cap> {
+        // Roblox may have gone on with a new file, and taken a cap along.
+        let mut files = settings_files(&self.roblox);
+        files.retain(|&(number, _)| number >= cap.number);
+        files.sort();
+        for (_, file) in files {
+            let mut own = None;
+            change_cap(&file, |now| {
+                if cap.now.iter().any(|cap| cap == now) {
+                    return Some(cap.before.clone());
+                }
+                own = Some(now.to_string());
+                None
+            })?;
+            // The person has chosen another one meanwhile.
+            cap.before = own.unwrap_or(cap.before);
+        }
+        Ok(cap)
     }
 }
 
@@ -174,24 +224,35 @@ fn with_vulkan(file: PathBuf) -> Option<Flags> {
 
 /// Roblox counts them up when it changes what is in them.
 fn newest_settings(roblox: &Path) -> Option<(u32, PathBuf)> {
-    let files = fs::read_dir(roblox).ok()?.flatten();
-    let numbered = files.filter_map(|file| Some((number_of(&file.path())?, file.path())));
-    numbered.max()
+    settings_files(roblox).into_iter().max()
 }
 
-/// None if it isn't one of the player's settings files.
-fn number_of(file: &Path) -> Option<u32> {
-    let number = file.file_name()?.to_str()?;
-    let number = number.strip_prefix("GlobalBasicSettings_")?;
-    number.strip_suffix(".xml")?.parse().ok()
+/// The player's settings files, each with its number.
+fn settings_files(roblox: &Path) -> Vec<(u32, PathBuf)> {
+    let files = fs::read_dir(roblox).into_iter().flatten().flatten();
+    let numbered = files.filter_map(|file| {
+        let name = file.file_name().into_string().ok()?;
+        let number = name.strip_prefix("GlobalBasicSettings_")?;
+        let number = number.strip_suffix(".xml")?.parse().ok()?;
+        Some((number, file.path()))
+    });
+    numbered.collect()
 }
 
-/// None if there is nothing to change.
-fn capped(file: PathBuf, fps: u32) -> Option<Cap> {
-    let settings = fs::read_to_string(&file).ok()?;
+/// None if the file has no cap.
+fn capped(number: u32, file: &Path, fps: u32, known: Option<&Cap>) -> Option<Cap> {
+    let settings = fs::read_to_string(file).ok()?;
     let before = cap_in(&settings)?.1.to_string();
-    let now = fps.to_string();
-    (before != now).then_some(Cap { file, before, now })
+    let mut now = known.map_or(Vec::new(), |known| known.now.clone());
+    let fps = fps.to_string();
+    if !now.contains(&fps) {
+        now.push(fps);
+    }
+    Some(Cap {
+        number: known.map_or(number, |known| known.number.min(number)),
+        before,
+        now,
+    })
 }
 
 /// The frame limit, with what is in front of it and behind it.
@@ -202,18 +263,18 @@ fn cap_in(settings: &str) -> Option<(&str, &str, &str)> {
     Some((front, cap, behind))
 }
 
-/// Changes nothing else in the file, and nothing at all if it isn't `from` anymore.
-/// Fails if it still is because the file can't be read or written.
-fn replace_cap(file: &Path, from: &str, to: &str) -> io::Result<()> {
+/// Gives the frame limit what `change` makes of it, and changes nothing else.
+fn change_cap(file: &Path, change: impl FnOnce(&str) -> Option<String>) -> io::Result<()> {
     let settings = match fs::read_to_string(file) {
         Ok(settings) => settings,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    match cap_in(&settings) {
-        Some((front, cap, behind)) if cap == from => {
-            write(file, format!("{front}{to}{behind}").as_bytes())
-        }
+    let Some((front, now, behind)) = cap_in(&settings) else {
+        return Ok(());
+    };
+    match change(now) {
+        Some(new) if new != now => write(file, format!("{front}{new}{behind}").as_bytes()),
         _ => Ok(()),
     }
 }
@@ -277,11 +338,17 @@ mod tests {
             serde_json::from_slice(&fs::read(self.flags_file()).unwrap()).unwrap()
         }
 
-        /// Nothing is left of any change.
+        /// Nothing is left of any change, and nothing is once Roblox is closed.
         fn is_as_before(&self) -> bool {
-            self.settings() == SETTINGS
-                && !self.path("version-1/ClientSettings").exists()
-                && !self.path("note").exists()
+            let is_undone =
+                self.settings() == SETTINGS && !self.path("version-1/ClientSettings").exists();
+            Test::launcher(&self.dir).forget();
+            is_undone && self.settings() == SETTINGS && !self.light.is_noted()
+        }
+
+        fn save(&self, cap: &str) {
+            let saved = SETTINGS.replace("240", cap);
+            fs::write(self.path("GlobalBasicSettings_13.xml"), saved).unwrap();
         }
     }
 
@@ -299,6 +366,46 @@ mod tests {
         assert!(test.is_as_before());
         test.light.put_back();
         assert!(test.is_as_before());
+    }
+
+    #[test]
+    fn a_client_that_saves_its_cap_doesnt_change_the_persons_own() {
+        let test = Test::new();
+        for fps in [15, 60] {
+            test.prepare(fps);
+            // Another client starts right now and has to find it.
+            test.light.look_after();
+            assert_eq!(test.settings(), SETTINGS.replace("240", &fps.to_string()));
+            assert!(test.light.put_back());
+        }
+        for cap in ["15", "60", "15"] {
+            test.save(cap);
+            test.light.look_after();
+            assert_eq!(test.settings(), SETTINGS);
+        }
+
+        // The person chooses another one.
+        test.save("120");
+        test.light.look_after();
+        test.save("15");
+        // The launcher was closed meanwhile.
+        Test::launcher(&test.dir).put_back();
+        assert_eq!(test.settings(), SETTINGS.replace("240", "120"));
+
+        test.light.forget();
+        test.save("15");
+        test.light.look_after();
+        assert_eq!(test.settings(), SETTINGS.replace("240", "15"));
+    }
+
+    #[test]
+    fn a_cap_that_is_the_persons_own_stays() {
+        let test = Test::new();
+        test.save("15");
+        test.prepare(15);
+        test.light.put_back();
+        test.light.look_after();
+        assert_eq!(test.settings(), SETTINGS.replace("240", "15"));
     }
 
     #[test]
@@ -475,7 +582,8 @@ mod tests {
         // An update of Roblox takes the old version away while it is changed.
         test.prepare(15);
         fs::remove_dir_all(test.path("version-1")).unwrap();
-        test.light.put_back();
+        assert!(test.light.put_back());
+        test.light.forget();
         assert!(!test.path("note").exists());
         assert!(!test.path("version-1").exists());
     }
