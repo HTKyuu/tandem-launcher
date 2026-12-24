@@ -9,15 +9,13 @@ use super::dock::small_button;
 use super::parts::{BOLD, MEDIUM, Pressed, Scale, Slide, Slider, choice, on_off};
 use super::store::Change;
 use super::{Listener, Root};
-use crate::model::{FpsCap, Settings, Style, Theme, Windows};
+use crate::model::{Closing, FpsCap, Settings, Style, Theme, Windows};
 use crate::shell::glass::{self, Behind};
 
 /// The state with the new autostart comes within this time after the answer.
 const REPORTED: Duration = Duration::from_millis(500);
 /// So often the backend hears of a slider that moves, at most.
 const TELL: Duration = Duration::from_millis(100);
-/// Below what does nothing for accounts that are shown.
-const HIDDEN_ONLY: &str = "Hidden only";
 /// The step after the last limit.
 const NO_LIMIT: i32 = 550;
 
@@ -168,10 +166,22 @@ impl Root {
             |at| Change::Windows([Windows::HideAll, Windows::OnlyMain, Windows::ShowAll][at]),
             cx,
         );
+        let closing = pick(
+            "closing",
+            "When closing",
+            None,
+            vec!["Tray", "Exit"],
+            match now.closing {
+                Closing::Tray => 0,
+                Closing::Exit => 1,
+            },
+            |at| Change::Closing([Closing::Tray, Closing::Exit][at]),
+            cx,
+        );
         let fps = pick(
             "fps",
             "FPS cap",
-            Some(HIDDEN_ONLY),
+            None,
             vec!["15", "30", "60"],
             match now.fps_cap {
                 FpsCap::Fps15 => 0,
@@ -249,7 +259,7 @@ impl Root {
             .child(part(
                 "General",
                 true,
-                vec![start, same_server, streamer, developer],
+                vec![start, closing, same_server, streamer, developer],
                 &c,
             ))
             .child(part("Look", false, vec![theme, style, transparency], &c))
@@ -327,7 +337,7 @@ impl Root {
             Some(mb) => format!("{mb} MB"),
             None => "Off".to_owned(),
         };
-        self.row("RAM limit", Some(HIDDEN_ONLY)).child(Slider {
+        self.row("RAM limit", Some("Hidden only")).child(Slider {
             id: "ram",
             label: "RAM limit".into(),
             colors: self.look.page,

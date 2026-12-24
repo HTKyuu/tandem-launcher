@@ -280,8 +280,8 @@ unsafe fn take(output: CRYPT_INTEGER_BLOB) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::FpsCap;
     use crate::model::{Account, Game, Saved, Secret, Settings, Style, Theme, Windows};
+    use crate::model::{Closing, FpsCap};
     use std::fs::{self, OpenOptions};
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::Path;
@@ -328,6 +328,7 @@ mod tests {
                     selected: vec![1],
                     last_place: Some(10),
                     windows: Windows::OnlyMain,
+                    closing: Closing::Exit,
                     transparency: 30,
                     potato_graphics: true,
                     rejoin: true,
@@ -384,6 +385,7 @@ mod tests {
                 selected: vec![],
                 last_place: None,
                 windows: Windows::HideAll,
+                closing: Closing::Tray,
                 transparency: 0,
                 potato_graphics: false,
                 rejoin: false,

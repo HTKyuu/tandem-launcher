@@ -7,7 +7,7 @@ It doesn't change Roblox's program: no injected code, no pretended key presses. 
 ## Use it
 
 1. Close all Roblox windows, then start Tandem Launcher.
-2. Click the icon at the top right and choose **Add account**. With more than seven accounts, the **+** next to them opens all of them, with a search. You log in on Roblox's own page. The launcher doesn't read your password, only the login that Roblox gives out afterwards.
+2. Click the icon at the top right and choose **Add account**. **Show all accounts** opens a list of all of them, with a search. You log in on Roblox's own page. The launcher doesn't read your password, only the login that Roblox gives out afterwards.
 3. Choose accounts at the bottom, choose a saved game or paste a place ID or game link, and press **Play**.
 4. **Home** shows what is running. You can copy the place ID and game ID there. The **three dots** at an account show or hide its window, let it rejoin or restart, close it, and open **Details** with its processor, memory and graphics use.
 5. **Performance** shows what all accounts use together, and each of them in a table.
@@ -17,9 +17,12 @@ It doesn't change Roblox's program: no injected code, no pretended key presses. 
 9. *Developer mode* in **Settings** adds **Logs** to the three dots of an account: when it joined or was kicked, and what your game's scripts print, warn and get wrong on its side. *Everything* shows all that Roblox writes down. Logins, your Windows user name and addresses are left out.
 10. *Potato graphics* in **Settings** starts all accounts, also shown ones, with the lowest graphics Roblox allows: no anti-aliasing, no grass, simple textures and models, a gray sky and light that doesn't change. Accounts that run already get it when they rejoin or restart.
 
-While accounts you started here are running, closing the launcher's window only hides it. It goes on in the tray, because without it a new Roblox window closes the others. The same goes while accounts are being made friends. Click the tray icon to open it again, or right-click it and choose **Quit**. If you can't find the icon, start the launcher again: that shows the window.
+*When closing* in **Settings** decides what happens when you close the launcher's window:
 
-In all other cases closing the window quits the launcher, also if a Roblox window is open that you started yourself. Quitting never closes your Roblox windows: hidden ones come back to the taskbar, minimized. Quit the launcher before updating or uninstalling it.
+- **Tray** (the default) only hides it. Click the tray icon to open it again, or right-click it and choose **Quit**. If you can't find the icon, start the launcher again: that shows the window.
+- **Exit** quits the launcher.
+
+Quitting closes every Roblox that the launcher started, and asks first if there is one. Roblox windows you opened yourself stay open. Quit the launcher before updating or uninstalling it.
 
 ## What hidden accounts do differently
 
@@ -29,7 +32,7 @@ An account that starts hidden needs less of your PC:
 - **It has an FPS cap**, 15 unless you choose 30 or 60 in **Settings**. For this the launcher changes `FramerateCap` in Roblox's own `GlobalBasicSettings_….xml`.
 - **It has a RAM limit**, 150 MB unless you choose another one or *Off*. This one isn't in a file. It ends when you show the window.
 
-Both files get back what they had some seconds after Roblox has started (later if Roblox updates first), or when the launcher starts the next time if it was ended in between. Roblox saves its cap as your own frame limit whenever you use such an account. The launcher notices that and gives you yours back. If you quit the launcher and leave Roblox open, it does so at its next start.
+Both files get back what they had some seconds after Roblox has started (later if Roblox updates first), or when the launcher starts the next time if it was ended in between. Roblox saves its cap as your own frame limit whenever you use such an account. The launcher notices that and gives you yours back. If you quit the launcher while such an account runs, it does so at its next start.
 
 If you show such an account, it keeps Vulkan and the cap. Choose **Rejoin server** while it is shown, and it starts without them. Accounts that start shown get neither. The RAM limit counts for every hidden account. Right after Roblox has updated itself, one hidden account can start without Vulkan and the cap: then restart it.
 
@@ -44,7 +47,7 @@ If you show such an account, it keeps Vulkan and the cap. Choose **Rejoin server
 - As many accounts at once as your PC has room for. **Performance** says about how many more fit, and Play asks before it starts too many.
 - A hidden account needs about 150 MB of memory, no graphics power and about an eighth of a processor core, but Windows reserves about 1 GB for each. So many accounts need a big page file. Each also keeps about 160 MB of video memory. While it joins, an account needs up to 3 GB for a moment. This was measured with one hidden account for a few minutes.
 - A window that was maximized comes back in its normal size if the account started hidden. Otherwise it would stay white.
-- If you quit the launcher and leave Roblox open, the windows of accounts that started hidden can turn white when you minimize and open them again. Only the launcher prevents that. Then close that Roblox and start the account again.
+- If the launcher is ended without quitting, for example in Task Manager, Roblox stays open. Windows of accounts that started hidden can then turn white when you minimize and open them again. Close that Roblox and start the account again.
 - Roblox kicks accounts that stand idle for 20 minutes. The launcher then says **Kicked for idling**. *Auto rejoin* in Settings lets them join again, and is off by default. It also counts for lost connections, and for hidden accounts whose Roblox crashes. If the internet is out, it goes on until that is back, otherwise it gives up after three times in a row. It leaves alone who was kicked by the game or whose server was closed, if Roblox's log says so. If it gives no reason, the account joins again.
 - Each account sends one friend request per second. If Roblox says that's too many, only that account waits, 15 seconds at first and then longer and longer. After six times in a row it gives up. Roblox doesn't say how much it allows, and these requests aren't in its public documentation, so they can stop working. If Roblox wants a human check, the launcher says so, and you do it on roblox.com.
 - The app isn't signed, so Windows may warn you when you install it.

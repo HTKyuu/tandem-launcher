@@ -22,7 +22,7 @@ use crate::lock::{Lock, LockState};
 use crate::log_view::{LogPart, Progress};
 use crate::login;
 use crate::meter::Meter;
-use crate::model::Settings;
+use crate::model::{Closing, Settings};
 use crate::quiet::{Client, WindowArea};
 use crate::requests::Requests;
 use crate::sessions::roblox::RobloxStarter;
@@ -95,13 +95,10 @@ pub trait Backend: Send + Sync + 'static {
     fn picture(&self, url: String) -> Answer<Option<Vec<u8>>>;
     /// Something in Windows may have changed. The state comes again.
     fn check_again(&self);
-    /// Whether closing the window should only hide it.
-    fn is_busy(&self) -> bool;
+    /// Whether closing the window only hides it.
+    fn closes_to_tray(&self) -> bool;
     /// How many accounts are running.
     fn running(&self) -> usize;
-    /// Whether the person already knows that the app goes on in the tray. From
-    /// now on they do.
-    fn told_of_tray(&self) -> Answer<bool>;
     /// Ends all in order. `Event::End` comes when that is done. False if it
     /// quits already.
     fn quit(&self) -> bool;
@@ -362,29 +359,17 @@ impl Backend for App {
         self.launcher.check_again();
     }
 
-    fn is_busy(&self) -> bool {
-        self.launcher.is_busy()
+    fn closes_to_tray(&self) -> bool {
+        self.launcher.store.saved().settings.closing == Closing::Tray
     }
 
     fn running(&self) -> usize {
         self.launcher.running()
     }
 
-    fn told_of_tray(&self) -> Answer<bool> {
-        let store = self.launcher.store.clone();
-        self.answer_blocking(move || {
-            if store.saved().told_of_tray {
-                return true;
-            }
-            let mut told = false;
-            // If this fails, the person is told once more next time.
-            let _ = store.update(|saved| told = std::mem::replace(&mut saved.told_of_tray, true));
-            told
-        })
-    }
-
-    /// No renewed login gets lost, and hidden Roblox windows come back to the
-    /// taskbar: nobody else could bring those back. Roblox stays open.
+    /// No renewed login gets lost, and every Roblox that the launcher opened is
+    /// closed. If one stays, its window comes back to the taskbar: nobody else could
+    /// do that.
     fn quit(&self) -> bool {
         if !self.launcher.begin_to_quit() {
             return false;
@@ -393,7 +378,9 @@ impl Backend for App {
         let (launcher, requests) = (self.launcher.clone(), self.requests.clone());
         let events = self.events.clone();
         self.runtime.spawn(async move {
-            tokio::join!(requests.finished(), launcher.put_back_hidden());
+            // A Roblox that is just being opened counts as a request.
+            tokio::join!(requests.finished(), launcher.close_all());
+            launcher.put_back_hidden().await;
             let _ = events.send(Event::End);
         });
         true

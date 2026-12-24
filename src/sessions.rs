@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 use crate::link::Target;
@@ -537,6 +538,25 @@ impl<S: Starter + 'static> Sessions<S> {
         if let Some(handle) = handle {
             self.inner.starter.close(handle).await;
         }
+    }
+
+    /// Closes the Roblox of every account side by side, and cancels the starts.
+    pub async fn close_all(&self) {
+        let open: Vec<u64> = self.inner.change(|entries| {
+            // `play` notices that the others are gone.
+            entries.retain(|entry| entry.handle.is_some());
+            for entry in entries.iter_mut() {
+                entry.closing = true;
+                entry.again = None;
+            }
+            entries.iter().filter_map(|entry| entry.handle).collect()
+        });
+        let mut closings = JoinSet::new();
+        for handle in open {
+            let inner = self.inner.clone();
+            closings.spawn(async move { inner.starter.close(handle).await });
+        }
+        closings.join_all().await;
     }
 
     /// Hides the windows of these accounts or shows them again. `watch_windows`
@@ -2353,6 +2373,26 @@ mod tests {
         fake.open_window(3);
         sleep(10 * SECOND).await;
         assert_eq!(fake.told(), []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quitting_closes_all_that_were_opened_here_at_once() {
+        let everyone: Vec<u64> = (1..=50).collect();
+        let (sessions, fake) = hidden(&everyone).await;
+        let began = Instant::now();
+
+        sessions.begin_to_quit();
+        sessions.close_all().await;
+
+        // Each takes a second.
+        assert_eq!(began.elapsed(), SECOND);
+        let mut closed = fake.state().closed.clone();
+        closed.sort_unstable();
+        assert_eq!(
+            closed,
+            everyone.iter().map(|id| handle(*id)).collect::<Vec<_>>()
+        );
+        assert!(fake.state().clients.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

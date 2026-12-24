@@ -803,16 +803,12 @@ impl Backend for Demo {
 
     fn check_again(&self) {}
 
-    fn is_busy(&self) -> bool {
+    fn closes_to_tray(&self) -> bool {
         false
     }
 
     fn running(&self) -> usize {
         self.fake.state().running.len()
-    }
-
-    fn told_of_tray(&self) -> Answer<bool> {
-        self.answer(|_| async { true })
     }
 
     fn quit(&self) -> bool {

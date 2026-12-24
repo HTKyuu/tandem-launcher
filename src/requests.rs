@@ -8,8 +8,9 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-/// How long quitting waits. Then the app ends in any case.
-const FINISH_WITHIN: Duration = Duration::from_secs(5);
+/// How long quitting waits. Then the app ends in any case. It is enough for a Roblox
+/// that is just being opened, and closed again.
+const FINISH_WITHIN: Duration = Duration::from_secs(10);
 
 /// Counts the requests under way. All clones count together.
 #[derive(Clone, Default)]
@@ -52,7 +53,7 @@ impl Requests {
         let _ = self.0.subscribe().wait_for(|state| state.closed).await;
     }
 
-    /// Returns once nothing is under way anymore, or after 5 seconds.
+    /// Returns once nothing is under way anymore, or after 10 seconds.
     pub async fn finished(&self) {
         let mut state = self.0.subscribe();
         let none_left = state.wait_for(|state| state.under_way == 0);
@@ -93,7 +94,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn quitting_waits_5_seconds_at_most() {
+    async fn quitting_waits_10_seconds_at_most() {
         let requests = Requests::default();
         let _under_way = requests.begin().unwrap();
 
@@ -101,7 +102,7 @@ mod tests {
         requests.close();
         requests.finished().await;
 
-        assert_eq!(start.elapsed(), 5 * SECOND);
+        assert_eq!(start.elapsed(), 10 * SECOND);
     }
 
     #[tokio::test(start_paused = true)]

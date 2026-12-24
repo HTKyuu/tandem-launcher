@@ -271,7 +271,7 @@ impl Root {
             rows.push(self.popover_row(account, window, cx));
         }
         let hover = c.hover;
-        let all = (accounts.len() > MOST).then(|| {
+        let all = (!accounts.is_empty()).then(|| {
             press("show-all", &c)
                 .w_full()
                 .min_h(px(34.))
@@ -285,7 +285,7 @@ impl Root {
                     cx.listener(|root, _: &Pressed, window, cx| root.open_all_accounts(window, cx)),
                 )
                 .child(icon(Icon::Friends).color(c.mute))
-                .child(format!("Show all {}", accounts.len()))
+                .child("Show all accounts")
         });
         let add = self
             .add_account_button("pop-add", &c, cx)

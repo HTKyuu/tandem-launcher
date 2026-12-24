@@ -477,6 +477,11 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         self.requests.close()
     }
 
+    /// Closes every Roblox that was opened here, and nothing else.
+    pub async fn close_all(&self) {
+        self.sessions.close_all().await;
+    }
+
     /// Puts every hidden window back on the taskbar and returns once that is done.
     pub async fn put_back_hidden(&self) {
         self.sessions.put_back_hidden().await;
@@ -565,11 +570,6 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
     /// listed as kicked doesn't count.
     pub fn running(&self) -> usize {
         self.sessions.open()
-    }
-
-    /// Whether something would end with the launcher that nobody expects to end.
-    pub fn is_busy(&self) -> bool {
-        self.running() > 0 || self.friends.progress().running
     }
 
     /// The accounts that start or run, in the order of starting.

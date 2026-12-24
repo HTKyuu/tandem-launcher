@@ -63,6 +63,15 @@ pub enum Style {
     Tone,
 }
 
+/// Where the launcher goes when its window is closed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Closing {
+    #[default]
+    Tray,
+    Exit,
+}
+
 /// Which Roblox windows accounts get that are started from now on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,6 +94,7 @@ pub struct Settings {
     pub selected: Vec<u64>,
     pub last_place: Option<u64>,
     pub windows: Windows,
+    pub closing: Closing,
     /// Of the launcher's own window, in percent.
     #[serde(deserialize_with = "percent")]
     pub transparency: u8,
@@ -159,6 +169,7 @@ impl Default for Settings {
             transparency: 0,
             potato_graphics: false,
             rejoin: false,
+            closing: Closing::default(),
             fps_cap: FpsCap::default(),
             ram_limit: Some(150),
             streamer_mode: false,
@@ -174,6 +185,4 @@ pub struct Saved {
     pub accounts: Vec<Account>,
     pub games: Vec<Game>,
     pub settings: Settings,
-    /// The person knows that the app goes on in the tray.
-    pub told_of_tray: bool,
 }

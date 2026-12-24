@@ -23,7 +23,7 @@ use crate::log_reader::{LogEvent, find_log, follow};
 use crate::model::Secret;
 use crate::processes::{self, StartError};
 use crate::quiet;
-use crate::requests::Requests;
+use crate::requests::{Requests, UnderWay};
 use crate::sound::Sound;
 use crate::storage::{Store, with_retries};
 use crate::web::{Web, WebError};
@@ -546,7 +546,7 @@ impl<W: System + 'static> Inner<W> {
         let opened = self
             .open(user_id, &route, &notices, &mut turn, cancelled)
             .await;
-        let (mut client, with_place) = match opened {
+        let (mut client, with_place, under_way) = match opened {
             Ok(Some(opened)) => opened,
             Ok(None) => {
                 let _ = answer.send(Ok(None));
@@ -579,6 +579,7 @@ impl<W: System + 'static> Inner<W> {
         if accepted.await.is_err() {
             self.close(handle).await;
         }
+        drop(under_way);
 
         let mut turn = Some(turn);
         let mut again = false;
@@ -608,6 +609,7 @@ impl<W: System + 'static> Inner<W> {
                 Some(known) => self.wait_for_update(known, &mut turn).await,
                 None => None,
             };
+            let mut under_way = None;
             client = match (next, &mut turn) {
                 (Some(Next::Use(pid)), _) => Found {
                     pid,
@@ -622,7 +624,10 @@ impl<W: System + 'static> Inner<W> {
                         .open_again(handle, user_id, &route, &notices, turn)
                         .await
                     {
-                        Ok(Some(client)) => client,
+                        Ok(Some((client, opening))) => {
+                            under_way = Some(opening);
+                            client
+                        }
                         Ok(None) => break Ok(()),
                         Err(error) => break Err(error),
                     }
@@ -634,6 +639,7 @@ impl<W: System + 'static> Inner<W> {
             if self.set_client(handle, Some(&client)) {
                 self.system.close(client.pid).await;
             }
+            drop(under_way);
         };
         self.clients().remove(&handle);
         let _ = ended.send(result);
@@ -662,13 +668,14 @@ impl<W: System + 'static> Inner<W> {
         route: &Route,
         notices: &Notices,
         turn: &mut Turn,
-    ) -> Result<Option<Found>, PlayError> {
+    ) -> Result<Option<(Found, UnderWay)>, PlayError> {
         let closing = || self.is_closing(handle);
         while !closing() {
             if route().is_some()
-                && let Some((client, _)) = self.open(user_id, route, notices, turn, closing).await?
+                && let Some((client, _, under_way)) =
+                    self.open(user_id, route, notices, turn, closing).await?
             {
-                return Ok(Some(client));
+                return Ok(Some((client, under_way)));
             }
             sleep(LOOK_EVERY).await;
         }
@@ -676,6 +683,7 @@ impl<W: System + 'static> Inner<W> {
     }
 
     /// Opens a client with a fresh ticket, and tells whether it goes to a place.
+    /// Keep the last part until the client can be closed by its handle.
     /// None if it was cancelled before, or if the route isn't known yet.
     async fn open(
         &self,
@@ -684,7 +692,7 @@ impl<W: System + 'static> Inner<W> {
         notices: &Notices,
         taken: &mut Turn,
         cancelled: impl Fn() -> bool,
-    ) -> Result<Option<(Found, bool)>, PlayError> {
+    ) -> Result<Option<(Found, bool, UnderWay)>, PlayError> {
         let ticket = self.system.ticket(user_id, notices).await?;
         // The logs there are now belong to other clients, also if those ended
         // before their log was found.
@@ -699,11 +707,10 @@ impl<W: System + 'static> Inner<W> {
         };
         let link = launch_link(&ticket, &target, tracker(), now_ms());
         let (since, began) = (SystemTime::now(), Instant::now());
-        // As late as possible: without the launcher a new Roblox window closes
-        // the others.
-        if self.requests.is_closed() {
+        // As late as possible. Quitting waits for it, so that it can be closed too.
+        let Some(under_way) = self.requests.begin() else {
             return Err(PlayError::Other);
-        }
+        };
         let pid = self
             .system
             .open(&link, target.light)
@@ -720,7 +727,7 @@ impl<W: System + 'static> Inner<W> {
             since,
             at: Instant::now(),
         };
-        Ok(Some((client, target.place_id.is_some())))
+        Ok(Some((client, target.place_id.is_some(), under_way)))
     }
 
     /// Passes on what the client's log says until the client is gone. Gives the
@@ -1303,6 +1310,22 @@ mod tests {
         assert_eq!(refused.unwrap_err(), PlayError::Other);
         assert_eq!(fake.world().tickets, 1);
         assert!(fake.world().opened.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quitting_waits_until_one_that_was_opening_is_closed() {
+        let (starter, fake) = starter();
+        let requests = starter.inner.requests.clone();
+
+        // It opens while the app quits, so nobody waits for it anymore.
+        let first = tokio::time::timeout(SECOND, start(&starter, 1));
+        assert!(first.await.is_err());
+        requests.close();
+        requests.finished().await;
+
+        assert_eq!(fake.world().closed, [2]);
+        // The one that was opened elsewhere stays.
+        assert_eq!(fake.world().clients, [1]);
     }
 
     #[tokio::test(start_paused = true)]

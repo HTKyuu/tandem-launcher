@@ -79,12 +79,11 @@ async fn live(
         let options = options(true, cx);
         cx.open_window(options, |window, cx| {
             let closed = shown.clone();
-            window.on_window_should_close(cx, move |window, _| {
-                if closed.is_busy() {
+            window.on_window_should_close(cx, move |window, cx| {
+                if closed.closes_to_tray() {
                     hide(window);
-                    tell_once(&closed);
-                } else {
-                    quit(window, &closed);
+                } else if let Some(window) = window.window_handle().downcast() {
+                    ask_and_quit(window, closed.clone(), cx);
                 }
                 // The window goes only when all is done.
                 false
@@ -105,7 +104,7 @@ async fn live(
             // On its way out it doesn't come back.
             Event::Open if ENDS.get() => {}
             Event::Open => show(&window, cx)?,
-            Event::Quit => ask_and_quit(&window, &backend, cx)?,
+            Event::Quit => cx.update(|cx| ask_and_quit(window, backend.clone(), cx)),
             event => {
                 window
                     .update(cx, |root, window, cx| root.hear(event, window, cx))
@@ -141,17 +140,6 @@ fn show(window: &WindowHandle<Root>, cx: &mut AsyncApp) -> Option<()> {
     shown.ok()
 }
 
-/// Says where the app has gone, the first time ever that it hides.
-fn tell_once(backend: &Arc<dyn Backend>) {
-    let told = backend.told_of_tray();
-    thread::spawn(move || {
-        // An error means that the app is ending.
-        if let Ok(false) = told.blocking_recv() {
-            message::tell_of_tray();
-        }
-    });
-}
-
 /// Hides the window at once. The app ends when `Event::End` comes.
 fn quit(window: &gpui::Window, backend: &Arc<dyn Backend>) {
     if backend.quit() {
@@ -160,27 +148,22 @@ fn quit(window: &gpui::Window, backend: &Arc<dyn Backend>) {
     }
 }
 
-/// Quits, but asks first if Roblox is open.
-fn ask_and_quit(
-    window: &WindowHandle<Root>,
-    backend: &Arc<dyn Backend>,
-    cx: &mut AsyncApp,
-) -> Option<()> {
+/// Quits, but asks first if that closes Roblox windows.
+fn ask_and_quit(window: WindowHandle<Root>, backend: Arc<dyn Backend>, cx: &App) {
     thread_local! {
         static ASKING: Cell<bool> = const { Cell::new(false) };
     }
-    if backend.running() == 0 {
-        return window.update(cx, |_, window, _| quit(window, backend)).ok();
+    if ENDS.get() || ASKING.replace(true) {
+        return;
     }
-    if ASKING.replace(true) {
-        return Some(());
-    }
-    let (sender, answer) = tokio::sync::oneshot::channel();
-    // The box blocks its thread until it is answered.
-    thread::spawn(move || sender.send(message::ask_to_quit()));
-    let (window, backend) = (*window, backend.clone());
     cx.spawn(async move |cx| {
-        let quits = answer.await.unwrap_or(false);
+        let running = backend.running();
+        let quits = running == 0 || {
+            let (sender, answer) = tokio::sync::oneshot::channel();
+            // The box blocks its thread until it is answered.
+            thread::spawn(move || sender.send(message::ask_to_quit(running)));
+            answer.await.unwrap_or(false)
+        };
         ASKING.set(false);
         if quits {
             // Fails only if the window is gone, and the app with it.
@@ -188,5 +171,4 @@ fn ask_and_quit(
         }
     })
     .detach();
-    Some(())
 }
