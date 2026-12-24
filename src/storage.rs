@@ -123,6 +123,7 @@ impl Store {
         files.state.update(|saved| {
             saved.accounts.retain(|account| account.user_id != user_id);
             saved.settings.selected.retain(|&id| id != user_id);
+            saved.settings.stay_active.retain(|&id| id != user_id);
         })
     }
 
@@ -333,6 +334,7 @@ mod tests {
                     transparency: 30,
                     potato_graphics: true,
                     rejoin: true,
+                    stay_active: vec![1],
                     fps_cap: FpsCap::Fps60,
                     ram_limit: None,
                     memory_warning: MemoryWarning::Mb3072,
@@ -392,6 +394,7 @@ mod tests {
                 transparency: 0,
                 potato_graphics: false,
                 rejoin: false,
+                stay_active: vec![],
                 fps_cap: FpsCap::Fps15,
                 ram_limit: Some(150),
                 memory_warning: MemoryWarning::Mb2048,
@@ -615,6 +618,7 @@ mod tests {
             .update(|s| {
                 s.accounts = vec![account(1), account(2)];
                 s.settings.selected = vec![1, 2];
+                s.settings.stay_active = vec![2, 1];
             })
             .unwrap();
         store.set_session(1, &Secret::new(COOKIE)).unwrap();
@@ -625,6 +629,7 @@ mod tests {
         for store in [&store, &Store::open(dir.path())] {
             assert_eq!(store.saved().accounts, vec![account(2)]);
             assert_eq!(store.saved().settings.selected, vec![2]);
+            assert_eq!(store.saved().settings.stay_active, vec![2]);
             assert!(store.session(1).is_none());
             assert_eq!(store.session(2), Some(Secret::new("other")));
         }

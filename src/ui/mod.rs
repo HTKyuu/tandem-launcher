@@ -2,6 +2,7 @@
 //! has a file of its own that adds to it.
 
 mod accounts;
+mod automation;
 mod dock;
 mod draw;
 mod face;
@@ -64,14 +65,16 @@ pub enum Tab {
     Home,
     Games,
     Friends,
+    Automation,
     Performance,
     Settings,
 }
 
-const TABS: [(Tab, &str, Icon); 5] = [
+const TABS: [(Tab, &str, Icon); 6] = [
     (Tab::Home, "Home", Icon::Home),
     (Tab::Games, "Games", Icon::Games),
     (Tab::Friends, "Friends", Icon::Friends),
+    (Tab::Automation, "Automation", Icon::Automation),
     (Tab::Performance, "Performance", Icon::Performance),
     (Tab::Settings, "Settings", Icon::Settings),
 ];
@@ -92,7 +95,7 @@ pub struct Root {
     tab: Tab,
     /// A page only fades in after another one.
     has_switched: bool,
-    scrolls: [ScrollHandle; 5],
+    scrolls: [ScrollHandle; 6],
     menu: Menu,
     notices: notices::Notices,
     home: home::Home,
@@ -777,6 +780,7 @@ impl Root {
             }
             Tab::Home => ("home", self.draw_home(window, cx)),
             Tab::Friends => ("friends", self.draw_friends(window, cx)),
+            Tab::Automation => ("automation", self.draw_automation(window, cx)),
             Tab::Performance => ("performance", self.draw_perf(window, cx)),
             Tab::Settings => ("settings", self.draw_settings(window, cx)),
         };

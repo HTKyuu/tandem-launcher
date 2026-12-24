@@ -104,6 +104,8 @@ pub struct Settings {
     pub potato_graphics: bool,
     /// Whether an account joins again after an idle kick or a lost connection.
     pub rejoin: bool,
+    /// User ids of the accounts that are kept from being kicked for idling.
+    pub stay_active: Vec<u64>,
     /// Of accounts that start hidden.
     pub fps_cap: FpsCap,
     /// How many MB of RAM each hidden account may have. None is no limit.
@@ -236,6 +238,7 @@ impl Default for Settings {
             transparency: 0,
             potato_graphics: false,
             rejoin: false,
+            stay_active: Vec::new(),
             closing: Closing::default(),
             fps_cap: FpsCap::default(),
             ram_limit: Some(150),

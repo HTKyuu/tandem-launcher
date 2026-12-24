@@ -182,6 +182,7 @@ impl App {
             }
         });
         runtime.spawn(launcher.watch_windows());
+        runtime.spawn(launcher.watch_idle());
         let refreshed = launcher.clone();
         runtime.spawn(async move { refreshed.refresh().await });
 

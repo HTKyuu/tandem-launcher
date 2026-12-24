@@ -1,9 +1,11 @@
 //! Starts accounts together and keeps the list of what is running.
 
 mod heard;
+mod idle;
 mod rejoin;
 pub mod roblox;
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -210,6 +212,9 @@ struct Inner<S> {
     quits: AtomicBool,
     /// Accounts rejoin by themselves after an idle kick or a lost connection.
     rejoins: AtomicBool,
+    /// The accounts that rejoin before they are kicked for idling, and also after
+    /// they fell out.
+    stay_active: Mutex<HashSet<u64>>,
     /// How many bytes a hidden client may have in RAM. 0 is no limit.
     ram_limit: AtomicU64,
     /// Held by the `play` whose accounts are starting, or while one account starts
@@ -241,6 +246,8 @@ struct Entry {
     /// Whether it fell out of its game because the connection broke or its Roblox
     /// crashed. Then it may rejoin by itself, as after an idle kick.
     connection_broke: bool,
+    /// When it was last to start again because it would soon be kicked for idling.
+    left_before_kick: Option<Instant>,
     /// Only while its client is closed to start again: what `running` would be
     /// otherwise, in case the client doesn't close.
     if_it_stays: Option<Running>,
@@ -438,6 +445,7 @@ impl<S: Starter + 'static> Sessions<S> {
                 runs: AtomicU64::new(0),
                 quits: AtomicBool::new(false),
                 rejoins: AtomicBool::new(false),
+                stay_active: Mutex::default(),
                 ram_limit: AtomicU64::new(0),
                 one_group: tokio::sync::Mutex::default(),
                 muting: tokio::sync::Mutex::default(),
@@ -582,6 +590,7 @@ impl<S: Starter + 'static> Sessions<S> {
                         entry.hidden_at = Instant::now();
                     } else {
                         entry.tries.person_looked = true;
+                        entry.stay_with_the_person();
                     }
                     (entry.window.visible, entry.window.told_at) = (None, None);
                 }
@@ -701,6 +710,7 @@ impl<S> Inner<S> {
                     again: None,
                     tries: Tries::default(),
                     connection_broke: false,
+                    left_before_kick: None,
                     if_it_stays: None,
                 });
             }
@@ -1089,7 +1099,7 @@ impl<S: Starter + 'static> Inner<S> {
             entry.is_some_and(|entry| {
                 let was_in_game = entry.running.phase == Phase::InGame;
                 heard.client_ended(entry);
-                let rejoins = was_in_game && self.rejoins();
+                let rejoins = was_in_game && self.rejoins(entry.running.user_id);
                 rejoins && entry.fell_out() || entry.stays_after_end(error.is_some())
             })
         });
@@ -1123,10 +1133,11 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    mod idle;
     mod rejoin;
 
     use super::*;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     use tokio::task::JoinHandle;
     use tokio::time::sleep;

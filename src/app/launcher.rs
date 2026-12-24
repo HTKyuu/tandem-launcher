@@ -425,6 +425,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
             store.update(|saved| {
                 saved.settings = Settings {
                     selected: known(saved, &settings.selected),
+                    stay_active: known(saved, &settings.stay_active),
                     last_place: saved.settings.last_place,
                     ..settings
                 };
@@ -490,6 +491,12 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
     /// Hides and shows the windows. Never ends.
     pub fn watch_windows(&self) -> impl Future<Output = ()> + Send + 'static {
         self.sessions.watch_windows()
+    }
+
+    /// Accounts that are to stay active rejoin before Roblox kicks them. Never ends.
+    pub fn watch_idle(self: &Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
+        let this = self.clone();
+        self.sessions.watch_idle(move || this.notices_of_play())
     }
 
     /// Starts the accounts. Returns once they are listed as running; the rest
@@ -733,6 +740,7 @@ fn would_change(store: &Store, f: impl Fn(&mut Saved)) -> bool {
 /// What of the settings also counts for the accounts that run.
 fn apply<S: Starter + 'static>(sessions: &Sessions<S>, settings: &Settings) {
     sessions.set_rejoin(settings.rejoin);
+    sessions.set_stay_active(&settings.stay_active);
     let ram_limit = settings.ram_limit.map(|mb| u64::from(mb) * 1024 * 1024);
     sessions.set_ram_limit(ram_limit);
 }
@@ -1743,6 +1751,7 @@ mod tests {
         let settings = Settings {
             same_server: false,
             selected: vec![3, 99, 1, 3],
+            stay_active: vec![99, 1],
             last_place: None,
             ..Settings::default()
         };
@@ -1751,6 +1760,7 @@ mod tests {
 
         let expected = Settings {
             selected: vec![3, 1],
+            stay_active: vec![1],
             last_place: Some(1818),
             ..settings
         };

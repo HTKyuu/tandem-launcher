@@ -5204,7 +5204,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-launcher"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
  "cookie",

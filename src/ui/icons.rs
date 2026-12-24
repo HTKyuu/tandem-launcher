@@ -17,6 +17,8 @@ pub enum Icon {
     Games,
     Settings,
     Friends,
+    /// A bolt.
+    Automation,
     Performance,
     Person,
     Plus,
@@ -63,6 +65,7 @@ impl Icon {
                     "M2.8 19q0-5 6.2-5t6.2 5M15.8 5.4a3.3 3.3 0 0 1 0 6.2M17.6 14.4q3.6.9 3.6 4.6";
                 return circle(9., 8.5, 3.3) + lines;
             }
+            Icon::Automation => "M13 3.5 5.5 13.5H11L10.5 20.5 18.5 10.5H12.8z",
             Icon::Performance => "M3 12.5h4l3-7.5 4 14 3-6.5h4",
             Icon::Person => return circle(12., 8.5, 3.5) + "M5 20q0-5 7-5t7 5",
             Icon::Plus => "M12 5v14M5 12h14",

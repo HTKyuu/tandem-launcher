@@ -47,7 +47,7 @@ impl Root {
                 .any(|one| one.user_id == *id && !one.needs_login)
         };
         self.friends.selected.retain(can);
-        let at_once = self.tab != Tab::Friends;
+        let at_once = !matches!(self.tab, Tab::Friends | Tab::Automation);
         let rows = accounts.into_iter().map(|one| (one.user_id, one));
         self.friends
             .rows
@@ -105,25 +105,7 @@ impl Root {
         let is_all = count == can.len();
         let can_go = !self.friends.is_asking && (is_running || count >= 2);
 
-        let mut rows = std::mem::take(&mut self.friends.rows);
-        rows.sweep(self.motion.now);
-        let mut drawn = Vec::new();
-        for row in rows.all() {
-            let shown = row.shown(&mut self.motion);
-            let content = self.draw_friend(&row.item, window, cx);
-            drawn.push(
-                moved(content)
-                    .opacity(shown.opacity)
-                    .by(0., shown.down)
-                    .scale(shown.scale)
-                    .inert(row.is_leaving()),
-            );
-        }
-        self.friends.rows = rows;
-        // As many next to each other as fit, each at least 190 wide.
-        let room = f32::from(window.viewport_size().width) - 156. - 30.;
-        let columns = ((room + 6.) / 196.).floor().max(1.) as u16;
-
+        let drawn = self.draw_accounts(window, cx, Root::draw_friend);
         div()
             .child(
                 div()
@@ -172,17 +154,43 @@ impl Root {
                         )
                     }),
             )
-            .child(
-                div()
-                    .grid()
-                    .grid_cols(columns)
-                    .gap(px(6.))
-                    .mt(px(8.))
-                    .children(drawn),
-            )
+            .child(drawn)
             .when(!has_accounts, |page| {
                 page.child(nothing("No accounts to befriend", None, &c))
             })
+    }
+
+    /// All accounts, each drawn by `draw`, as many next to each other as fit.
+    pub fn draw_accounts(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+        draw: impl Fn(&mut Root, &Account, &mut Window, &mut Context<Root>) -> Div,
+    ) -> Div {
+        let mut rows = std::mem::take(&mut self.friends.rows);
+        rows.sweep(self.motion.now);
+        let mut drawn = Vec::new();
+        for row in rows.all() {
+            let shown = row.shown(&mut self.motion);
+            let content = draw(self, &row.item, window, cx);
+            drawn.push(
+                moved(content)
+                    .opacity(shown.opacity)
+                    .by(0., shown.down)
+                    .scale(shown.scale)
+                    .inert(row.is_leaving()),
+            );
+        }
+        self.friends.rows = rows;
+        // Each is at least 190 wide.
+        let room = f32::from(window.viewport_size().width) - 156. - 30.;
+        let columns = ((room + 6.) / 196.).floor().max(1.) as u16;
+        div()
+            .grid()
+            .grid_cols(columns)
+            .gap(px(6.))
+            .mt(px(8.))
+            .children(drawn)
     }
 
     fn draw_friend(
@@ -191,7 +199,6 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Root>,
     ) -> Div {
-        let c = self.look.page;
         let id = account.user_id;
         let needs_login = account.needs_login;
         let is_on = self.friends.selected.contains(&id);
@@ -202,11 +209,38 @@ impl Root {
                 progress.map(|progress| line(progress, self.friends.is_running))
             }
         };
+        let press = move |root: &mut Root, _: &mut Window, cx: &mut Context<Root>| {
+            if root.store.account(id).needs_login {
+                return root.open_login(cx);
+            }
+            if !root.friends.selected.remove(&id) {
+                root.friends.selected.insert(id);
+            }
+            cx.notify();
+        };
+        self.draw_choice("friend", account, is_on, text, press, window, cx)
+    }
+
+    /// An account that can be selected, with a line below its name.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_choice(
+        &mut self,
+        kind: &'static str,
+        account: &Account,
+        is_on: bool,
+        text: Option<String>,
+        on_press: impl Fn(&mut Root, &mut Window, &mut Context<Root>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) -> Div {
+        let c = self.look.page;
+        // Then pressing it opens the login.
+        let needs_login = account.needs_login && text.is_some();
         let ground = if is_on { c.picture_on } else { c.picture };
         let face = self.face(account, Shape::face(28., &c).on(ground), window, cx);
         let hover = c.hover;
         let mute = if is_on { c.fg } else { c.mute };
-        let button = press(("friend", id), &c)
+        let button = press((kind, account.user_id), &c)
             .round(9.)
             .ring_inside()
             .off(needs_login && self.login_is_open)
@@ -223,15 +257,7 @@ impl Root {
             .bg(if is_on { c.sel } else { c.soft })
             .shadow(if is_on { c.rim_on() } else { c.rim() })
             .when(!is_on, |button| button.hover(move |style| style.bg(hover)))
-            .on_press(cx.listener(move |root, _, _, cx| {
-                if root.store.account(id).needs_login {
-                    return root.open_login(cx);
-                }
-                if !root.friends.selected.remove(&id) {
-                    root.friends.selected.insert(id);
-                }
-                cx.notify();
-            }))
+            .on_press(cx.listener(move |root, _, window, cx| on_press(root, window, cx)))
             .child(moved(face).glow(None))
             .child(
                 div()
