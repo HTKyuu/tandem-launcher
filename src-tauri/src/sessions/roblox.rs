@@ -62,7 +62,7 @@ pub trait System: Send + Sync {
     /// Those of the clients that have a visible window.
     fn visible(&self, pids: Vec<u32>) -> impl Future<Output = Vec<u32>> + Send;
     /// See `Starter::mute_only`.
-    fn mute_only(&self, pids: Vec<u32>) -> impl Future<Output = ()> + Send;
+    fn mute_only(&self, pids: Vec<u32>) -> impl Future<Output = bool> + Send;
     /// See `Starter::show_leftovers`.
     fn show_leftovers(&self);
 }
@@ -120,8 +120,8 @@ impl System for Windows {
         look.await.unwrap_or_default()
     }
 
-    async fn mute_only(&self, pids: Vec<u32>) {
-        self.sound.mute_only(pids).await;
+    async fn mute_only(&self, pids: Vec<u32>) -> bool {
+        self.sound.mute_only(pids).await
     }
 
     fn show_leftovers(&self) {
@@ -248,7 +248,13 @@ enum Next {
 }
 
 impl RobloxStarter {
-    pub fn new(store: Arc<Store>, web: Arc<Web>, requests: Requests) -> RobloxStarter {
+    /// For `muted` see `Sound::of_roblox`.
+    pub fn new(
+        store: Arc<Store>,
+        web: Arc<Web>,
+        requests: Requests,
+        muted: PathBuf,
+    ) -> RobloxStarter {
         // Without this folder Roblox isn't installed, which starting it reports.
         let local = env::var_os("LOCALAPPDATA").unwrap_or_default();
         let logins = Logins {
@@ -260,9 +266,15 @@ impl RobloxStarter {
         let system = Windows {
             store,
             logins,
-            sound: Sound::of_roblox(),
+            sound: Sound::of_roblox(muted),
         };
         RobloxStarter::with(system, folder, requests)
+    }
+
+    /// Gives all clients their sound back, because the app ends right now. Blocks
+    /// for a moment.
+    pub fn end_muting(&self) {
+        self.inner.system.sound.end();
     }
 }
 
@@ -343,10 +355,10 @@ impl<W: System + 'static> Starter for RobloxStarter<W> {
         clients.map(|(handle, _)| handle).collect()
     }
 
-    async fn mute_only(&self, handles: &[u64]) {
+    async fn mute_only(&self, handles: &[u64]) -> bool {
         let clients = self.inner.pids(handles).into_iter();
         let pids = clients.map(|(_, pid)| pid).collect();
-        self.inner.system.mute_only(pids).await;
+        self.inner.system.mute_only(pids).await
     }
 
     fn show_leftovers(&self) {
@@ -912,8 +924,9 @@ mod tests {
             pids
         }
 
-        async fn mute_only(&self, pids: Vec<u32>) {
+        async fn mute_only(&self, pids: Vec<u32>) -> bool {
             self.world().muted = pids;
+            false
         }
 
         fn show_leftovers(&self) {
@@ -1864,7 +1877,9 @@ mod tests {
             Vec::new()
         }
 
-        async fn mute_only(&self, _: Vec<u32>) {}
+        async fn mute_only(&self, _: Vec<u32>) -> bool {
+            false
+        }
 
         fn show_leftovers(&self) {}
     }

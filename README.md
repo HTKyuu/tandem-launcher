@@ -33,6 +33,7 @@ Everything is saved only on this PC, in `%APPDATA%\com.tandemlauncher.app`:
 
 - `state.json`: account names, games and settings.
 - `sessions.json`: your logins, encrypted by Windows so that only your Windows user can read them. This doesn't protect them from malware that runs as you.
+- `roblox-is-muted`: empty, and only there while hidden accounts are muted. If the PC is switched off meanwhile, the next start sees that Roblox needs its sound back.
 
 If one of them is damaged, it is kept as a copy with `.bad` in its name. The launcher's window keeps its browser files in `%LOCALAPPDATA%\com.tandemlauncher.app`.
 

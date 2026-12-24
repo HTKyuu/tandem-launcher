@@ -113,11 +113,17 @@ impl Computer for ThisComputer {
 
 /// Loads what is saved, starts what runs in the background and opens the window.
 pub fn start(app: &AppHandle, lock: Lock) -> Result<(), Box<dyn Error>> {
-    let store = Arc::new(Store::open(&app.path().app_data_dir()?));
+    let folder = app.path().app_data_dir()?;
+    let store = Arc::new(Store::open(&folder));
     let requests = Requests::default();
     let web = Arc::new(Web::new(requests.clone()));
     let settings = store.saved().settings;
-    let starter = RobloxStarter::new(store.clone(), web.clone(), requests.clone());
+    let starter = RobloxStarter::new(
+        store.clone(),
+        web.clone(),
+        requests.clone(),
+        folder.join("roblox-is-muted"),
+    );
     let computer = ThisComputer {
         app: app.clone(),
         lock,
@@ -165,6 +171,13 @@ pub fn start(app: &AppHandle, lock: Lock) -> Result<(), Box<dyn Error>> {
     let window = window::create(app, &settings)?;
     spawn(async move { window::show(window, &page_ready, &requests).await });
     Ok(())
+}
+
+/// The app ends, maybe because Windows shuts down. Then nobody has asked before.
+pub fn on_exit(app: &AppHandle) {
+    if let Some(app) = app.try_state::<App>() {
+        app.starter.end_muting();
+    }
 }
 
 /// Gives the window the look of the saved settings.

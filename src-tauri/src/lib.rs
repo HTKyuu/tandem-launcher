@@ -15,7 +15,7 @@ pub mod web;
 
 use std::error::Error;
 
-use tauri::{App, AppHandle, Builder, Runtime};
+use tauri::{App, AppHandle, Builder, RunEvent, Runtime};
 
 use lock::{Lock, ROBLOX_LOCK};
 
@@ -50,8 +50,13 @@ pub fn run() {
         commands::start_dragging,
         commands::open_transparency_settings,
     ])
-    .run(tauri::generate_context!())
-    .expect("error while running tauri application");
+    .build(tauri::generate_context!())
+    .expect("error while running tauri application")
+    .run(|app, event| {
+        if let RunEvent::Exit = event {
+            commands::on_exit(app);
+        }
+    });
 }
 
 /// Lets only the first start get to `start`. A second one makes the first one
@@ -77,7 +82,6 @@ mod tests {
     use std::time::{Duration, Instant};
     use std::{env, fs, process, thread};
 
-    use tauri::RunEvent;
     use tauri::test::{MockRuntime, mock_builder, mock_context, noop_assets};
     use tempfile::tempdir;
     use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};

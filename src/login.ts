@@ -34,7 +34,10 @@ export function addAccountButton(): HTMLButtonElement {
     {
       type: "button",
       class: "add",
-      onclick: () => void openLogin(),
+      // The second click of a double-click may belong to what was here before.
+      onclick: (event: MouseEvent) => {
+        if (event.detail <= 1) void openLogin();
+      },
       onkeydown: (event: KeyboardEvent) => {
         // The focus can come here while Enter is still held.
         if (event.key === "Enter" && event.repeat) event.preventDefault();

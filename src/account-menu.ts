@@ -30,18 +30,19 @@ export function accountMenu() {
   const panel = h("div", { class: "pop", role: "dialog", "aria-label": "Your accounts" }, list, add);
   const element = h("div", { class: "accounts" }, button, panel);
 
-  /** Closes the question that is open. */
-  let closeQuestion = () => {};
-  const asks = (close: () => void) => {
-    closeQuestion();
-    closeQuestion = close;
+  /** The question that is open. */
+  let asked: Question | null = null;
+  const asks = (now: Question | null) => {
+    const before = asked;
+    asked = now;
+    before?.close();
   };
 
   const isOpen = () => panel.hasAttribute("data-open");
 
   function toggle(open: boolean, instant: boolean): void {
     panel.toggleAttribute("data-instant", instant);
-    if (!open) closeQuestion();
+    if (!open) asks(null);
     panel.toggleAttribute("data-open", open);
     button.setAttribute("aria-expanded", String(open));
     (open ? add : button).focus();
@@ -65,7 +66,7 @@ export function accountMenu() {
   // Tab, or a click on something else that takes the focus: it stays there.
   element.addEventListener("focusout", ({ relatedTarget }) => {
     if (!isOpen() || !relatedTarget || element.contains(relatedTarget as Node)) return;
-    closeQuestion();
+    asks(null);
     panel.removeAttribute("data-open");
     button.setAttribute("aria-expanded", "false");
   });
@@ -80,27 +81,34 @@ export function accountMenu() {
     if (faces.length === 0) faces.push(h("span", { class: "av" }, icon("person")));
     button.replaceChildren(...faces);
     const hadFocus = list.contains(document.activeElement);
-    list.replaceChildren(content(menuView(accounts), asks));
-    // Its row may be gone.
-    if (hadFocus) add.focus();
+    const userId = asked?.userId;
+    asked = null;
+    const askAgain = new Map<number, () => void>();
+    list.replaceChildren(content(menuView(accounts), asks, askAgain));
+    // The row with the focus may be gone.
+    const again = userId === undefined ? undefined : askAgain.get(userId);
+    if (again) again();
+    else if (hadFocus) add.focus();
   }
 
   return { element, show };
 }
 
-type Asks = (close: () => void) => void;
+type Question = { userId: number; close: () => void };
+/** Is told which question has opened, or that it was answered. */
+type Asks = (now: Question | null) => void;
 
-function content(view: MenuView, asks: Asks): Node {
+/** `openers` gets for each account what opens its question. */
+function content(view: MenuView, asks: Asks, openers: Map<number, () => void>): Node {
   if (view.kind === "counter") {
     // The word on the left, the numbers on the right.
     const [word, count] = view.text.split(" ");
     return h("p", { class: "count" }, h("span", {}, word), " ", h("span", { class: "num" }, count));
   }
-  return h("ul", {}, ...view.accounts.map((account) => row(account, asks)));
+  return h("ul", {}, ...view.accounts.map((account) => row(account, asks, openers)));
 }
 
-/** `asks` is called with a way to close the question whenever it opens. */
-function row(account: Account, asks: Asks): HTMLElement {
+function row(account: Account, asks: Asks, openers: Map<number, () => void>): HTMLElement {
   const { displayName, name, userId } = account;
   const door = h(
     "button",
@@ -130,7 +138,7 @@ function row(account: Account, asks: Asks): HTMLElement {
   }
 
   function ask(): void {
-    asks(() => draw(false));
+    asks({ userId, close: () => draw(false) });
     // The focus moves before anything is hidden, or the browser takes it away.
     question.hidden = false;
     cancel.focus();
@@ -140,7 +148,7 @@ function row(account: Account, asks: Asks): HTMLElement {
   function back(): void {
     door.hidden = false;
     door.focus();
-    draw(false);
+    asks(null);
   }
 
   // The second click of a double-click on the door answers nothing.
@@ -165,5 +173,6 @@ function row(account: Account, asks: Asks): HTMLElement {
     back();
   }
 
+  openers.set(userId, ask);
   return h("li", { title: `${displayName} (@${name})`, onkeydown }, ...parts, question);
 }

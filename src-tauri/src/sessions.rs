@@ -163,8 +163,9 @@ pub trait Starter: Send + Sync {
     fn visible(&self, handles: &[u64]) -> impl Future<Output = Vec<u64>> + Send;
 
     /// Mutes exactly these clients. The others get back the sound that was taken
-    /// from them, also those that are gone.
-    fn mute_only(&self, handles: &[u64]) -> impl Future<Output = ()> + Send;
+    /// from them, also those that are gone. True if one that opens later, no matter
+    /// how, may begin muted because of that: then it has to be called again.
+    fn mute_only(&self, handles: &[u64]) -> impl Future<Output = bool> + Send;
 
     /// Brings back what a launcher hid that didn't end normally. Blocks for a
     /// moment.
@@ -837,9 +838,9 @@ impl<S: Starter + 'static> Inner<S> {
         let mut changes = self.changes.subscribe();
         loop {
             changes.mark_unchanged();
-            self.mute_hidden().await;
+            let owes = self.mute_hidden().await;
             let is_open = self.entries().iter().any(|entry| entry.handle.is_some());
-            if is_open {
+            if is_open || owes {
                 let _ = timeout(MUTE_EVERY, changes.changed()).await;
             } else {
                 let _ = changes.changed().await;
@@ -847,8 +848,9 @@ impl<S: Starter + 'static> Inner<S> {
         }
     }
 
-    /// Mutes the clients that are to be hidden, and only those.
-    async fn mute_hidden(&self) {
+    /// Mutes the clients that are to be hidden, and only those. See
+    /// `Starter::mute_only` for what it returns.
+    async fn mute_hidden(&self) -> bool {
         // Or an older list could be the last one.
         let _one_at_a_time = self.muting.lock().await;
         let hidden: Vec<u64> = {
@@ -856,7 +858,7 @@ impl<S: Starter + 'static> Inner<S> {
             let hidden = entries.iter().filter(|entry| entry.running.hidden);
             hidden.filter_map(|entry| entry.handle).collect()
         };
-        self.starter.mute_only(&hidden).await;
+        self.starter.mute_only(&hidden).await
     }
 
     /// Starts the account as soon as it is known where to.
@@ -1079,6 +1081,8 @@ mod tests {
         shows_leftovers: usize,
         muted: Vec<u64>,
         sound_hangs: bool,
+        mutes: usize,
+        owes_sound: bool,
     }
 
     struct Client {
@@ -1255,12 +1259,15 @@ mod tests {
             visible.copied().collect()
         }
 
-        async fn mute_only(&self, handles: &[u64]) {
+        async fn mute_only(&self, handles: &[u64]) -> bool {
             let hangs = self.state().sound_hangs;
             if hangs {
                 std::future::pending::<()>().await;
             }
-            self.state().muted = handles.to_vec();
+            let mut state = self.state();
+            state.muted = handles.to_vec();
+            state.mutes += 1;
+            state.owes_sound
         }
 
         fn show_leftovers(&self) {
@@ -1287,6 +1294,8 @@ mod tests {
             shows_leftovers: 0,
             muted: Vec::new(),
             sound_hangs: false,
+            mutes: 0,
+            owes_sound: false,
         })));
         (Arc::new(Sessions::new(fake.clone())), fake)
     }
@@ -1957,6 +1966,20 @@ mod tests {
         fake.state().muted.clear();
         sleep(MUTE_EVERY).await;
         assert_eq!(fake.state().muted, [handle(1)]);
+    }
+
+    /// An earlier launcher may have left Roblox muted, and the person opens it
+    /// without this one.
+    #[tokio::test(start_paused = true)]
+    async fn without_a_client_it_looks_on_only_as_long_as_sound_is_owed() {
+        let (sessions, fake) = sessions(None);
+        fake.state().owes_sound = true;
+        tokio::spawn(sessions.watch_windows());
+        sleep(3 * MUTE_EVERY + SECOND / 2).await;
+        assert_eq!(fake.state().mutes, 4);
+        fake.state().owes_sound = false;
+        sleep(10 * MUTE_EVERY).await;
+        assert_eq!(fake.state().mutes, 5);
     }
 
     #[tokio::test(start_paused = true)]

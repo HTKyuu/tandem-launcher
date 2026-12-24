@@ -249,3 +249,23 @@ test("once the account is gone the focus stays in the menu", () => {
   expect(isOpen()).toBe(true);
   expect(document.activeElement).toBe(add);
 });
+
+test("a new state from Rust keeps the question, and the focus on Cancel", () => {
+  const { door, answer, open, show, question, isOpen } = signingOut();
+  door(1).click();
+  show(accounts(2).map((account) => ({ ...account, needsLogin: true })));
+  expect(open()).toEqual([1]);
+  expect(document.activeElement).toBe(answer(1, "Cancel"));
+  // Not for another account that is in its place now.
+  show(accounts(1));
+  expect(question(0).hidden).toBe(true);
+  expect(isOpen()).toBe(true);
+});
+
+test("the second click of a double-click doesn't open the login window", () => {
+  const { add } = signingOut();
+  click(add, 2);
+  expect(addAccount).not.toHaveBeenCalled();
+  click(add, 1);
+  expect(addAccount).toHaveBeenCalledOnce();
+});
