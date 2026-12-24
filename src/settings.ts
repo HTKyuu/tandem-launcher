@@ -41,6 +41,7 @@ export function settingsPage() {
     "FPS cap",
     { 15: "15", 30: "30", 60: "60" },
     (fps) => void changeSettings({ fpsCap: Number(fps) as Settings["fpsCap"] }),
+    HIDDEN_ONLY,
   );
   const ramLimit = ramSlider();
 
@@ -63,8 +64,8 @@ export function settingsPage() {
   const parts = categories({
     General: [autostart.element, sameServer.element, streamerMode.element, developerMode.element],
     Look: [theme.element, style.element, transparency.element],
-    Roblox: [windows.element, potatoGraphics.element, rejoin.element],
-    "Hidden accounts": [fpsCap.element, ramLimit.element],
+    Roblox: [windows.element, rejoin.element],
+    Performance: [potatoGraphics.element, fpsCap.element, ramLimit.element],
   });
 
   /** What the person chose, until Rust reports what became of it. */
@@ -146,12 +147,15 @@ function setting(name: string, line = "") {
 const categories = (all: Record<string, HTMLElement[]>) =>
   Object.entries(all).map(([name, rows]) => h("section", { class: "cat" }, h("h2", {}, name), ...rows));
 
+/** Below what does nothing for accounts that are shown. */
+const HIDDEN_ONLY = "Hidden only";
+
 /** The step after the last limit. */
 const NO_LIMIT = 550;
 
 function ramSlider() {
-  const { text, labels } = setting("RAM limit");
-  const { element: control, show } = slider(
+  const { text, labels } = setting("RAM limit", HIDDEN_ONLY);
+  const { element: control, thumb, show } = slider(
     labels["aria-labelledby"],
     (mb) => trySettings({ ramLimit: limit(mb) }),
     (mb) => void changeSettings({ ramLimit: limit(mb) }),
@@ -163,6 +167,7 @@ function ramSlider() {
       text: (mb) => (mb === NO_LIMIT ? "Off" : `${mb} MB`),
     },
   );
+  thumb.setAttribute("aria-describedby", labels["aria-describedby"]!);
   return {
     element: h("div", { class: "li" }, text, control),
     show: (limit: number | null) => show(limit ?? NO_LIMIT),

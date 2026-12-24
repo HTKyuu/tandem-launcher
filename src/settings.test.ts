@@ -169,7 +169,10 @@ test("theme and style change at once", () => {
 test("the categories are below each other, each with its name", () => {
   const { element } = mounted();
   const names = [...element.querySelectorAll(".cat h2")].map((name) => name.textContent);
-  expect(names).toEqual(["General", "Look", "Roblox", "Hidden accounts"]);
+  expect(names).toEqual(["General", "Look", "Roblox", "Performance"]);
+  const last = element.querySelector(".cat:last-child")!;
+  const rows = [...last.querySelectorAll(".li .t")].map((row) => row.textContent);
+  expect(rows).toEqual(["Potato graphicsLowest quality", "FPS capHidden only", "RAM limitHidden only"]);
   // The accounts have a place of their own.
   expect(element.textContent).not.toContain("Tester1");
 });
@@ -412,6 +415,7 @@ test("the FPS cap is 15, 30 or 60", () => {
 test("the RAM limit goes from 100 to 500 MB and off", async () => {
   const { ram, send } = mounted();
   expect(document.getElementById(ram.getAttribute("aria-labelledby")!)!.textContent).toBe("RAM limit");
+  expect(document.getElementById(ram.getAttribute("aria-describedby")!)!.textContent).toBe("Hidden only");
   expect(ram.getAttribute("aria-valuetext")).toBe("150 MB");
   ram.focus();
   await slide(ram, "End");
