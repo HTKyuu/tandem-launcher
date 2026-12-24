@@ -14,8 +14,9 @@ use tokio::sync::{oneshot, watch};
 use url::Url;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, CreateCoreWebView2EnvironmentWithOptions,
-    ICoreWebView2, ICoreWebView2_2, ICoreWebView2_4, ICoreWebView2Controller,
-    ICoreWebView2CookieList, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
+    GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2, ICoreWebView2_2, ICoreWebView2_4,
+    ICoreWebView2Controller, ICoreWebView2CookieList, ICoreWebView2Environment,
+    ICoreWebView2EnvironmentOptions,
 };
 use webview2_com::{
     CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
@@ -109,6 +110,16 @@ impl Drop for Window {
     fn drop(&mut self) {
         // Fails if the person closed it, which is just as good.
         post(self.handle, CLOSE);
+    }
+}
+
+/// Whether WebView2 is there. Windows 11 always has it.
+pub fn has_webview() -> bool {
+    let mut version = PWSTR::null();
+    // SAFETY: `version` outlives the call, and `take_pwstr` frees what is in it.
+    unsafe {
+        let found = GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version);
+        found.is_ok() && !take_pwstr(version).is_empty()
     }
 }
 

@@ -220,7 +220,9 @@ impl Root {
                 .round(14.)
                 .occlude()
                 .aria_label(format!("{others} more, show all accounts"))
-                .tooltip(tip("All accounts"))
+                .when(!self.accounts.is_all_open, |more| {
+                    more.tooltip(tip("All accounts"))
+                })
                 .justify_center()
                 .h(px(28.))
                 .min_w(px(28.))
@@ -342,6 +344,7 @@ impl Root {
     ) -> AnyElement {
         let c = self.look.solid;
         let id = account.user_id;
+        self.forget_question(id, window, cx);
         let row = div()
             .id(("listed", id))
             .flex()
@@ -410,6 +413,16 @@ impl Root {
         self.accounts.asked = Some(user_id);
         self.focus_on("cancel", user_id, window, cx);
         cx.notify();
+    }
+
+    /// The question goes when the focus does.
+    fn forget_question(&mut self, id: u64, window: &Window, cx: &mut Context<Root>) {
+        if self.accounts.asked == Some(id)
+            && !self.handle("sign-out", id, cx).is_focused(window)
+            && !self.handle("cancel", id, cx).is_focused(window)
+        {
+            self.accounts.asked = None;
+        }
     }
 
     fn answers(&mut self, id: u64, c: &Colors, cx: &mut Context<Root>) -> (Press, Press) {
@@ -591,6 +604,7 @@ impl Root {
         let c = self.look.solid;
         let id = account.user_id;
         let face = self.face(account, Shape::face(28., &c), window, cx);
+        self.forget_question(id, window, cx);
         let row = div()
             .flex()
             .items_center()
@@ -602,6 +616,10 @@ impl Root {
             let (sign_out, cancel) = self.answers(id, &c, cx);
             let question = format!("Sign out {}?", account.display_name);
             return row
+                .on_mouse_down_out(cx.listener(|root, _, _, cx| {
+                    root.accounts.asked = None;
+                    cx.notify();
+                }))
                 .child(div().flex_1().min_w_0().child(question))
                 .child(sign_out)
                 .child(cancel);

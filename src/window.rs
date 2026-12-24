@@ -41,6 +41,11 @@ pub fn options(is_shown: bool, cx: &App) -> WindowOptions {
     }
 }
 
+thread_local! {
+    /// Whether the app is ending. It may take a moment until all is put back.
+    static ENDS: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Opens the window and stays until the app quits. False if there can't be one.
 pub fn run(backend: Arc<dyn Backend>, events: UnboundedReceiver<Event>) -> bool {
     let opened = Arc::new(AtomicBool::new(false));
@@ -97,6 +102,8 @@ async fn live(
         };
         match event {
             Event::End => return None,
+            // On its way out it doesn't come back.
+            Event::Open if ENDS.get() => {}
             Event::Open => show(&window, cx)?,
             Event::Quit => ask_and_quit(&window, &backend, cx)?,
             event => {
@@ -148,6 +155,7 @@ fn tell_once(backend: &Arc<dyn Backend>) {
 /// Hides the window at once. The app ends when `Event::End` comes.
 fn quit(window: &gpui::Window, backend: &Arc<dyn Backend>) {
     if backend.quit() {
+        ENDS.set(true);
         hide(window);
     }
 }

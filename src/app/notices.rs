@@ -126,6 +126,7 @@ pub fn of_login(error: &LoginError) -> &'static str {
         LoginError::Full => "You can add up to 999 accounts.",
         LoginError::Web(WebError::NoConnection) => NO_CONNECTION,
         LoginError::Web(_) => ROBLOX_FAILED,
+        LoginError::NoWebView => "The login page needs WebView2 from Microsoft. Install it first.",
         LoginError::Window(_) => "This account couldn't be added. Try again.",
     }
 }
@@ -206,6 +207,10 @@ mod tests {
             (
                 of_login(&LoginError::Full).into(),
                 "You can add up to 999 accounts.",
+            ),
+            (
+                of_login(&LoginError::NoWebView).into(),
+                "The login page needs WebView2 from Microsoft. Install it first.",
             ),
             (
                 of_login(&LoginError::Window("C:\\a\\path".into())).into(),

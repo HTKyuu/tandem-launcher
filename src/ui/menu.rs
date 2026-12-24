@@ -9,7 +9,7 @@ use super::Root;
 use super::draw::moved;
 use super::icons::{Icon, icon};
 use super::motion::out;
-use super::parts::{MEDIUM, name};
+use super::parts::{MEDIUM, Typed, name};
 use super::theme::shadow;
 
 /// What a menu is for.
@@ -62,6 +62,7 @@ pub struct Menu {
     /// The button, or only a point for a right click.
     at: Bounds<Pixels>,
     lit: Option<usize>,
+    typed: Typed,
     /// What it says. Kept, because it is still seen on its way out.
     groups: Vec<Vec<Entry>>,
     focus: FocusHandle,
@@ -76,6 +77,7 @@ impl Menu {
             owner: None,
             at: Bounds::default(),
             lit: None,
+            typed: Typed::default(),
             groups: Vec::new(),
             focus: cx.focus_handle(),
             before: None,
@@ -220,7 +222,17 @@ impl Root {
                 self.close_menu(window, cx);
                 return cx.stop_propagation();
             }
-            _ => return,
+            _ => {
+                let label = |entry: &Entry| match entry.is_off {
+                    true => String::new(),
+                    false => entry.label.to_owned(),
+                };
+                let labels: Vec<_> = self.menu.entries().map(label).collect();
+                match self.menu.typed.find(event, &labels, lit) {
+                    Some(at) => Some(at),
+                    None => return,
+                }
+            }
         };
         cx.stop_propagation();
         cx.notify();

@@ -104,6 +104,7 @@ impl Root {
         self.perf.stats.clear();
         self.perf.usages = None;
         self.perf.summary.clear();
+        self.perf.is_aimed_at = false;
         self.sort_perf(true);
         if self.perf_measures() {
             self.measure(cx);
@@ -171,6 +172,8 @@ impl Root {
             .min_h(px(30.))
             .child(heading("Performance"));
         if self.running().is_empty() {
+            // The table is gone, and the pointer never leaves it.
+            self.perf.is_aimed_at = false;
             return div()
                 .child(head)
                 .child(nothing("No Roblox windows open", None, &c));

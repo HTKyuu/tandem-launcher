@@ -53,6 +53,11 @@ impl Root {
         }
         let cards = home.groups.iter().map(|group| (group.key, group.clone()));
         home.cards.show(cards.collect(), now, at_once);
+        // Otherwise they are still needed on their way out.
+        if at_once {
+            let is_card = |key: &u64| home.groups.iter().any(|group| group.key == *key);
+            home.rows.retain(|key, _| is_card(key));
+        }
         let is_there = |id: &u64| running.iter().any(|one| one.user_id == *id);
         home.closing.retain(|id, _| is_there(id));
 
@@ -108,7 +113,6 @@ impl Root {
 
     fn entries_of_row(&self, one: &RunningAccount) -> Vec<Vec<Entry>> {
         let (id, can) = (one.user_id, self.can(one));
-        let is_closing = self.home.closing.contains_key(&id);
         let mut first = vec![Entry::new(Icon::Details, "Details", true, Act::Details(id))];
         if self.store.settings().developer_mode {
             first.push(Entry::new(Icon::Logs, "Logs", true, Act::Logs(id)));
@@ -124,7 +128,7 @@ impl Root {
             vec![Entry::new(
                 Icon::X,
                 "Close Roblox",
-                !is_closing,
+                true,
                 Act::Close(vec![id]),
             )],
         ]
@@ -273,8 +277,10 @@ impl Root {
                     )
                     .child(
                         div()
+                            .id(("card-name", key))
                             .flex_1()
                             .min_w_0()
+                            .tooltip(tip(format!("{}\n{}", head.name, head.line)))
                             .child(name(head.name).text_size(px(14.)).font_weight(BOLD))
                             .child(name(head.line).text_color(c.mute)),
                     )
@@ -392,7 +398,10 @@ impl Root {
                     .role(Role::Label)
                     .flex_1()
                     .min_w_0()
-                    .tooltip(tip(super::full_name(&account)))
+                    .tooltip(tip(match &reason {
+                        Some(reason) => format!("{}\n{reason}", super::full_name(&account)),
+                        None => super::full_name(&account).to_string(),
+                    }))
                     .child(
                         moved(
                             name(account.display_name.clone())

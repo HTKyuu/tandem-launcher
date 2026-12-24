@@ -36,6 +36,7 @@ If you show such an account, it keeps Vulkan and the cap. Choose **Rejoin server
 ## Limits
 
 - Windows only. Tested on Windows 11.
+- Roblox's login page is shown with WebView2 from Microsoft. Windows 11 has it. If it is missing on Windows 10, install the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) once.
 - If Roblox was open before the launcher, close Roblox once. Until then the launcher can't start accounts.
 - Don't open Roblox yourself while an account is starting: the launcher could take that window for the account's.
 - Roblox is always started directly, not through Fishstrap or others like it.

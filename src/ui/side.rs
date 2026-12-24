@@ -452,7 +452,6 @@ impl Root {
         let content = scroll("side", &self.side.scroll, c, !self.motion.reduced, content);
 
         let id = one.user_id;
-        let is_closing = self.home.closing.contains_key(&id);
         // A leaving panel still has an account that is gone.
         let is_there = self.running_one(id).is_some();
         let hide = Entry {
@@ -463,7 +462,7 @@ impl Root {
             label: "Rejoin",
             ..self.rejoin_entry(one)
         };
-        let close = Entry::new(Icon::X, "Close Roblox", !is_closing, Act::Close(vec![id]));
+        let close = Entry::new(Icon::X, "Close Roblox", true, Act::Close(vec![id]));
         let buttons = [
             ("side-window", hide),
             ("side-rejoin", rejoin),

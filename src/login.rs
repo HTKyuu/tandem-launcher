@@ -35,6 +35,8 @@ pub enum LoginError {
     /// There are too many accounts already.
     Full,
     Web(WebError),
+    /// Windows has no WebView2, which shows the login page.
+    NoWebView,
     /// The window or saving the login failed, with the reason.
     Window(String),
 }
@@ -99,6 +101,9 @@ struct LoginWindow {
 impl LoginWindow {
     /// Blocks until the window is there.
     fn open() -> Result<LoginWindow, LoginError> {
+        if !window::has_webview() {
+            return Err(LoginError::NoWebView);
+        }
         let profile = Profile(new_profile(&profiles_folder()).map_err(window_error)?);
         let (sender, gone) = watch::channel(false);
         let window = Window::open(&profile.0, sender).map_err(window_error)?;

@@ -135,9 +135,16 @@ impl Root {
         cx.set_global(look);
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
+        cx.observe_window_bounds(window, |root, _, cx| {
+            root.cancel_drag(cx);
+        })
+        .detach();
         cx.observe_window_activation(window, |root, window, cx| {
             let is_active = window.is_window_active();
             root.notices_active(is_active, cx);
+            if !is_active {
+                root.cancel_drag(cx);
+            }
             if is_active {
                 // Something in Windows may be different now.
                 root.behind = None;
@@ -561,15 +568,12 @@ impl Root {
     }
 
     fn close_roblox(&mut self, user_id: u64, cx: &mut Context<Root>) {
+        // It can be asked for again while it closes.
         let since = Instant::now();
-        // Maybe it takes a while. A second click changes nothing.
-        if self.home.closing.contains_key(&user_id) {
-            return;
-        }
         self.home.closing.insert(user_id, since);
-        let closed = self.backend.close_running(user_id);
+        // What goes wrong comes as a notice.
+        drop(self.backend.close_running(user_id));
         cx.spawn(async move |root, cx| {
-            let _ = closed.await;
             cx.background_executor().timer(CLOSING).await;
             let _ = root.update(cx, |root, cx| {
                 // It is still there, so it can be tried again.

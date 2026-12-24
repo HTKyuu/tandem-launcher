@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{Context, Hsla, ImageSource, RenderImage, Rgba, Window, div, img, prelude::*, px};
 use image::imageops::{self, FilterType};
@@ -27,9 +28,12 @@ pub struct Faces {
 enum Picture {
     Loading,
     Ready(Arc<RgbaImage>),
-    /// The first letter stands in its place.
-    Failed,
+    /// The first letter stands in its place, also while it is tried again.
+    Failed(Instant),
 }
+
+/// After that long a picture that didn't come is tried again.
+const AGAIN: Duration = Duration::from_secs(30);
 
 /// Everything one looks like.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -124,8 +128,18 @@ impl Root {
         cx: &mut Context<Root>,
     ) -> gpui::Div {
         let url = url.as_ref().filter(|url| is_roblox_picture(url));
-        if let Some(url) = url.filter(|url| !self.faces.pictures.contains_key(*url)) {
-            self.load(url.clone(), cx);
+        if let Some(url) = url {
+            match self.faces.pictures.get_mut(url) {
+                None => {
+                    self.faces.pictures.insert(url.clone(), Picture::Loading);
+                    self.load(url.clone(), cx);
+                }
+                Some(Picture::Failed(since)) if since.elapsed() > AGAIN => {
+                    *since = Instant::now();
+                    self.load(url.clone(), cx);
+                }
+                Some(_) => {}
+            }
         }
         let known = url.and_then(|url| self.faces.pictures.get(url));
         let picture = match known {
@@ -172,12 +186,14 @@ impl Root {
     }
 
     fn load(&mut self, url: String, cx: &mut Context<Root>) {
-        self.faces.pictures.insert(url.clone(), Picture::Loading);
         let answer = self.backend.picture(url.clone());
         cx.spawn(async move |root, cx| {
             let file = answer.await.ok().flatten();
             let read = cx.background_spawn(async move { decode(&file?) }).await;
-            let picture = read.map_or(Picture::Failed, |picture| Picture::Ready(Arc::new(picture)));
+            let picture = match read {
+                Some(picture) => Picture::Ready(Arc::new(picture)),
+                None => Picture::Failed(Instant::now()),
+            };
             // If the window is gone, nobody needs it anymore.
             let _ = root.update(cx, |root, cx| {
                 root.faces.pictures.insert(url, picture);

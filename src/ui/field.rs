@@ -5,10 +5,10 @@ use std::ops::Range;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId,
-    InspectorElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, Role, ShapedLine, SharedString, Style, Subscription,
-    TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px,
-    relative, size,
+    InspectorElementId, KeyBinding, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Role, ShapedLine, SharedString, Style,
+    Subscription, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point,
+    prelude::*, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -38,7 +38,6 @@ actions!(
         Cut,
         Copy,
         Undo,
-        Enter,
     ]
 );
 
@@ -75,7 +74,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-c", Copy, on),
         KeyBinding::new("ctrl-insert", Copy, on),
         KeyBinding::new("ctrl-z", Undo, on),
-        KeyBinding::new("enter", Enter, on),
     ]);
 }
 
@@ -188,7 +186,8 @@ impl Field {
         if self.text.is_empty() {
             return 0;
         }
-        line.closest_index_for_x(position.x - bounds.left() + self.hidden)
+        let at = line.closest_index_for_x(position.x - bounds.left() + self.hidden);
+        inside(&self.text, at)
     }
 
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
@@ -324,8 +323,15 @@ impl Field {
         }
     }
 
-    fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
-        cx.emit(Event::Enter);
+    /// Not an action, because those don't tell whether the key is only still held.
+    fn enter(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key != "enter" || event.keystroke.modifiers.modified() {
+            return;
+        }
+        cx.stop_propagation();
+        if !event.is_held {
+            cx.emit(Event::Enter);
+        }
     }
 
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -546,6 +552,16 @@ impl Focusable for Field {
     }
 }
 
+/// The nearest place in the text that isn't behind it or in the middle of a letter.
+/// A click can come before the changed text is drawn, and so belong to the old one.
+fn inside(text: &str, at: usize) -> usize {
+    let at = at.min(text.len());
+    (0..=at)
+        .rev()
+        .find(|at| text.is_char_boundary(*at))
+        .unwrap_or(0)
+}
+
 impl Render for Field {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self._left.is_none() {
@@ -586,7 +602,7 @@ impl Render for Field {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::undo))
-            .on_action(cx.listener(Self::enter))
+            .on_key_down(cx.listener(Self::enter))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
             .flex()
             .items_center()
@@ -786,6 +802,14 @@ impl Element for Text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_place_in_the_old_text_is_one_in_the_new_text() {
+        assert_eq!([0, 2, 3, 9].map(|at| inside("abc", at)), [0, 2, 3, 3]);
+        // In the middle of a letter with two bytes, and behind the text.
+        assert_eq!([1, 2, 3, 7].map(|at| inside("aéb", at)), [1, 1, 3, 4]);
+        assert_eq!(inside("", 5), 0);
+    }
 
     #[test]
     fn steps_go_over_whole_letters_and_words() {

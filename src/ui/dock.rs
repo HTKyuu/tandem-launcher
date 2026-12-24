@@ -14,7 +14,7 @@ use super::field::{self, Field, shine};
 use super::groups::still_starting;
 use super::icons::{Icon, icon};
 use super::motion::{fade, out};
-use super::parts::{BOLD, MEDIUM, Press, Pressed, bar, digits, name, plain_button, press};
+use super::parts::{BOLD, MEDIUM, Press, Pressed, Typed, bar, digits, name, plain_button, press};
 use super::reorder::{self, lines, nearest};
 use super::store::Change;
 use super::theme::{Colors, shadow};
@@ -77,6 +77,8 @@ struct Drag {
 struct Way {
     /// From the corner of the account to the pointer.
     grip: Point<Pixels>,
+    /// The accounts in the order they had at the start.
+    ids: Vec<u64>,
     from: usize,
     /// Where it would go now.
     place: usize,
@@ -96,6 +98,7 @@ struct Landing {
 struct List {
     is_open: bool,
     lit: Option<usize>,
+    typed: Typed,
     spot: Spot,
     scroll: ScrollHandle,
 }
@@ -133,6 +136,7 @@ impl Dock {
             list: List {
                 is_open: false,
                 lit: None,
+                typed: Typed::default(),
                 spot: Spot::default(),
                 scroll: ScrollHandle::new(),
             },
@@ -184,15 +188,13 @@ impl Root {
             self.dock.field.update(cx, |field, cx| field.set(text, cx));
         }
         let accounts = self.players();
-        let is_there = |id: u64| accounts.iter().any(|one| one.user_id == id);
-        if self
-            .dock
-            .drag
-            .as_ref()
-            .is_some_and(|drag| !is_there(drag.user_id))
-        {
-            self.dock.drag = None;
-        }
+        let ids: Vec<u64> = accounts.iter().map(|one| one.user_id).collect();
+        // With other accounts, or another order, the places don't fit any more.
+        let fits = |drag: &Drag| match &drag.way {
+            Some(way) => way.ids == ids,
+            None => ids.contains(&drag.user_id),
+        };
+        self.dock.drag.take_if(|drag| !fits(drag));
         let games = self.saved_games().len();
         if games == 0 {
             self.dock.list.is_open = false;
@@ -844,7 +846,14 @@ impl Root {
                 self.close_list(window, cx);
                 return cx.stop_propagation();
             }
-            _ => return,
+            _ => {
+                let names = self.saved_games().iter().map(|game| game.name.to_string());
+                let names: Vec<_> = names.collect();
+                match self.dock.list.typed.find(event, &names, lit) {
+                    Some(at) => at,
+                    None => return,
+                }
+            }
         };
         self.dock.list.lit = Some(next);
         self.dock.list.scroll.scroll_to_item(next);
@@ -878,6 +887,7 @@ impl Root {
             rows.push(
                 div()
                     .id(("game-choice", game.place_id))
+                    .tooltip(tip(game.name.clone()))
                     .role(Role::ListBoxOption)
                     .aria_label(game.name.clone())
                     .aria_selected(is_chosen)
@@ -1084,6 +1094,12 @@ impl Root {
                         moving.update(cx, |root, cx| root.drag_to(event, window, cx));
                     }
                 });
+                let pressing = root.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && event.button != MouseButton::Left {
+                        pressing.update(cx, |root, cx| root.cancel_drag(cx));
+                    }
+                });
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
                         root.update(cx, |root, cx| root.drop_dragged(window, cx));
@@ -1136,6 +1152,7 @@ impl Root {
         });
         Some(Way {
             grip: start - spots[from].origin,
+            ids: accounts.iter().map(|one| one.user_id).collect(),
             from,
             place: from,
             corners: corners.collect(),

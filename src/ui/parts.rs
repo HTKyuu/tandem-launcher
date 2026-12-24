@@ -1,6 +1,7 @@
 //! The parts everything is built of: buttons, choices, sliders, scrolling.
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Div, ElementId, FocusHandle, FontWeight, Hsla,
@@ -433,6 +434,49 @@ pub struct Slider {
 const CONTROL: f32 = 168.;
 const KNOB: f32 = 16.;
 
+/// Letters typed in a list go to the entry that starts with them.
+#[derive(Default)]
+pub struct Typed {
+    text: String,
+    last: Option<Instant>,
+}
+
+impl Typed {
+    /// What belongs together is typed this fast.
+    const PAUSE: Duration = Duration::from_millis(600);
+
+    pub fn find(
+        &mut self,
+        event: &KeyDownEvent,
+        names: &[String],
+        lit: Option<usize>,
+    ) -> Option<usize> {
+        let key = &event.keystroke;
+        if key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
+            return None;
+        }
+        let letter = key.key_char.as_ref()?.to_lowercase();
+        if self.last.is_none_or(|last| last.elapsed() > Self::PAUSE) {
+            self.text.clear();
+        }
+        self.last = Some(Instant::now());
+        self.text.push_str(&letter);
+        self.look(names, lit)
+    }
+
+    /// One letter, also again and again, goes from one to the next.
+    fn look(&self, names: &[String], lit: Option<usize>) -> Option<usize> {
+        let first = self.text.chars().next()?;
+        let is_one = self.text.chars().all(|letter| letter == first);
+        let (text, start) = match is_one {
+            true => (first.to_string(), lit.map_or(0, |lit| lit + 1)),
+            false => (self.text.clone(), lit.unwrap_or(0)),
+        };
+        let mut places = (0..names.len()).map(|i| (start + i) % names.len());
+        places.find(|at| names[*at].to_lowercase().starts_with(&text))
+    }
+}
+
 #[derive(Default)]
 struct Sliding {
     is_held: bool,
@@ -452,7 +496,14 @@ impl RenderOnce for Slider {
             });
             both.read(cx).clone()
         };
-        let has_ring = focus.is_focused(window) && window.last_input_was_keyboard();
+        let is_focused = focus.is_focused(window);
+        let has_ring = is_focused && window.last_input_was_keyboard();
+        // The focus went elsewhere before the key was let go.
+        if state.read(cx).by_key && !is_focused {
+            state.update(cx, |state, _| state.by_key = false);
+            let slide = self.slide.clone();
+            window.defer(cx, move |window, cx| slide(&Slide::Done, window, cx));
+        }
         // The knob stays inside at both ends.
         let at = scale.share(value) * (CONTROL - KNOB);
         let spot = Spot::default();
@@ -572,11 +623,17 @@ fn follow(
     gpui::canvas(
         move |bounds, _, _| spot.set(bounds),
         move |_, (), window, _| {
-            let held = state.clone();
+            let (held, ended) = (state.clone(), slide.clone());
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                if phase == gpui::DispatchPhase::Capture && held.read(cx).is_held {
-                    to(event.position.x, window, cx);
+                if phase != gpui::DispatchPhase::Capture || !held.read(cx).is_held {
+                    return;
                 }
+                if event.pressed_button == Some(MouseButton::Left) {
+                    return to(event.position.x, window, cx);
+                }
+                // It was let go where nobody noticed.
+                held.update(cx, |state, _| state.is_held = false);
+                ended(&Slide::Done, window, cx);
             });
             window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
                 if phase == gpui::DispatchPhase::Capture && state.read(cx).is_held {
@@ -649,5 +706,27 @@ mod tests {
         assert_eq!(scale.nearest(9000.), 550);
         assert_eq!(scale.nearest(-5.), 100);
         assert_eq!(scale.share(550), 1.);
+    }
+
+    #[test]
+    fn letters_go_to_the_entry_that_starts_with_them() {
+        let names = ["Details", "Hide window", "Rejoin server", "Restart"].map(String::from);
+        let typed = |text: &str, lit| {
+            let typed = Typed {
+                text: text.into(),
+                last: None,
+            };
+            typed.look(&names, lit)
+        };
+        assert_eq!(typed("h", None), Some(1));
+        // The same letter again goes on, and around the end.
+        assert_eq!([typed("r", None), typed("rr", Some(2))], [Some(2), Some(3)]);
+        assert_eq!(typed("r", Some(3)), Some(2));
+        // A word stays where it is as long as it fits.
+        assert_eq!(
+            [typed("re", Some(2)), typed("res", Some(2))],
+            [Some(2), Some(3)]
+        );
+        assert_eq!([typed("x", Some(1)), typed("", None)], [None, None]);
     }
 }
