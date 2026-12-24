@@ -1,8 +1,8 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import { accountMenu, menuView } from "./account-menu";
-import { addAccount, type Account } from "./state";
+import { addAccount, removeAccount, type Account } from "./state";
 
-vi.mock("./state", () => ({ addAccount: vi.fn() }));
+vi.mock("./state", () => ({ addAccount: vi.fn(), removeAccount: vi.fn() }));
 
 const accounts = (count: number, over: Partial<Account> = {}): Account[] =>
   Array.from({ length: count }, (_, i) => ({
@@ -36,6 +36,7 @@ const press = (key: string) =>
 
 beforeEach(() => {
   vi.mocked(addAccount).mockReset();
+  vi.mocked(removeAccount).mockReset().mockResolvedValue();
 });
 
 test("9 accounts are listed", () => {
@@ -67,8 +68,8 @@ test("a name from Roblox stays text", () => {
 test("an account that has to log in again is marked", () => {
   const [first, second] = accounts(2);
   const { panel } = mounted([first, { ...second, needsLogin: true }]);
-  const rows = [...panel.querySelectorAll("li")].map((row) => row.textContent);
-  expect(rows).toEqual(["TTester1", "TTester2Logged out"]);
+  const rows = [...panel.querySelectorAll("li")].map((row) => row.querySelector("small")?.textContent);
+  expect(rows).toEqual([undefined, "Logged out"]);
 });
 
 test("the focus goes into the menu, and Escape brings it back", () => {
@@ -176,4 +177,75 @@ test("a state without news keeps the pictures that are loaded", () => {
   expect(panel.querySelector(".av")).toBe(before);
   show(accounts(3));
   expect(panel.querySelectorAll("li")).toHaveLength(3);
+});
+
+/** The door, the question and its buttons of an account in the open menu. */
+function signingOut(count = 2) {
+  const menu = mounted(accounts(count));
+  menu.button.click();
+  const row = (i: number) => menu.panel.querySelectorAll("li")[i];
+  const door = (i: number) => row(i).querySelector<HTMLButtonElement>("[aria-label^='Sign out']")!;
+  const question = (i: number) => row(i).querySelector<HTMLElement>(".ask")!;
+  const answer = (i: number, text: string) =>
+    [...question(i).querySelectorAll("button")].find((button) => button.textContent === text)!;
+  const open = () => [0, 1].filter((i) => !question(i).hidden);
+  return { ...menu, row, door, question, answer, open };
+}
+
+const click = (button: Element, detail: number) =>
+  button.dispatchEvent(new MouseEvent("click", { bubbles: true, detail }));
+
+test("the door asks before it signs out, with the focus on Cancel", () => {
+  const { door, question, answer, open, row } = signingOut();
+  expect(open()).toEqual([]);
+  door(1).click();
+  expect(open()).toEqual([1]);
+  expect(question(1).querySelector("p")!.textContent).toBe("Sign out Tester2?");
+  expect(row(1).querySelector<HTMLElement>(".name")!.hidden).toBe(true);
+  expect(document.activeElement).toBe(answer(1, "Cancel"));
+  expect(removeAccount).not.toHaveBeenCalled();
+  answer(1, "Sign out").click();
+  expect(vi.mocked(removeAccount).mock.calls).toEqual([[2]]);
+});
+
+test("Cancel and Escape close only the question", () => {
+  const { door, answer, open, isOpen } = signingOut();
+  for (const close of [() => answer(0, "Cancel").click(), () => press("Escape")]) {
+    door(0).click();
+    close();
+    expect(open()).toEqual([]);
+    expect(isOpen()).toBe(true);
+    expect(document.activeElement).toBe(door(0));
+  }
+  press("Escape");
+  expect(isOpen()).toBe(false);
+  expect(removeAccount).not.toHaveBeenCalled();
+});
+
+test("only one question is open, and none when the menu opens again", () => {
+  const { button, door, open } = signingOut();
+  door(0).click();
+  door(1).click();
+  expect(open()).toEqual([1]);
+  button.click();
+  button.click();
+  expect(open()).toEqual([]);
+});
+
+test("a double-click on the door never signs out", () => {
+  const { door, answer, open } = signingOut();
+  click(door(0), 1);
+  click(answer(0, "Sign out"), 2);
+  click(answer(0, "Cancel"), 2);
+  expect(open()).toEqual([0]);
+  expect(removeAccount).not.toHaveBeenCalled();
+});
+
+test("once the account is gone the focus stays in the menu", () => {
+  const { door, answer, show, add, isOpen } = signingOut();
+  door(0).click();
+  answer(0, "Sign out").click();
+  show(accounts(2).slice(1));
+  expect(isOpen()).toBe(true);
+  expect(document.activeElement).toBe(add);
 });

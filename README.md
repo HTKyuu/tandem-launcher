@@ -8,9 +8,9 @@ It doesn't change Roblox: no modified files, no injected code, no pretended key 
 
 1. Close all Roblox windows, then start Tandem Launcher.
 2. Click the icon at the top right and choose **Add account**. You log in on Roblox's own page. The launcher doesn't read your password, only the login that Roblox gives out afterwards.
-3. Choose players at the bottom, choose a saved game or paste a place ID or game link, and press **Play**.
+3. Choose accounts at the bottom, choose a saved game or paste a place ID or game link, and press **Play**.
 4. **Home** shows what is running. You can copy the place ID and game ID there. The **three dots** at an account show or hide its window, let it rejoin or restart, close it, and open **Details** with its processor, memory and graphics use.
-5. Drag your main account to the first place in the player list, or move it with Ctrl and the arrow keys. In **Settings**, *Roblox windows* decides which windows you see: *Hide all* (the default), *Only main shown* or *Show all*. That counts for accounts you start next.
+5. Drag your main account to the first place in the account list, or move it with Ctrl and the arrow keys. In **Settings**, *Roblox windows* decides which windows you see: *Hide all* (the default), *Only first shown* or *Show all*. That counts for accounts you start next. Hidden ones are muted.
 
 While accounts you started here are running, closing the launcher's window only hides it. It goes on in the tray, because without it a new Roblox window closes the others. Click the tray icon to open it again, or right-click it and choose **Quit**. If you can't find the icon, start the launcher again: that shows the window.
 
@@ -38,7 +38,7 @@ If one of them is damaged, it is kept as a copy with `.bad` in its name. The lau
 
 The window for logging in uses a temporary folder in `%TEMP%\tandem-launcher-login`. It holds the Roblox login while you log in. It is deleted after the login, or at the launcher's next start if that didn't work. If you remove the launcher before that, the folder stays, and you can delete it yourself.
 
-Logins are only ever sent to Roblox. **Remove** in Settings deletes an account and its login from the two files above. After uninstalling, your saved logins stay on this PC unless you tick `Delete the application data` in the uninstaller.
+Logins are only ever sent to Roblox. **Sign out**, the door next to an account at the top right or the button in Settings, deletes an account and its login from the two files above. After uninstalling, your saved logins stay on this PC unless you tick `Delete the application data` in the uninstaller.
 
 ## Build it
 

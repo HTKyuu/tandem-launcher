@@ -16,6 +16,8 @@ import { titleBar } from "./titlebar";
 
 startTheme();
 watchKeys();
+// Otherwise the one of a browser comes, with entries like "Refresh" and "Print".
+document.addEventListener("contextmenu", (event) => event.preventDefault());
 watchSettings(({ theme, style, transparency }) => {
   showTheme(theme, style);
   showTransparency(transparency);

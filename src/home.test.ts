@@ -276,10 +276,7 @@ test("without Roblox windows it says so, but not before the first state", () => 
   expect(element.querySelector<HTMLElement>(".empty")!.hidden).toBe(true);
   const home = mounted();
   expect(home.empty().hidden).toBe(false);
-  expect(home.texts(".empty *")).toEqual([
-    "No Roblox windows open",
-    "Pick players below and press Play.",
-  ]);
+  expect(home.texts(".empty *")).toEqual(["No Roblox windows open"]);
   home.send([one(1)]);
   expect(home.empty().hidden).toBe(true);
   home.send([]);

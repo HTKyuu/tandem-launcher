@@ -17,8 +17,8 @@ const PRIVATE_SERVER = "Private server links don't work here yet.";
 const PAUSE_MS = 600;
 
 export function playersLabel(selected: Account[]): string {
-  if (selected.length === 0) return "Choose players";
-  return selected.length === 1 ? selected[0].displayName : `${selected.length} players selected`;
+  if (selected.length === 0) return "Choose accounts";
+  return selected.length === 1 ? selected[0].displayName : `${selected.length} accounts selected`;
 }
 
 /** Players, game, place ID and Play. Empty until the first state. Calls `played`
@@ -59,7 +59,7 @@ export function playBar(played = () => {}, placed = (_placeId: number | null) =>
   );
   const add = addAccountButton();
   const all = h("button", { type: "button", class: "all", onclick: selectAll });
-  const players = h("div", { class: "players", id: "players", role: "group", "aria-label": "Players" });
+  const players = h("div", { class: "players", id: "players", role: "group", "aria-label": "Accounts" });
   const folding = h("div", { class: "fold" }, h("div", {}, players));
   const sorting = reorder(players, { sort, preview: ([first]) => showMain(first) });
   const said = h("p", { class: "unseen", role: "status" });

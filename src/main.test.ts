@@ -94,3 +94,12 @@ test("the window not answering is no unhandled rejection", async () => {
   await import("./main");
   await vi.waitFor(() => expect(console.error).toHaveBeenCalled());
 });
+
+test("a right click never opens the menu of a browser", async () => {
+  await import("./main");
+  for (const place of [document.body, document.querySelector("input")!]) {
+    const event = new MouseEvent("contextmenu", { button: 2, bubbles: true, cancelable: true });
+    place.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+  }
+});

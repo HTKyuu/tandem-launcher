@@ -1,7 +1,7 @@
 import { avatar, h } from "./dom";
 import { icon } from "./icons";
 import { addAccountButton } from "./login";
-import type { Account } from "./state";
+import { removeAccount, type Account } from "./state";
 
 const MOST_LISTED = 9;
 export const MOST_ACCOUNTS = 50;
@@ -30,10 +30,18 @@ export function accountMenu() {
   const panel = h("div", { class: "pop", role: "dialog", "aria-label": "Your accounts" }, list, add);
   const element = h("div", { class: "accounts" }, button, panel);
 
+  /** Closes the question that is open. */
+  let closeQuestion = () => {};
+  const asks = (close: () => void) => {
+    closeQuestion();
+    closeQuestion = close;
+  };
+
   const isOpen = () => panel.hasAttribute("data-open");
 
   function toggle(open: boolean, instant: boolean): void {
     panel.toggleAttribute("data-instant", instant);
+    if (!open) closeQuestion();
     panel.toggleAttribute("data-open", open);
     button.setAttribute("aria-expanded", String(open));
     (open ? add : button).focus();
@@ -57,6 +65,7 @@ export function accountMenu() {
   // Tab, or a click on something else that takes the focus: it stays there.
   element.addEventListener("focusout", ({ relatedTarget }) => {
     if (!isOpen() || !relatedTarget || element.contains(relatedTarget as Node)) return;
+    closeQuestion();
     panel.removeAttribute("data-open");
     button.setAttribute("aria-expanded", "false");
   });
@@ -70,27 +79,91 @@ export function accountMenu() {
     const faces = accounts.slice(0, 3).map(avatar);
     if (faces.length === 0) faces.push(h("span", { class: "av" }, icon("person")));
     button.replaceChildren(...faces);
-    list.replaceChildren(content(menuView(accounts)));
+    const hadFocus = list.contains(document.activeElement);
+    list.replaceChildren(content(menuView(accounts), asks));
+    // Its row may be gone.
+    if (hadFocus) add.focus();
   }
 
   return { element, show };
 }
 
-function content(view: MenuView): Node {
+type Asks = (close: () => void) => void;
+
+function content(view: MenuView, asks: Asks): Node {
   if (view.kind === "counter") {
     // The word on the left, the numbers on the right.
     const [word, count] = view.text.split(" ");
     return h("p", { class: "count" }, h("span", {}, word), " ", h("span", { class: "num" }, count));
   }
-  return h("ul", {}, ...view.accounts.map(row));
+  return h("ul", {}, ...view.accounts.map((account) => row(account, asks)));
 }
 
-function row(account: Account): HTMLElement {
-  return h(
-    "li",
-    { title: `${account.displayName} (@${account.name})` },
-    avatar(account),
-    h("span", { class: "name" }, account.displayName),
-    account.needsLogin ? h("small", {}, "Logged out") : null,
+/** `asks` is called with a way to close the question whenever it opens. */
+function row(account: Account, asks: Asks): HTMLElement {
+  const { displayName, name, userId } = account;
+  const door = h(
+    "button",
+    { type: "button", class: "x", "aria-label": `Sign out ${displayName}`, title: "Sign out", onclick: ask },
+    icon("signOut"),
   );
+  const parts = [
+    avatar(account),
+    h("span", { class: "name" }, displayName),
+    account.needsLogin ? h("small", {}, "Logged out") : null,
+    door,
+  ].filter((part) => part !== null);
+
+  const text = h("p", { id: `sign-out-${userId}` }, `Sign out ${displayName}?`);
+  const cancel = h("button", { type: "button", class: "quiet", onclick: clickCancel }, "Cancel");
+  const question = h(
+    "div",
+    { class: "ask", role: "group", "aria-labelledby": text.id, hidden: true },
+    text,
+    h("button", { type: "button", class: "btn", onclick: confirm }, "Sign out"),
+    cancel,
+  );
+
+  function draw(isAsking: boolean): void {
+    question.hidden = !isAsking;
+    for (const part of parts) part.hidden = isAsking;
+  }
+
+  function ask(): void {
+    asks(() => draw(false));
+    // The focus moves before anything is hidden, or the browser takes it away.
+    question.hidden = false;
+    cancel.focus();
+    draw(true);
+  }
+
+  function back(): void {
+    door.hidden = false;
+    door.focus();
+    draw(false);
+  }
+
+  // The second click of a double-click on the door answers nothing.
+  function clickCancel(event: MouseEvent): void {
+    if (event.detail <= 1) back();
+  }
+
+  function confirm(event: MouseEvent): void {
+    if (event.detail > 1) return;
+    back();
+    // Not while it runs. Then a notice says so.
+    removeAccount(userId).catch(console.error);
+  }
+
+  function onkeydown(event: KeyboardEvent): void {
+    if (question.hidden) return;
+    // Otherwise a held Enter opens and closes the question again and again.
+    if (event.key === "Enter" && event.repeat) event.preventDefault();
+    if (event.key !== "Escape") return;
+    // Only the question, not the whole menu.
+    event.stopPropagation();
+    back();
+  }
+
+  return h("li", { title: `${displayName} (@${name})`, onkeydown }, ...parts, question);
 }

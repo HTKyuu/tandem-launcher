@@ -45,7 +45,7 @@ export function settingsPage() {
   const transparency = transparencySlider();
   const windows = choice<Settings["windows"]>(
     "Roblox windows",
-    { hideAll: "Hide all", onlyMain: "Only main shown", showAll: "Show all" },
+    { hideAll: "Hide all", onlyMain: "Only first shown", showAll: "Show all" },
     (windows) => void changeSettings({ windows }),
   );
   windows.setLine("What you see of accounts you start next");
@@ -318,7 +318,7 @@ function newRow(userId: number, asks: (close: () => void) => void) {
     { type: "button", class: "btn", onclick: clickLogin },
     "Log in again",
   );
-  const remove = h("button", { type: "button", class: "quiet", onclick: ask }, "Remove");
+  const remove = h("button", { type: "button", class: "quiet", onclick: ask }, "Sign out");
 
   const text = h("p", { class: "t", id: `remove-${userId}` });
   const cancel = h("button", { type: "button", class: "quiet", onclick: clickCancel }, "Cancel");
@@ -326,7 +326,7 @@ function newRow(userId: number, asks: (close: () => void) => void) {
     "div",
     { class: "ask", role: "group", "aria-labelledby": text.id, hidden: true },
     text,
-    h("button", { type: "button", class: "btn", onclick: confirm }, "Remove"),
+    h("button", { type: "button", class: "btn", onclick: confirm }, "Sign out"),
     // Where `Remove` was, so a double-click hits this one.
     cancel,
   );
@@ -352,9 +352,9 @@ function newRow(userId: number, asks: (close: () => void) => void) {
     setText(handle, `@${account.name}`);
     // They may be cut off.
     names.title = `${displayName} (@${account.name})`;
-    setText(text, `Remove ${displayName} from Tandem Launcher?`);
+    setText(text, `Sign out ${displayName} and take it off the list?`);
     login.setAttribute("aria-label", `Log in again: ${displayName}`);
-    remove.setAttribute("aria-label", `Remove ${displayName}`);
+    remove.setAttribute("aria-label", `Sign out ${displayName}`);
     if (!account.needsLogin && document.activeElement === login) element.focus();
     needsLogin = account.needsLogin;
     draw(!question.hidden);

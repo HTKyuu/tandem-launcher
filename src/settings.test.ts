@@ -326,14 +326,14 @@ test("Log in again is only where it is needed, and opens the login window once",
   expect(element.querySelector(".add")!.textContent).toBe("Add account");
 });
 
-test("Remove asks once, with the focus on Cancel", async () => {
+test("Sign out asks once, with the focus on Cancel", async () => {
   const { button, questions, rows, send } = mounted();
   expect(questions()).toEqual([]);
-  button(1, "Remove").click();
-  expect(questions()).toEqual(["Remove Tester2 from Tandem Launcher?"]);
+  button(1, "Sign out").click();
+  expect(questions()).toEqual(["Sign out Tester2 and take it off the list?"]);
   expect(document.activeElement).toBe(button(1, "Cancel"));
   expect(api.removeAccount).not.toHaveBeenCalled();
-  button(1, "Remove").click();
+  button(1, "Sign out").click();
   expect(api.removeAccount).toHaveBeenCalledExactlyOnceWith(2);
   expect(questions()).toEqual([]);
   expect(rows()[1].contains(document.activeElement)).toBe(true);
@@ -349,29 +349,29 @@ test("nothing is hidden while it has the focus", () => {
   element.addEventListener("focusout", ({ target }) => {
     left.push((target as HTMLElement).closest("[hidden]") !== null);
   });
-  button(0, "Remove").focus();
-  button(0, "Remove").click();
+  button(0, "Sign out").focus();
+  button(0, "Sign out").click();
   button(0, "Cancel").click();
   button(0, "Log in again").focus();
   send({ accounts: [account(1)] });
   expect(left).toEqual([false, false, false, false]);
 });
 
-test("Cancel and Escape close the question and go back to Remove", () => {
+test("Cancel and Escape close the question and go back to Sign out", () => {
   const { button, questions } = mounted();
   for (const cancel of [() => button(0, "Cancel").click(), () => press("Escape")]) {
-    button(0, "Remove").click();
+    button(0, "Sign out").click();
     cancel();
     expect(questions()).toEqual([]);
-    expect(document.activeElement).toBe(button(0, "Remove"));
+    expect(document.activeElement).toBe(button(0, "Sign out"));
   }
   expect(api.removeAccount).not.toHaveBeenCalled();
 });
 
 test("leaving the row closes the question, but not leaving the window", () => {
   const { button, questions, outside, rows } = mounted();
-  button(0, "Remove").click();
-  button(0, "Remove").focus();
+  button(0, "Sign out").click();
+  button(0, "Sign out").focus();
   rows()[0].focus();
   expect(questions()).toHaveLength(1);
   const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
@@ -387,27 +387,27 @@ test("leaving the row closes the question, but not leaving the window", () => {
 
 test("only one question is open at a time", () => {
   const { button, questions } = mounted();
-  button(0, "Remove").click();
-  button(2, "Remove").click();
-  expect(questions()).toEqual(["Remove Tester3 from Tandem Launcher?"]);
+  button(0, "Sign out").click();
+  button(2, "Sign out").click();
+  expect(questions()).toEqual(["Sign out Tester3 and take it off the list?"]);
   expect(document.activeElement).toBe(button(2, "Cancel"));
 });
 
 test("a double-click neither removes nor asks again", () => {
   const { button, questions } = mounted();
-  mouse(button(0, "Remove"));
+  mouse(button(0, "Sign out"));
   mouse(button(0, "Cancel"), 2);
   expect(questions()).toHaveLength(1);
-  mouse(button(0, "Remove"));
-  mouse(button(0, "Remove"), 2);
+  mouse(button(0, "Sign out"));
+  mouse(button(0, "Sign out"), 2);
   expect(questions()).toEqual([]);
   expect(api.removeAccount).toHaveBeenCalledOnce();
 });
 
-test("a double-click on the Remove in the question doesn't open the login window", () => {
+test("a double-click on the Sign out in the question doesn't open the login window", () => {
   const { button } = mounted({ accounts: [account(1, { needsLogin: true })] });
-  mouse(button(0, "Remove"));
-  mouse(button(0, "Remove"));
+  mouse(button(0, "Sign out"));
+  mouse(button(0, "Sign out"));
   expect(api.removeAccount).toHaveBeenCalledOnce();
   // It is there again, under the pointer.
   mouse(button(0, "Log in again"), 2);
@@ -423,10 +423,10 @@ test("a held Enter neither opens nor closes the question again", () => {
     document.activeElement!.dispatchEvent(
       new KeyboardEvent("keydown", { key: "Enter", repeat, bubbles: true, cancelable: true }),
     );
-  button(0, "Remove").focus();
+  button(0, "Sign out").focus();
   expect(clicks(false)).toBe(true);
   expect(clicks(true)).toBe(false);
-  button(0, "Remove").click();
+  button(0, "Sign out").click();
   expect(document.activeElement).toBe(button(0, "Cancel"));
   expect(clicks(true)).toBe(false);
   expect(clicks(false)).toBe(true);
@@ -434,11 +434,11 @@ test("a held Enter neither opens nor closes the question again", () => {
 
 test("a state from Rust keeps the question, the focus and the rows", () => {
   const { button, questions, rows, send, options } = mounted();
-  button(1, "Remove").click();
+  button(1, "Sign out").click();
   const before = rows();
   send({ accounts: [account(1), account(2, { displayName: "Renamed" }), account(3), account(4)], autostart: true });
   expect(rows().slice(0, 3)).toEqual(before);
-  expect(questions()).toEqual(["Remove Renamed from Tandem Launcher?"]);
+  expect(questions()).toEqual(["Sign out Renamed and take it off the list?"]);
   expect(document.activeElement).toBe(button(1, "Cancel"));
   send({ accounts: [account(2), account(1)] });
   expect(questions()).toHaveLength(1);
@@ -451,7 +451,7 @@ test("a state from Rust keeps the question, the focus and the rows", () => {
 
 test("if the last account goes, the focus goes to Add account", () => {
   const { button, send, element } = mounted({ accounts: [account(1)] });
-  button(0, "Remove").click();
+  button(0, "Sign out").click();
   send({ accounts: [] });
   expect(document.activeElement).toBe(element.querySelector(".add"));
   expect(element.textContent).toContain("0/50");
@@ -459,8 +459,8 @@ test("if the last account goes, the focus goes to Add account", () => {
 
 test("a held Enter that removed the last account doesn't open the login window", () => {
   const { button, send, element } = mounted({ accounts: [account(1)] });
-  button(0, "Remove").click();
-  button(0, "Remove").click();
+  button(0, "Sign out").click();
+  button(0, "Sign out").click();
   send({ accounts: [] });
   const add = element.querySelector(".add")!;
   expect(document.activeElement).toBe(add);
@@ -595,10 +595,10 @@ test("its button opens Windows' settings, and leaves the focus at the slider whe
 
 test("Roblox windows can be hidden, all but the main one or none", () => {
   const { labels, checked, choose, lineBelow } = mounted();
-  expect(labels("Roblox windows")).toEqual(["Hide all", "Only main shown", "Show all"]);
+  expect(labels("Roblox windows")).toEqual(["Hide all", "Only first shown", "Show all"]);
   expect(checked("Roblox windows")).toEqual(["Hide all"]);
   expect(lineBelow("Roblox windows")).toBe("What you see of accounts you start next");
-  choose("Roblox windows", "Only main shown");
+  choose("Roblox windows", "Only first shown");
   expect(chosen.windows).toBe("onlyMain");
   choose("Roblox windows", "Show all");
   expect(chosen.windows).toBe("showAll");

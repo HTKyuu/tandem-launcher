@@ -146,7 +146,6 @@ export function homePage(openDetails: (userId: number) => HTMLElement) {
     "div",
     { class: "empty item", hidden: true },
     h("b", {}, "No Roblox windows open"),
-    h("p", {}, "Pick players below and press Play."),
   );
   const dots = menu();
   const element = h(

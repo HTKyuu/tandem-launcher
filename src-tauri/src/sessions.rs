@@ -34,6 +34,8 @@ const TRIM_AFTER_JOINING: Duration = Duration::from_secs(15);
 /// How long after its first window a client counts as in the game if its log
 /// never said so.
 const LOADED_AFTER: Duration = Duration::from_secs(60);
+/// A client begins to play at any time, and Windows forgets nothing meanwhile.
+const MUTE_EVERY: Duration = Duration::from_secs(1);
 const TRIM_EVERY: Duration = Duration::from_secs(60);
 /// From the second time on. So many bytes are fine.
 const TRIM_ABOVE: u64 = 500 * 1024 * 1024;
@@ -160,6 +162,10 @@ pub trait Starter: Send + Sync {
     /// moment after `Hide`, and as long as it hangs.
     fn visible(&self, handles: &[u64]) -> impl Future<Output = Vec<u64>> + Send;
 
+    /// Mutes exactly these clients. The others get back the sound that was taken
+    /// from them, also those that are gone.
+    fn mute_only(&self, handles: &[u64]) -> impl Future<Output = ()> + Send;
+
     /// Brings back what a launcher hid that didn't end normally. Blocks for a
     /// moment.
     fn show_leftovers(&self);
@@ -174,6 +180,8 @@ struct Inner<S> {
     /// In the order in which they were accepted, which is also the order in
     /// which they start.
     entries: Mutex<Vec<Entry>>,
+    /// Held while the clients are muted.
+    muting: tokio::sync::Mutex<()>,
     /// Counts the changes of `entries`.
     changes: watch::Sender<u64>,
     /// Counts the clients that didn't come back in time after an update.
@@ -390,6 +398,7 @@ impl<S: Starter + 'static> Sessions<S> {
                 quits: AtomicBool::new(false),
                 rejoins: AtomicBool::new(false),
                 one_group: tokio::sync::Mutex::default(),
+                muting: tokio::sync::Mutex::default(),
             }),
         }
     }
@@ -536,14 +545,20 @@ impl<S: Starter + 'static> Sessions<S> {
             }
         });
         let all_back = |_: &u64| !inner.entries().iter().any(|entry| entry.window.hidden);
-        let _ = timeout(PUT_BACK_WITHIN, changes.wait_for(all_back)).await;
+        // Side by side, so that one that hangs doesn't cost the others anything.
+        let shown = async {
+            let _ = timeout(PUT_BACK_WITHIN, changes.wait_for(all_back)).await;
+        };
+        let _ = tokio::join!(shown, timeout(PUT_BACK_WITHIN, inner.mute_hidden()));
     }
 
-    /// Hides and shows the windows. Never ends. One loop does it for all
-    /// clients, so what they are told can't overtake each other.
+    /// Hides and shows the windows, and mutes the hidden ones. Never ends. One loop
+    /// does it for all clients, so what they are told can't overtake each other.
     pub fn watch_windows(&self) -> impl Future<Output = ()> + Send + 'static {
         let inner = self.inner.clone();
-        async move { inner.watch_windows().await }
+        async move {
+            tokio::join!(inner.watch_windows(), inner.watch_sound());
+        }
     }
 
     /// Changes whenever `running` does.
@@ -816,6 +831,34 @@ impl<S: Starter + 'static> Inner<S> {
         }
     }
 
+    /// On its own, because it may take a while and nobody should have to wait for
+    /// a window because of it.
+    async fn watch_sound(&self) {
+        let mut changes = self.changes.subscribe();
+        loop {
+            changes.mark_unchanged();
+            self.mute_hidden().await;
+            let is_open = self.entries().iter().any(|entry| entry.handle.is_some());
+            if is_open {
+                let _ = timeout(MUTE_EVERY, changes.changed()).await;
+            } else {
+                let _ = changes.changed().await;
+            }
+        }
+    }
+
+    /// Mutes the clients that are to be hidden, and only those.
+    async fn mute_hidden(&self) {
+        // Or an older list could be the last one.
+        let _one_at_a_time = self.muting.lock().await;
+        let hidden: Vec<u64> = {
+            let entries = self.entries();
+            let hidden = entries.iter().filter(|entry| entry.running.hidden);
+            hidden.filter_map(|entry| entry.handle).collect()
+        };
+        self.starter.mute_only(&hidden).await;
+    }
+
     /// Starts the account as soon as it is known where to.
     async fn start(
         self: &Arc<Self>,
@@ -1034,6 +1077,8 @@ mod tests {
         /// The clients that were looked at, and after how many milliseconds.
         looks: Vec<(Vec<u64>, u128)>,
         shows_leftovers: usize,
+        muted: Vec<u64>,
+        sound_hangs: bool,
     }
 
     struct Client {
@@ -1210,6 +1255,14 @@ mod tests {
             visible.copied().collect()
         }
 
+        async fn mute_only(&self, handles: &[u64]) {
+            let hangs = self.state().sound_hangs;
+            if hangs {
+                std::future::pending::<()>().await;
+            }
+            self.state().muted = handles.to_vec();
+        }
+
         fn show_leftovers(&self) {
             self.state().shows_leftovers += 1;
         }
@@ -1232,6 +1285,8 @@ mod tests {
             acts: Vec::new(),
             looks: Vec::new(),
             shows_leftovers: 0,
+            muted: Vec::new(),
+            sound_hangs: false,
         })));
         (Arc::new(Sessions::new(fake.clone())), fake)
     }
@@ -1880,6 +1935,43 @@ mod tests {
         sleep(SECOND).await;
 
         assert_eq!(fake.told(), [(1, Action::Hide), (3, Action::Hide)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exactly_the_hidden_ones_are_muted() {
+        let (sessions, fake) = hidden(&[1, 2]).await;
+        // Already before there is a window, because the sound could come first.
+        sleep(Duration::from_millis(1)).await;
+        assert_eq!(fake.state().muted, [handle(1), handle(2)]);
+
+        sessions.set_hidden(&[1], false);
+        sleep(Duration::from_millis(1)).await;
+        assert_eq!(fake.state().muted, [handle(2)]);
+
+        sessions.set_hidden(&[1], true);
+        sessions.close(2).await;
+        sleep(Duration::from_millis(1)).await;
+        assert_eq!(fake.state().muted, [handle(1)]);
+
+        // Again and again, because it begins to play at any time.
+        fake.state().muted.clear();
+        sleep(MUTE_EVERY).await;
+        assert_eq!(fake.state().muted, [handle(1)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quitting_gives_the_sound_back_but_does_not_wait_forever() {
+        let (sessions, fake) = hidden(&[1]).await;
+        sleep(SECOND).await;
+        assert_eq!(fake.state().muted, [handle(1)]);
+        sessions.put_back_hidden().await;
+        assert!(fake.state().muted.is_empty());
+
+        let (sessions, fake) = hidden(&[1]).await;
+        fake.state().sound_hangs = true;
+        let began = Instant::now();
+        sessions.put_back_hidden().await;
+        assert!(began.elapsed() <= PUT_BACK_WITHIN);
     }
 
     #[tokio::test(start_paused = true)]

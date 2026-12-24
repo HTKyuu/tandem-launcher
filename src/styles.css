@@ -377,8 +377,22 @@ h2, h3 { font-size: 14px; font-weight: 600; }
 #page-games .quiet { margin-left: -4px; }
 
 .seg { flex: none; display: flex; padding: 3px; border-radius: 9px; background: var(--soft); box-shadow: var(--rim); }
+.seg { position: relative; isolation: isolate; anchor-scope: --chosen; }
+/* One light for all, so that it can glide. It is as wide as the chosen one, and
+   follows it by itself, also when a label changes. */
+.seg::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  position-anchor: --chosen;
+  inset: 3px anchor(right) 3px anchor(left);
+  border-radius: 7px;
+  background: var(--sel);
+  box-shadow: var(--rim-on);
+  transition: left 200ms var(--ease-out), right 200ms var(--ease-out);
+}
 .seg button { min-height: 28px; padding: 0 11px; border-radius: 7px; color: var(--mute); font-weight: 500; }
-.seg button[aria-checked="true"] { background: var(--sel); box-shadow: var(--rim-on); color: var(--fg); }
+.seg button[aria-checked="true"] { anchor-name: --chosen; color: var(--fg); }
 /* The thumb is as big as in slider.ts and as in the switches. */
 .slider { flex: none; display: flex; align-items: center; }
 .slider .num { width: 46px; text-align: right; }
@@ -722,8 +736,14 @@ button.fld:active { transform: none; }
 .pop:not([data-open]) { pointer-events: none; }
 .pop[data-instant] { transition: none; }
 .pop li { display: flex; align-items: center; gap: 10px; padding: 5px 8px; }
+.pop li [hidden] { display: none; }
 .pop li .av { width: 24px; height: 24px; font-size: 11px; }
 .pop .name { flex: 1; }
+.pop li .x { flex: none; width: 28px; height: 28px; margin: -2px -4px -2px 0; }
+.pop .ask { flex-wrap: wrap; justify-content: flex-end; gap: 6px; padding: 3px 0 5px; }
+.pop .ask p { width: 100%; overflow-wrap: anywhere; }
+.pop .ask .btn { height: 30px; padding: 0 10px; border-radius: 8px; }
+.pop .ask .quiet { margin-right: 0; }
 .pop small { flex: none; font-size: 12px; color: var(--mute); }
 .pop .count { display: flex; justify-content: space-between; padding: 9px 8px; font-weight: 500; }
 .pop li:last-child, .pop .count { margin-bottom: 4px; }
@@ -824,7 +844,7 @@ button.fld:active { transform: none; }
 
 /* With keys nothing moves, see keys.ts. */
 :root[data-keys] :is(.page, .list, .menu, .pop, .side, .fold, .fd .i, .ac, .face, .name, .play .i),
-:root[data-keys] .tabs::before { transition: none; }
+:root[data-keys] :is(.tabs, .seg)::before { transition: none; }
 
 /* Only fades. After everything else, so nothing above overrides it. */
 @media (prefers-reduced-motion: reduce) {
@@ -832,7 +852,7 @@ button.fld:active { transform: none; }
   .fold { transition-property: opacity; }
   .item, .fold[data-open] .ac { transition-delay: 0s; }
   .fold:not([data-open]) .ac { translate: none; }
-  .tabs::before, .fd .i, .tg::after, .players[data-sorting] .ac, .lifted[data-landing] { transition: none; }
+  .tabs::before, .seg::before, .fd .i, .tg::after, .players[data-sorting] .ac, .lifted[data-landing] { transition: none; }
   .pop, .pop[data-open], .notice, .notice[data-out], .item[data-out], :is(.list, .menu)[data-state="closed"] { transform: none; }
   .side { opacity: 0; transform: none; transition: opacity 200ms var(--ease-out), visibility 0s 200ms; }
   .side[data-open] { opacity: 1; transition-delay: 0s; }

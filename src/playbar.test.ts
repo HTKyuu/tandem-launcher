@@ -147,9 +147,9 @@ const settled = () => new Promise((done) => setTimeout(done));
 
 test("playersLabel says who is selected", () => {
   const { playersLabel } = playbar;
-  expect(playersLabel([])).toBe("Choose players");
+  expect(playersLabel([])).toBe("Choose accounts");
   expect(playersLabel([account(1)])).toBe("Tester1");
-  expect(playersLabel([account(1), account(2)])).toBe("2 players selected");
+  expect(playersLabel([account(1), account(2)])).toBe("2 accounts selected");
 });
 
 test("nothing is there before the first state", () => {
@@ -160,7 +160,7 @@ test("nothing is there before the first state", () => {
 test("the last game and players are there at the start", () => {
   const bar = mounted();
   expect(bar.pressed()).toEqual(["Tester1", "Tester2"]);
-  expect(bar.arrow.textContent).toContain("2 players selected");
+  expect(bar.arrow.textContent).toContain("2 accounts selected");
   expect(bar.field.value).toBe("1818");
   expect(bar.picked()).toBe("Crossroads");
 });
@@ -191,7 +191,7 @@ test("players fold in and out, and it is saved", async () => {
   const bar = mounted({ settings: { playersOpen: false } });
   expect(bar.arrow.getAttribute("aria-expanded")).toBe("false");
   expect(bar.players.hasAttribute("inert")).toBe(true);
-  expect(bar.arrow.textContent).toContain("2 players selected");
+  expect(bar.arrow.textContent).toContain("2 accounts selected");
   bar.arrow.click();
   expect(bar.arrow.getAttribute("aria-expanded")).toBe("true");
   expect(bar.players.hasAttribute("inert")).toBe(false);
@@ -229,7 +229,7 @@ test("Select all and Select none", () => {
   expect(bar.all.textContent).toBe("Select none");
   bar.all.click();
   expect(selectedNow()).toEqual([]);
-  expect(bar.arrow.textContent).toContain("Choose players");
+  expect(bar.arrow.textContent).toContain("Choose accounts");
 });
 
 test("an account that vanishes leaves the selection", () => {

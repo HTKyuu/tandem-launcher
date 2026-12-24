@@ -158,12 +158,13 @@ pub fn with_visible_window(pids: &[u32]) -> Vec<u32> {
 }
 
 /// Puts every hidden Roblox window back on the taskbar and gives every client
-/// full power, for after a crash.
-pub fn show_leftovers() {
-    show_leftovers_of(ROBLOX);
+/// full power, for after a crash. Returns the clients that had a hidden one.
+pub fn show_leftovers() -> Vec<u32> {
+    show_leftovers_of(ROBLOX)
 }
 
-fn show_leftovers_of(name: &str) {
+fn show_leftovers_of(name: &str) -> Vec<u32> {
+    let mut had_hidden = Vec::new();
     let clients = list(name).unwrap_or_default();
     for client in clients
         .into_iter()
@@ -174,7 +175,11 @@ fn show_leftovers_of(name: &str) {
         let mut hidden = windows_of(client.0.pid);
         hidden.retain(|&window| is_hidden_by_us(window));
         minimize(&hidden);
+        if !hidden.is_empty() {
+            had_hidden.push(client.0.pid);
+        }
     }
+    had_hidden
 }
 
 /// Puts the windows on the taskbar, also hidden ones.

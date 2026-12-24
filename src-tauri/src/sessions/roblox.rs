@@ -21,6 +21,7 @@ use crate::model::Secret;
 use crate::processes::{self, Opened, StartError};
 use crate::quiet;
 use crate::requests::Requests;
+use crate::sound::Sound;
 use crate::storage::{Store, with_retries};
 use crate::web::{Web, WebError};
 
@@ -60,6 +61,8 @@ pub trait System: Send + Sync {
     fn act(&self, pid: u32, action: Action) -> impl Future<Output = ()> + Send;
     /// Those of the clients that have a visible window.
     fn visible(&self, pids: Vec<u32>) -> impl Future<Output = Vec<u32>> + Send;
+    /// See `Starter::mute_only`.
+    fn mute_only(&self, pids: Vec<u32>) -> impl Future<Output = ()> + Send;
     /// See `Starter::show_leftovers`.
     fn show_leftovers(&self);
 }
@@ -67,6 +70,7 @@ pub trait System: Send + Sync {
 pub struct Windows {
     store: Arc<Store>,
     logins: Logins,
+    sound: Sound,
 }
 
 impl System for Windows {
@@ -116,8 +120,15 @@ impl System for Windows {
         look.await.unwrap_or_default()
     }
 
+    async fn mute_only(&self, pids: Vec<u32>) {
+        self.sound.mute_only(pids).await;
+    }
+
     fn show_leftovers(&self) {
-        quiet::show_leftovers();
+        let hidden = quiet::show_leftovers();
+        if !hidden.is_empty() {
+            self.sound.give_back(hidden);
+        }
     }
 }
 
@@ -246,7 +257,12 @@ impl RobloxStarter {
             requests: requests.clone(),
         };
         let folder = Path::new(&local).join("Roblox");
-        RobloxStarter::with(Windows { store, logins }, folder, requests)
+        let system = Windows {
+            store,
+            logins,
+            sound: Sound::new(),
+        };
+        RobloxStarter::with(system, folder, requests)
     }
 }
 
@@ -325,6 +341,12 @@ impl<W: System + 'static> Starter for RobloxStarter<W> {
         let clients = clients.into_iter();
         let clients = clients.filter(|(_, pid)| visible.contains(pid));
         clients.map(|(handle, _)| handle).collect()
+    }
+
+    async fn mute_only(&self, handles: &[u64]) {
+        let clients = self.inner.pids(handles).into_iter();
+        let pids = clients.map(|(_, pid)| pid).collect();
+        self.inner.system.mute_only(pids).await;
     }
 
     fn show_leftovers(&self) {
@@ -779,6 +801,7 @@ mod tests {
         /// What each client was told.
         acts: Vec<(u32, Action)>,
         shows_leftovers: usize,
+        muted: Vec<u32>,
     }
 
     impl Fake {
@@ -889,6 +912,10 @@ mod tests {
             pids
         }
 
+        async fn mute_only(&self, pids: Vec<u32>) {
+            self.world().muted = pids;
+        }
+
         fn show_leftovers(&self) {
             self.world().shows_leftovers += 1;
         }
@@ -917,6 +944,7 @@ mod tests {
             closed: Vec::new(),
             acts: Vec::new(),
             shows_leftovers: 0,
+            muted: Vec::new(),
         };
         let fake = Fake(Arc::new((Mutex::new(world), dir)));
         (
@@ -1220,6 +1248,8 @@ mod tests {
         starter.act(started.handle, Action::Hide).await;
 
         assert_eq!(fake.world().acts, [(3, Action::Hide)]);
+        starter.mute_only(&[started.handle]).await;
+        assert_eq!(fake.world().muted, [3]);
         assert_eq!(starter.visible(&handles).await, [started.handle]);
         starter.show_leftovers();
         assert_eq!(fake.world().shows_leftovers, 1);
@@ -1833,6 +1863,8 @@ mod tests {
         async fn visible(&self, _: Vec<u32>) -> Vec<u32> {
             Vec::new()
         }
+
+        async fn mute_only(&self, _: Vec<u32>) {}
 
         fn show_leftovers(&self) {}
     }

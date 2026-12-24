@@ -761,6 +761,8 @@ mod tests {
             handles.filter(|handle| !hidden.contains(handle)).collect()
         }
 
+        async fn mute_only(&self, _: &[u64]) {}
+
         fn show_leftovers(&self) {}
     }
 

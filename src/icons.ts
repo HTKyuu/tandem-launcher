@@ -21,6 +21,8 @@ const paths = {
   hide:
     "M4 4l16 16M9.5 5.9A9 9 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a17 17 0 0 1-3 3.7M6 7.8A16 16 0 0 0 2.5 12S6 18.5 12 18.5a9 9 0 0 0 3.8-.8",
   rejoin: "M14 4h5v16h-5M4 12h11M11 8l4 4-4 4",
+  /** A door with an arrow out of it. */
+  signOut: "M10 4H5v16h5M9 12h11M16 8l4 4-4 4",
   restart: "M20 12a8 8 0 1 1-2.5-5.8M20 4v4.5h-4.5",
   /** Filled, see styles.css. */
   dots: circle(5, 12, 1.9) + circle(12, 12, 1.9) + circle(19, 12, 1.9),

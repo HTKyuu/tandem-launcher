@@ -9,6 +9,7 @@ pub mod processes;
 pub mod quiet;
 pub mod requests;
 pub mod sessions;
+pub mod sound;
 pub mod storage;
 pub mod web;
 

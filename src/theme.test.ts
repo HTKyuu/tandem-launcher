@@ -175,7 +175,7 @@ function blockOf(start: string): string {
 }
 
 test("nothing moves on keyboard actions", () => {
-  const rule = css.match(/:root\[data-keys\] :is\(([^)]*)\),\s*:root\[data-keys\] \.tabs::before \{ transition: none; \}/)!;
+  const rule = css.match(/:root\[data-keys\] :is\(([^)]*)\),\s*:root\[data-keys\] :is\(\.tabs, \.seg\)::before \{ transition: none; \}/)!;
   const still = rule[1].split(",").map((selector) => selector.trim());
   for (const moving of [".page", ".list", ".menu", ".pop", ".side", ".fold", ".ac", ".fd .i"]) {
     expect(still).toContain(moving);
@@ -185,7 +185,7 @@ test("nothing moves on keyboard actions", () => {
 test("reduced motion only fades", () => {
   const reduced = blockOf("@media (prefers-reduced-motion: reduce)");
   // Whatever moves or grows somewhere above is taken back here.
-  for (const moving of [".page", ".list, .menu", ".side", ".item", ".fold:not([data-open]) .ac", ".tabs::before", ".notice"]) {
+  for (const moving of [".page", ".list, .menu", ".side", ".item", ".fold:not([data-open]) .ac", ".tabs::before", ".seg::before", ".notice"]) {
     expect(reduced).toContain(moving);
   }
   const moves = [...reduced.matchAll(/(transform|translate|rotate|scale): ([^;]*);/g)];
