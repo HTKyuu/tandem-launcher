@@ -34,6 +34,9 @@ pub struct Automations {
     chosen: usize,
     /// The step that takes the next key that is pressed.
     listening: Option<usize>,
+    held: queue::Held,
+    /// The key that was just taken. While it is held, it comes again and again.
+    taken: Option<String>,
     drag: Option<queue::Drag>,
     preview: inside::Preview,
 }
@@ -42,7 +45,9 @@ impl Automations {
     pub fn new(c: Colors, window: &mut Window, cx: &mut Context<Root>) -> Automations {
         let name = cx.new(|cx| Field::new("Name", "Name", c, cx).low());
         cx.subscribe_in(&name, window, |root, _, event, window, cx| {
-            if *event != field::Event::Changed && root.automations.is_naming {
+            // An automation takes the focus for a moment. Then the typing goes on.
+            let is_away = *event == field::Event::Left && !window.is_window_active();
+            if *event != field::Event::Changed && root.automations.is_naming && !is_away {
                 root.end_naming(true, window, cx);
                 if *event == field::Event::Enter {
                     root.focus_on("automation-name", 0, window, cx);
@@ -58,6 +63,8 @@ impl Automations {
             is_naming: false,
             chosen: 0,
             listening: None,
+            held: queue::Held::default(),
+            taken: None,
             drag: None,
             preview: inside::Preview::default(),
         }
@@ -257,13 +264,22 @@ impl Root {
     /// Before anybody else hears it: while a step waits for its key, every key is
     /// for that.
     pub fn hear_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Root>) {
+        let pressed = &event.keystroke.key;
         let Some(at) = self.automations.listening else {
+            // Or it would press the button that has the focus.
+            if event.is_held && self.automations.taken.as_ref() == Some(pressed) {
+                cx.stop_propagation();
+            } else {
+                self.automations.taken = None;
+            }
             return;
         };
         cx.stop_propagation();
         if event.is_held {
             return;
         }
+        self.automations.held.spoil();
+        self.automations.taken = Some(pressed.clone());
         if event.keystroke.key == "escape" {
             self.automations.listening = None;
             cx.notify();
@@ -281,15 +297,10 @@ impl Root {
         let Some(at) = self.automations.listening else {
             return;
         };
-        let held = event.modifiers;
-        // The right Alt key of many keyboards is Ctrl and Alt.
-        if held.alt || held.platform {
-            return;
-        }
-        if held.shift {
-            self.set_key(at, Key::Shift, window, cx);
-        } else if held.control {
-            self.set_key(at, Key::Ctrl, window, cx);
+        let now = event.modifiers;
+        let is_other = now.alt || now.platform || now.function;
+        if let Some(key) = self.automations.held.now(now.shift, now.control, is_other) {
+            self.set_key(at, key, window, cx);
         }
     }
 

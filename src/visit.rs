@@ -20,7 +20,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
     MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_F1, VK_F13, VK_LBUTTON,
-    VK_LEFT, VK_MBUTTON, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_LEFT, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GW_HWNDPREV, GWL_EXSTYLE, GetAncestor, GetClientRect, GetCursorPos,
@@ -29,9 +30,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow, IsZoomed, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SET_WINDOW_POS_FLAGS,
     SHOW_WINDOW_CMD, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SW_HIDE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SendMessageTimeoutW, SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WM_NULL,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
+    SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    SetWindowPlacement, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WM_NULL,
     WPF_ASYNCWINDOWPLACEMENT, WS_EX_LAYERED, WindowFromPoint,
 };
 use windows::core::BOOL;
@@ -66,7 +67,9 @@ pub enum Press {
 
 /// There is only one mouse and one keyboard. Who changes a window of Roblox for a
 /// while has this too.
-pub fn hands() -> MutexGuard<'static, ()> {
+pub type Hands = MutexGuard<'static, ()>;
+
+pub fn hands() -> Hands {
     static HANDS: Mutex<()> = Mutex::new(());
     HANDS.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -75,12 +78,13 @@ pub fn hands() -> MutexGuard<'static, ()> {
 /// then the rest isn't either. Takes the focus for about a second and blocks as long.
 pub fn visit(client: &Client, presses: &[Press], drawing: &Mutex<Drawing>) -> bool {
     let _hands = hands();
-    let Some(window) = client.front_window().filter(|&window| !hangs(window)) else {
+    let can_be_used = |window: &HWND| !hangs(*window) && is_through(*window);
+    let Some(window) = client.front_window().filter(can_be_used) else {
         return false;
     };
-    // Nobody wants to lose what they are just dragging. But who holds a button all
-    // the time is not waited for.
-    wait(|| !holds_a_button());
+    // Nobody wants to lose what they are just dragging or typing. But who holds
+    // something all the time is not waited for.
+    wait(|| !holds_a_button() && !holds_a_modifier());
     let clicks = presses.iter().any(|press| matches!(press, Press::Click(_)));
     let front = unsafe { GetForegroundWindow() };
     let mouse = mouse_at();
@@ -95,17 +99,26 @@ pub fn visit(client: &Client, presses: &[Press], drawing: &Mutex<Drawing>) -> bo
             Press::Click(spot) => click(window, *spot),
         });
     }
+    // If the person went to another window meanwhile, they stay there.
+    let now = unsafe { GetForegroundWindow() };
+    let is_ours = now == window || now.is_invalid();
+    let is_untouched = presses.iter().rev().any(|press| {
+        let Press::Click(spot) = press else {
+            return false;
+        };
+        point_of(window, *spot).is_some_and(is_mouse_at)
+    });
     let give_back = || {
-        if let Some(mouse) = mouse.filter(|_| clicks) {
+        if let Some(mouse) = mouse.filter(|_| clicks && (is_ours || is_untouched)) {
             let _ = unsafe { SetCursorPos(mouse.x, mouse.y) };
         }
-        if front != window && unsafe { IsWindow(Some(front)) }.as_bool() {
+        if is_ours && front != window && unsafe { IsWindow(Some(front)) }.as_bool() {
             bring_to_front(front);
         }
     };
     // One that nobody sees can go afterwards. One that is seen would lie above the
-    // front one for a moment otherwise.
-    if raised.is_clear {
+    // front one for a moment otherwise, and one that gets maximized comes to the front.
+    if raised.is_clear && !raised.was_maximized() {
         give_back();
         raised.down(client, drawing);
     } else {
@@ -121,15 +134,21 @@ pub struct Posed {
     /// An `HWND`, which couldn't go to another thread.
     window: isize,
     was: WINDOWPLACEMENT,
+    /// Where it was if it wasn't maximized. See `put_area`.
+    area: RECT,
+    /// Where it is since it got the size.
+    fitted: Option<RECT>,
 }
 
 impl Posed {
     /// Changes nothing yet.
-    pub fn new(window: HWND) -> Option<Posed> {
-        let _hands = hands();
-        let was = placement_of(window)?;
-        let window = window.0 as isize;
-        Some(Posed { window, was })
+    pub fn new(window: HWND, _: &Hands) -> Option<Posed> {
+        Some(Posed {
+            window: window.0 as isize,
+            was: placement_of(window)?,
+            area: sizes(window)?.0,
+            fitted: None,
+        })
     }
 
     pub fn window(&self) -> HWND {
@@ -137,34 +156,64 @@ impl Posed {
     }
 
     /// Gives it the size if it has another one. False if that isn't possible now.
-    pub fn hold(&self) -> bool {
-        let _hands = hands();
+    pub fn hold(&mut self, hands: &Hands) -> bool {
         let window = self.window();
-        let size = (i32::from(INSIDE.0), i32::from(INSIDE.1));
         if !is_open(window) || hangs(window) {
             return false;
         }
+        let Some((now, _)) = sizes(window) else {
+            return false;
+        };
+        if let Some(fitted) = self.fitted {
+            if size_of_area(fitted) == size_of_area(now) {
+                return true;
+            }
+            // The person gave it another size. That is its own one from now on.
+            if let Some(new) = Posed::new(window, hands) {
+                *self = new;
+            }
+        }
+        let size = (i32::from(INSIDE.0), i32::from(INSIDE.1));
         // Not while the person may be dragging it.
-        sizes(window).is_some_and(|(_, inside)| inside == size)
-            || !holds_a_button() && come_up(window, true) && fit(window, size)
+        let is_fitted = !holds_a_button() && come_up(window, true) && fit(window, size);
+        self.fitted = sizes(window).map(|(now, _)| now).filter(|_| is_fitted);
+        is_fitted
     }
 
     /// Gives it its size back, whether it is still shown or not.
-    pub fn release(self) {
-        let _hands = hands();
+    pub fn release(self, _: &Hands) {
         let window = self.window();
-        let was_maximized = self.was.showCmd == SW_SHOWMAXIMIZED.0 as u32;
-        let how = if !is_visible(window) {
-            SW_HIDE
-        } else if !is_open(window) {
-            SW_SHOWMINNOACTIVE
-        } else if was_maximized {
-            SW_SHOWMAXIMIZED
-        } else {
-            SW_SHOWNOACTIVATE
+        let Some(fitted) = self.fitted else {
+            return;
         };
-        put_placement(window, self.was, how);
+        if !is_visible(window) {
+            put_placement(window, self.was, SW_HIDE);
+        } else if !is_open(window) {
+            put_placement(window, self.was, SW_SHOWMINNOACTIVE);
+        } else if is_maximized(&self.was) {
+            let front = unsafe { GetForegroundWindow() };
+            put_placement(window, self.was, SW_SHOWMAXIMIZED);
+            // That may bring it to the front.
+            if is_through(window) && front != window && is_front(window) {
+                bring_to_front(front);
+            }
+        } else if let Some((now, _)) = sizes(window)
+            && size_of_area(now) == size_of_area(fitted)
+        {
+            // Where the person moved it, it stays.
+            let mut area = self.area;
+            if (now.left, now.top) != (fitted.left, fitted.top) {
+                area.right += now.left - area.left;
+                area.bottom += now.top - area.top;
+                (area.left, area.top) = (now.left, now.top);
+            }
+            put_area(window, area);
+        }
     }
+}
+
+fn size_of_area(area: RECT) -> (i32, i32) {
+    (area.right - area.left, area.bottom - area.top)
 }
 
 /// A window that is up for a moment, and how it was before.
@@ -179,6 +228,7 @@ struct Raised {
     was_minimized: bool,
     style: isize,
     placement: Option<WINDOWPLACEMENT>,
+    area: Option<RECT>,
     /// The next one above it.
     above: Option<HWND>,
 }
@@ -199,6 +249,7 @@ impl Raised {
                 was_minimized: IsIconic(window).as_bool(),
                 style: GetWindowLongPtrW(window, GWL_EXSTYLE),
                 placement: placement_of(window),
+                area: sizes(window).map(|(area, _)| area),
                 above: GetWindow(window, GW_HWNDPREV).ok(),
             }
         };
@@ -220,6 +271,10 @@ impl Raised {
         raised
     }
 
+    fn was_maximized(&self) -> bool {
+        !self.was_hidden && !self.was_minimized && self.placement.as_ref().is_some_and(is_maximized)
+    }
+
     /// Below all others, where it still gets the keys. The mouse needs it above.
     fn keep_back(&self) {
         if self.is_clear && !self.is_fitted {
@@ -239,11 +294,13 @@ impl Raised {
             wait(|| unsafe { IsIconic(window) }.as_bool());
         } else {
             if self.is_fitted {
-                let was = self.placement.map(|placement| placement.showCmd as i32);
-                self.put_place(match was == Some(SW_SHOWMAXIMIZED.0) {
-                    true => SW_SHOWMAXIMIZED,
-                    false => SW_SHOWNOACTIVATE,
-                });
+                if self.was_maximized() {
+                    self.put_place(SW_SHOWMAXIMIZED);
+                    // Or it would come to the front after everything else.
+                    is_through(window);
+                } else if let Some(area) = self.area {
+                    put_area(window, area);
+                }
             }
             if self.above.is_some() {
                 place(window, self.above, SWP_NOMOVE | SWP_NOSIZE);
@@ -266,6 +323,18 @@ fn put_placement(window: HWND, mut placement: WINDOWPLACEMENT, how: SHOW_WINDOW_
     placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
     placement.showCmd = how.0 as u32;
     let _ = unsafe { SetWindowPlacement(window, &placement) };
+}
+
+fn is_maximized(placement: &WINDOWPLACEMENT) -> bool {
+    placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
+}
+
+/// For a window that is open. The placement of one that is snapped to a side of the
+/// screen only knows where it was before that.
+fn put_area(window: HWND, area: RECT) {
+    let (width, height) = size_of_area(area);
+    let how = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    let _ = unsafe { SetWindowPos(window, None, area.left, area.top, width, height, how) };
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -292,14 +361,33 @@ fn hangs(window: HWND) -> bool {
     unsafe { IsHungAppWindow(window) }.as_bool()
 }
 
+fn is_any_down(keys: &[VIRTUAL_KEY]) -> bool {
+    let is_down = |key: &VIRTUAL_KEY| unsafe { GetAsyncKeyState(key.0.into()) } < 0;
+    keys.iter().any(is_down)
+}
+
 fn holds_a_button() -> bool {
-    let is_down = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(key.0.into()) } < 0;
-    is_down(VK_LBUTTON) || is_down(VK_RBUTTON) || is_down(VK_MBUTTON)
+    is_any_down(&[VK_LBUTTON, VK_RBUTTON, VK_MBUTTON])
+}
+
+fn holds_a_modifier() -> bool {
+    is_any_down(&[VK_SHIFT, VK_CONTROL]) || leads_out()
+}
+
+/// Whether the person holds a key that makes another one mean something to Windows,
+/// like Alt and F4.
+fn leads_out() -> bool {
+    is_any_down(&[VK_MENU, VK_LWIN, VK_RWIN])
 }
 
 fn mouse_at() -> Option<POINT> {
     let mut mouse = POINT::default();
     unsafe { GetCursorPos(&mut mouse) }.is_ok().then_some(mouse)
+}
+
+fn is_mouse_at(point: POINT) -> bool {
+    let is_near = |at: POINT| (at.x - point.x).abs() <= 1 && (at.y - point.y).abs() <= 1;
+    mouse_at().is_some_and(is_near)
 }
 
 fn placement_of(window: HWND) -> Option<WINDOWPLACEMENT> {
@@ -593,12 +681,13 @@ fn press_key(window: HWND, wanted: Key) -> bool {
 
 /// Not if another window is in front.
 fn hold(window: HWND, code: VIRTUAL_KEY, how_long: Duration) -> bool {
-    if !is_front(window) || hangs(window) || !key(code, false) {
+    wait(|| !leads_out());
+    if leads_out() || !is_front(window) || hangs(window) || !key(code, false) {
         return false;
     }
     sleep(how_long);
-    // In any case, or it would stay pressed.
-    let is_up = key(code, true);
+    // In any case, or it would stay pressed. Windows may refuse it for a moment.
+    let is_up = wait(|| key(code, true));
     sleep(BETWEEN);
     is_up
 }
@@ -681,8 +770,7 @@ fn click(window: HWND, spot: Spot) -> bool {
     let is_there = (0..5).any(|_| {
         move_to(point);
         sleep(FRAME);
-        let is_near = |at: POINT| (at.x - point.x).abs() <= 1 && (at.y - point.y).abs() <= 1;
-        mouse_at().is_some_and(is_near)
+        is_mouse_at(point)
     });
     if !is_there || !is_front(window) || !is_at(window, point) || hangs(window) {
         return false;
@@ -696,7 +784,7 @@ fn click(window: HWND, spot: Spot) -> bool {
         return false;
     }
     sleep(CLICKS);
-    let is_up = mouse(up, 0, 0);
+    let is_up = wait(|| mouse(up, 0, 0));
     sleep(BETWEEN);
     is_up
 }
@@ -831,6 +919,91 @@ mod tests {
         raised.down(&client, &drawing);
 
         soon(|| helper.main().maximized, true);
+    }
+
+    fn put(window: HWND, [left, top, width, height]: [i32; 4]) {
+        let right = left + width;
+        let bottom = top + height;
+        let area = RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        put_area(window, area);
+        soon(|| sizes(window).unwrap().0, area);
+    }
+
+    /// Not while whoever sits at this PC holds a mouse button.
+    fn hold_soon(posed: &mut Posed, hands: &Hands) {
+        let is_held = (0..200).any(|_| {
+            sleep(BETWEEN / 4);
+            posed.hold(hands)
+        });
+        assert!(is_held);
+    }
+
+    #[test]
+    fn a_posed_window_gets_back_what_the_person_gave_it() {
+        let helper = Helper::start("normal");
+        let window = helper.main_window();
+        soon(|| helper.main(), SHOWN);
+        let before = area(window);
+        let hands = hands();
+        let held = || {
+            let mut posed = Posed::new(window, &hands).unwrap();
+            hold_soon(&mut posed, &hands);
+            assert_eq!(inside(window), (800, 630));
+            posed
+        };
+
+        held().release(&hands);
+        soon(|| area(window), before);
+
+        // Moved meanwhile, it stays there.
+        let posed = held();
+        let (width, height) = size_of_area(area(window));
+        put(window, [40, 30, width, height]);
+        posed.release(&hands);
+        let moved = RECT {
+            left: 40,
+            top: 30,
+            right: 40 + before.right - before.left,
+            bottom: 30 + before.bottom - before.top,
+        };
+        soon(|| area(window), moved);
+
+        // Another size is its own one from then on.
+        let mut posed = held();
+        put(window, [10, 20, 500, 400]);
+        let own = area(window);
+        hold_soon(&mut posed, &hands);
+        assert_eq!(inside(window), (800, 630));
+        posed.release(&hands);
+        soon(|| area(window), own);
+    }
+
+    #[test]
+    fn a_window_that_is_only_visited_has_no_picture() {
+        let helper = Helper::start("normal");
+        let (client, window) = (helper.client(), helper.main_window());
+        let drawing = Mutex::default();
+        client.hide();
+        soon(|| helper.main(), HIDDEN);
+        let camera = crate::camera::Camera::default();
+        let round = camera.round();
+        let clients = [(7, helper.client())];
+        std::thread::scope(|scope| {
+            let hands = hands();
+            let raised = Raised::up(&client, window, true, &drawing);
+            assert!(client.shown_window().is_some());
+            let picture = scope.spawn(|| camera.picture(round, &clients));
+            sleep(SETTLED);
+            raised.down(&client, &drawing);
+            drop(hands);
+            assert!(picture.join().unwrap().is_none());
+        });
+        assert_eq!(helper.main(), HIDDEN);
     }
 
     #[test]

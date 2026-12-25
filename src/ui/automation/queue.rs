@@ -41,6 +41,48 @@ impl Drag {
     }
 }
 
+/// Shift or Ctrl count once they are let go, and only if nothing else was pressed with
+/// them. The right Alt key of many keyboards is Ctrl and Alt.
+#[derive(Default)]
+pub enum Held {
+    #[default]
+    Nothing,
+    One(Key),
+    /// Until all are let go.
+    More,
+}
+
+impl Held {
+    /// What is held now. The key if it was pressed alone.
+    pub fn now(&mut self, shift: bool, ctrl: bool, other: bool) -> Option<Key> {
+        let before = std::mem::take(self);
+        let one = match (shift, ctrl, other) {
+            (false, false, false) => {
+                return match before {
+                    Held::One(key) => Some(key),
+                    _ => None,
+                };
+            }
+            (true, false, false) => Some(Key::Shift),
+            (false, true, false) => Some(Key::Ctrl),
+            _ => None,
+        };
+        *self = match (before, one) {
+            (Held::Nothing, Some(key)) => Held::One(key),
+            (Held::One(before), Some(key)) if before == key => Held::One(key),
+            _ => Held::More,
+        };
+        None
+    }
+
+    /// Another key is pressed with it.
+    pub fn spoil(&mut self) {
+        if matches!(self, Held::One(_)) {
+            *self = Held::More;
+        }
+    }
+}
+
 /// How far a step makes room while another one is dragged.
 fn room(at: usize, from: usize, to: usize) -> f32 {
     if from < at && at <= to {
@@ -313,7 +355,7 @@ impl Root {
             .shadow(if is_chosen { c.rim_on() } else { c.rim() })
             .child(grip);
         let row = match *step {
-            Step::Key(key) => row.child(title).children(self.draw_key(at, key, c, cx)),
+            Step::Key(key) => row.child(title).child(self.draw_key(at, key, c, cx)),
             Step::Wait(seconds) => row.child(title).child(self.draw_wait(at, seconds, c, cx)),
             Step::Click(spot) => {
                 let text = match spot {
@@ -359,13 +401,7 @@ impl Root {
 
     /// Pressing it makes it wait for a key. The pair isn't on any keyboard, so it has
     /// a button of its own then.
-    fn draw_key(
-        &mut self,
-        at: usize,
-        key: Key,
-        c: &Colors,
-        cx: &mut Context<Root>,
-    ) -> Vec<gpui::AnyElement> {
+    fn draw_key(&mut self, at: usize, key: Key, c: &Colors, cx: &mut Context<Root>) -> Div {
         let is_listening = self.automations.listening == Some(at);
         let (hover, fg) = (c.hover, c.fg);
         let button = |id: &'static str, text: String, label: String| {
@@ -392,6 +428,7 @@ impl Root {
             .on_press(cx.listener(move |root, _, _, cx| {
                 let listening = &mut root.automations.listening;
                 *listening = (*listening != Some(at)).then_some(at);
+                root.automations.held = Held::default();
                 cx.notify();
             }));
         let pair = is_listening.then(|| {
@@ -402,11 +439,20 @@ impl Root {
                 .on_press(cx.listener(move |root, _, window, cx| {
                     root.set_key(at, Key::LeftThenRight, window, cx);
                 }))
-                .into_any_element()
         });
-        std::iter::once(value.into_any_element())
-            .chain(pair)
-            .collect()
+        div()
+            .flex()
+            .flex_none()
+            .gap(px(4.))
+            // What is typed after a click somewhere else is meant for that.
+            .when(is_listening, |buttons| {
+                buttons.on_mouse_down_out(cx.listener(|root, _, _, cx| {
+                    root.automations.listening = None;
+                    cx.notify();
+                }))
+            })
+            .child(value)
+            .children(pair)
     }
 
     fn draw_wait(&mut self, at: usize, seconds: u8, c: &Colors, cx: &mut Context<Root>) -> Div {
@@ -476,6 +522,30 @@ mod tests {
         for other in ["escape", "alt-f4", "delete", "f13"] {
             assert_eq!(key(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn shift_and_ctrl_count_when_they_are_let_go_alone() {
+        let last = |all: &[(bool, bool, bool)]| {
+            let mut held = Held::default();
+            let keys = all
+                .iter()
+                .map(|&(shift, ctrl, other)| held.now(shift, ctrl, other));
+            keys.last().flatten()
+        };
+        let nothing = (false, false, false);
+        let (shift, ctrl) = ((true, false, false), (false, true, false));
+        assert_eq!(last(&[shift, nothing]), Some(Key::Shift));
+        assert_eq!(last(&[ctrl, nothing]), Some(Key::Ctrl));
+        assert_eq!(last(&[ctrl]), None);
+        // The right Alt key, however it is let go.
+        let both = (false, true, true);
+        assert_eq!(last(&[ctrl, both, ctrl, nothing]), None);
+        assert_eq!(last(&[ctrl, (true, true, false), shift, nothing]), None);
+        let mut held = Held::default();
+        held.now(false, true, false);
+        held.spoil();
+        assert_eq!(held.now(false, false, false), None);
     }
 
     #[test]

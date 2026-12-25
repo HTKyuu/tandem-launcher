@@ -75,13 +75,18 @@ impl Root {
         }
     }
 
+    /// Not again while the person is in another window, maybe the one on the picture:
+    /// that would get the size for clicks over and over.
     pub fn ask_preview(&mut self, cx: &mut Context<Root>) {
-        if !self.automations.preview.is_on || self.automations.preview.is_asking {
+        let preview = &self.automations.preview;
+        let is_away = preview.is_known && !self.is_active;
+        if !preview.is_on || preview.is_asking || is_away {
             return;
         }
         let Some(automation) = self.opened() else {
             return;
         };
+        let id = automation.id;
         let accounts = self.store.accounts().iter().map(|one| one.user_id);
         let users = accounts
             .filter(|id| automation.users.contains(id))
@@ -92,9 +97,15 @@ impl Root {
             let picture = answer.await.ok().flatten();
             let _ = root.update(cx, |root, cx| {
                 root.automations.preview.is_asking = false;
-                if root.automations.preview.is_on {
+                if !root.automations.preview.is_on {
+                    return;
+                }
+                if root.automations.open == Some(id) {
                     root.automations.preview.is_known = true;
                     root.show_picture(picture, cx);
+                } else {
+                    // Another one was opened meanwhile.
+                    root.ask_preview(cx);
                 }
             });
         })
@@ -449,7 +460,12 @@ impl Root {
                         line.child(button.on_press(cx.listener(move |root, _, window, cx| {
                             let change = |one: &mut Automation| match is_all {
                                 true => one.users.clear(),
-                                false => one.users.clone_from(&free),
+                                // Those that are gray here stay too.
+                                false => {
+                                    let mut more = free.clone();
+                                    more.retain(|user_id| !one.users.contains(user_id));
+                                    one.users.extend(more);
+                                }
                             };
                             root.change_automation(id, change, window, cx);
                         })))

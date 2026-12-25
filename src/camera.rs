@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{Error, Interface, Result, factory};
 
 use crate::quiet::Client;
-use crate::visit::Posed;
+use crate::visit::{Hands, Posed, hands};
 
 /// The first picture comes much faster, unless nothing is drawn there.
 const WITHIN: Duration = Duration::from_secs(1);
@@ -64,6 +64,8 @@ impl Camera {
         if self.round() != round {
             return None;
         }
+        // While a hidden one is visited, it would look like a shown one.
+        let hands = hands();
         for (user_id, client) in clients {
             let (user_id, Some(window)) = (*user_id, client.shown_window()) else {
                 continue;
@@ -72,23 +74,25 @@ impl Camera {
                 .as_ref()
                 .is_none_or(|(id, posed)| *id != user_id || posed.window() != window)
             {
-                release(&mut posed);
-                *posed = Posed::new(window).map(|posed| (user_id, posed));
+                release(&mut posed, &hands);
+                *posed = Posed::new(window, &hands).map(|posed| (user_id, posed));
             }
-            let is_ready = posed.as_ref().is_some_and(|(_, posed)| posed.hold());
+            let is_ready = posed.as_mut().is_some_and(|(_, posed)| posed.hold(&hands));
+            drop(hands);
             return is_ready
                 .then(|| picture_of(window))
                 .flatten()
                 .map(|picture| (user_id, picture));
         }
-        release(&mut posed);
+        release(&mut posed, &hands);
         None
     }
 
     /// Gives the window the size back that it had. Blocks for a moment.
     pub fn end(&self) {
         self.ends.fetch_add(1, Ordering::SeqCst);
-        release(&mut self.posed());
+        let mut posed = self.posed();
+        release(&mut posed, &hands());
     }
 
     fn posed(&self) -> MutexGuard<'_, Option<(u64, Posed)>> {
@@ -96,9 +100,9 @@ impl Camera {
     }
 }
 
-fn release(posed: &mut Option<(u64, Posed)>) {
+fn release(posed: &mut Option<(u64, Posed)>, hands: &Hands) {
     if let Some((_, posed)) = posed.take() {
-        posed.release();
+        posed.release(hands);
     }
 }
 

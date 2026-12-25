@@ -103,6 +103,8 @@ pub struct Root {
     games: games::Games,
     friends: friends::Friends,
     automations: automation::Automations,
+    /// Whether the person is in this window.
+    is_active: bool,
     perf: perf::Perf,
     settings: settings::Page,
     accounts: accounts::Accounts,
@@ -147,6 +149,7 @@ impl Root {
         .detach();
         cx.observe_window_activation(window, |root, window, cx| {
             let is_active = window.is_window_active();
+            root.is_active = is_active;
             root.notices_active(is_active, cx);
             if !is_active {
                 root.cancel_drag(cx);
@@ -155,6 +158,7 @@ impl Root {
                 // Something in Windows may be different now.
                 root.behind = None;
                 root.backend.check_again();
+                root.ask_preview(cx);
             }
             cx.notify();
         })
@@ -190,6 +194,7 @@ impl Root {
             games: games::Games::new(c, window, cx),
             friends: friends::Friends::default(),
             automations: automation::Automations::new(c, window, cx),
+            is_active: window.is_window_active(),
             perf: perf::Perf::default(),
             settings: settings::Page::default(),
             accounts: accounts::Accounts::new(c, window, cx),

@@ -858,7 +858,8 @@ pub(crate) mod tests {
 
         client.bring_back();
         soon(|| helper.main(), SHOWN);
-        assert_eq!(height(), 81);
+        // It has it back a moment after it isn't minimized anymore.
+        soon(height, 81);
 
         // And on the taskbar.
         drawing.keep(&[helper.pid()]);

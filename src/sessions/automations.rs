@@ -115,8 +115,12 @@ impl Entry {
 
 impl Automations {
     fn set(&mut self, wanted: Vec<Automation>) {
-        self.wanted = wanted;
+        let before = std::mem::replace(&mut self.wanted, wanted);
         let wanted = &self.wanted;
+        let steps_of = |all: &[Automation], id| {
+            let one = all.iter().find(|one| one.id == id);
+            one.map(|one| one.steps.clone())
+        };
         let since = |id| wanted.iter().find(|one| one.id == id)?.on_since;
         // One that was switched off and on again begins anew.
         self.on.retain(|on| since(on.id) == Some(on.since));
@@ -137,6 +141,11 @@ impl Automations {
             let is_still_there = |user_id: &u64| owns(wanted, on.id, *user_id);
             on.failed.retain(is_still_there);
             on.turns.retain(|turn| is_still_there(&turn.user_id));
+            // Nobody wants the old steps anymore. The new ones come next time.
+            if !on.turns.is_empty() && steps_of(&before, on.id) != steps_of(wanted, on.id) {
+                on.turns.clear();
+                on.ended = Some((Instant::now(), now_ms()));
+            }
         }
     }
 
@@ -344,8 +353,9 @@ impl Automations {
             });
             let part = on.turns[at].parts.next();
             let (Some((run, handle)), Some(part)) = (entry, part) else {
-                // It isn't in a game now.
+                // It isn't in a game now, so whatever failed is over.
                 on.turns.remove(at);
+                on.failed.remove(&user_id);
                 on.ended = Some((now, now_ms()));
                 continue;
             };

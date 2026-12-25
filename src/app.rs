@@ -9,6 +9,7 @@ pub mod usage;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -29,6 +30,7 @@ use crate::requests::Requests;
 use crate::sessions::roblox::RobloxStarter;
 use crate::shell::{autostart, glass};
 use crate::storage::Store;
+use crate::visit;
 use crate::web::Web;
 use launcher::{Computer, Launcher};
 use snapshot::{SavedSettings, Snapshot};
@@ -409,6 +411,9 @@ impl Backend for App {
             // A Roblox that is just being opened counts as a request.
             tokio::join!(requests.finished(), launcher.close_all());
             launcher.put_back_hidden().await;
+            // A key that is just pressed for an automation is let go first.
+            let visited = tokio::task::spawn_blocking(|| drop(visit::hands()));
+            let _ = tokio::time::timeout(Duration::from_secs(5), visited).await;
             let _ = events.send(Event::End);
         });
         true

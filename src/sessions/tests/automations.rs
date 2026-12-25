@@ -90,6 +90,26 @@ async fn it_says_when_it_runs_next() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn other_steps_end_a_run_that_waits() {
+    let (sessions, fake) = watched(&[1], true).await;
+    let steps = [SPACE, Step::Wait(60), Step::Click(Some(SPOT))];
+    sessions.set_automations(vec![on(1, Every::Five, &steps, &[1])]);
+    sleep(10 * SECOND).await;
+    // Another name or time doesn't matter.
+    sessions.set_automations(vec![on(1, Every::One, &steps, &[1])]);
+    sleep(SECOND).await;
+    assert!(sessions.automations()[0].is_running);
+
+    sessions.set_automations(vec![on(1, Every::One, &steps[..1], &[1])]);
+    sleep(50 * SECOND).await;
+    assert!(!sessions.automations()[0].is_running);
+    assert_eq!(fake.visits(), [(1, 0)]);
+    sleep(20 * SECOND).await;
+    let presses = fake.state().visits[0].1.clone();
+    assert_eq!(presses, [Press::Key(Key::Space)]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn while_one_waits_the_others_go_on() {
     let (sessions, fake) = watched(&[1, 2, 3], true).await;
     let steps = [
@@ -156,6 +176,14 @@ async fn what_didnt_work_is_said_until_it_does() {
 
     fake.state().refuses.clear();
     sleep(MINUTE).await;
+    assert_eq!(failed(&sessions), [Vec::<u64>::new()]);
+
+    // Who isn't in a game anymore is skipped, and that isn't a failure.
+    fake.state().refuses.insert(1);
+    sleep(2 * MINUTE).await;
+    assert_eq!(failed(&sessions), [[1]]);
+    fake.say(1, LogEvent::Left).await;
+    sleep(2 * MINUTE).await;
     assert_eq!(failed(&sessions), [Vec::<u64>::new()]);
 }
 

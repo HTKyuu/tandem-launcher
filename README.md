@@ -36,7 +36,7 @@ Quitting closes every Roblox that the launcher started, and asks first if there 
 Good to know:
 
 - Roblox only listens to the window in front. So each account's window gets the focus for about a second, one account after another, and a click also takes the mouse for that long. Then you get both back. What you type in that moment can land in Roblox.
-- A hidden, minimized or covered window is see-through meanwhile, so you don't see it. One that you can see stays as it is.
+- A hidden, minimized or covered window is see-through meanwhile, so you don't see it. One that you can see stays visible, and for a click it gets its other size for a moment.
 - An account can only be in one automation that is on. In the others it is gray.
 - Accounts that aren't in a game are skipped.
 - *Didn't work* at an account means that Windows didn't let the launcher press something there, for example because the PC is locked. Whether the game did something with it can't be seen.
