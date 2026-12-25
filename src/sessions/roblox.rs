@@ -30,6 +30,7 @@ use crate::quiet;
 use crate::requests::{Requests, UnderWay};
 use crate::sound::Sound;
 use crate::storage::{Store, with_retries};
+use crate::visit::{self, Press};
 use crate::web::{Web, WebError};
 
 const LOOK_EVERY: Duration = Duration::from_millis(500);
@@ -112,6 +113,8 @@ pub trait System: Send + Sync {
     fn clients(&self) -> impl Future<Output = Option<Vec<u32>>> + Send;
     fn installer_runs(&self) -> impl Future<Output = Option<bool>> + Send;
     fn act(&self, pid: u32, action: Action) -> impl Future<Output = ()> + Send;
+    /// See `Starter::visit`.
+    fn visit(&self, pid: u32, presses: Vec<Press>) -> impl Future<Output = bool> + Send;
     /// Those of the clients that have a visible window.
     fn visible(&self, pids: Vec<u32>) -> impl Future<Output = Vec<u32>> + Send;
     /// See `Starter::mute_only`.
@@ -223,6 +226,15 @@ impl System for Windows {
             }
         };
         let _ = spawn_blocking(act).await;
+    }
+
+    async fn visit(&self, pid: u32, presses: Vec<Press>) -> bool {
+        let drawing = self.drawing.clone();
+        let visit = move || {
+            let client = quiet::Client::open(pid);
+            client.is_some_and(|client| visit::visit(&client, &presses, &drawing))
+        };
+        spawn_blocking(visit).await.unwrap_or(false)
     }
 
     async fn visible(&self, pids: Vec<u32>) -> Vec<u32> {
@@ -553,6 +565,14 @@ impl<W: System + 'static> Starter for RobloxStarter<W> {
         }
         for (_, pid) in self.inner.pids(&[handle]) {
             self.inner.system.act(pid, action).await;
+        }
+    }
+
+    async fn visit(&self, handle: u64, presses: Vec<Press>) -> bool {
+        match self.inner.pids(&[handle])[..] {
+            [(_, pid)] => self.inner.system.visit(pid, presses).await,
+            // An update just replaces it.
+            _ => false,
         }
     }
 
@@ -1356,6 +1376,10 @@ mod tests {
 
         async fn act(&self, pid: u32, action: Action) {
             self.world().acts.push((pid, action));
+        }
+
+        async fn visit(&self, _: u32, _: Vec<Press>) -> bool {
+            true
         }
 
         /// All of them.
@@ -2690,6 +2714,10 @@ mod tests {
         }
 
         async fn act(&self, _: u32, _: Action) {}
+
+        async fn visit(&self, _: u32, _: Vec<Press>) -> bool {
+            false
+        }
 
         async fn visible(&self, _: Vec<u32>) -> Vec<u32> {
             Vec::new()

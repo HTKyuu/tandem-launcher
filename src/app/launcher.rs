@@ -116,6 +116,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
                 windows_transparency: this.computer.windows_transparency(),
                 lock: *this.computer.lock().borrow(),
                 running,
+                automations: this.sessions.automations(),
             }
         });
         made.await.ok()
@@ -380,6 +381,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         }
         self.friends.leave(user_id);
         self.save(move |store| store.forget(user_id)).await;
+        apply(&self.sessions, &self.on_store(Store::saved).await.settings);
     }
 
     /// False if the game wasn't saved. The notice says why.
@@ -496,6 +498,11 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
     /// Hides and shows the windows. Never ends.
     pub fn watch_windows(&self) -> impl Future<Output = ()> + Send + 'static {
         self.sessions.watch_windows()
+    }
+
+    /// Sees to the automations. Never ends.
+    pub fn watch_automations(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.sessions.watch_automations()
     }
 
     /// Starts the accounts. Returns once they are listed as running; the rest
@@ -739,6 +746,7 @@ fn would_change(store: &Store, f: impl Fn(&mut Saved)) -> bool {
 /// What of the settings also counts for the accounts that run.
 fn apply<S: Starter + 'static>(sessions: &Sessions<S>, settings: &Settings) {
     sessions.set_rejoin(settings.rejoin);
+    sessions.set_automations(settings.automations.clone());
     let ram_limit = settings.ram_limit.map(|mb| u64::from(mb) * 1024 * 1024);
     sessions.set_ram_limit(ram_limit);
 }
@@ -758,6 +766,7 @@ mod tests {
 
     use crate::log_reader::LogEvent;
     use crate::sessions::{Action, Phase, Route, Started};
+    use crate::visit::Press;
 
     const COOKIE: &str = "_|WARNING:-DO-NOT-SHARE-THIS.--fake-test-cookie-1234567890";
     const WHO: &str = "/v1/users/authenticated";
@@ -841,6 +850,10 @@ mod tests {
 
         async fn keep_drawing(&self) -> bool {
             false
+        }
+
+        async fn visit(&self, _: u64, _: Vec<Press>) -> bool {
+            true
         }
 
         /// Each has a window until it is hidden.

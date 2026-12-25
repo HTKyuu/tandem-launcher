@@ -197,6 +197,7 @@ mod tests {
             windows_transparency: true,
             lock: LockState::Held,
             running: Vec::new(),
+            automations: Vec::new(),
         }
     }
 

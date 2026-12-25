@@ -231,6 +231,7 @@ impl Fake {
                 LockState::Held
             },
             running: Vec::new(),
+            automations: Vec::new(),
         };
         if query.has("long")
             && let Some(first) = state.games.first_mut()

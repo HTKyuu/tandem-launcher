@@ -1,5 +1,6 @@
 //! Starts accounts together and keeps the list of what is running.
 
+pub mod automations;
 mod heard;
 mod rejoin;
 pub mod roblox;
@@ -15,6 +16,8 @@ use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 use crate::link::Target;
 use crate::log_reader::LogEvent;
+use crate::visit::Press;
+use automations::Automations;
 use heard::Heard;
 use rejoin::{Again, Tries};
 
@@ -170,6 +173,11 @@ pub trait Starter: Send + Sync {
     /// Does nothing while an update replaces the client.
     fn act(&self, handle: u64, action: Action) -> impl Future<Output = ()> + Send;
 
+    /// Brings the client's window up for a moment and presses all of it there.
+    /// Afterwards it is as before, but a hidden one has no RAM limit anymore. False
+    /// if something couldn't be pressed. Only for one client at a time.
+    fn visit(&self, handle: u64, presses: Vec<Press>) -> impl Future<Output = bool> + Send;
+
     /// Those of the clients that have a visible window. Can still name one for a
     /// moment after `Hide`, and as long as it hangs.
     fn visible(&self, handles: &[u64]) -> impl Future<Output = Vec<u64>> + Send;
@@ -198,6 +206,9 @@ struct Inner<S> {
     /// In the order in which they were accepted, which is also the order in
     /// which they start.
     entries: Mutex<Vec<Entry>>,
+    /// Held while a client is told to hide, show or need less.
+    acting: tokio::sync::Mutex<()>,
+    automations: Mutex<Automations>,
     /// Held while the clients are muted.
     muting: tokio::sync::Mutex<()>,
     /// Counts the changes of `entries`.
@@ -234,6 +245,8 @@ struct Entry {
     /// How long others wait for its game id.
     wait_until: Instant,
     window: Window,
+    /// An automation has its window right now. Everybody else leaves it alone.
+    visited: bool,
     /// When it was hidden or an automation pressed something in it the last time.
     /// Nobody has touched it since.
     touched_at: Instant,
@@ -334,7 +347,8 @@ impl Entry {
     /// from the first window. With `self.window.joined_at.is_some()` it would be
     /// once it is in the game.
     fn may_hide(&self) -> bool {
-        self.running.hidden && self.handle.is_some() && !self.closing && !self.updating
+        let is_there = self.handle.is_some() && !self.closing && !self.updating;
+        self.running.hidden && is_there && !self.visited
     }
 
     /// What it may have in RAM, if hidden ones may have `limit`. A game that loads
@@ -443,6 +457,8 @@ impl<S: Starter + 'static> Sessions<S> {
                 ram_limit: AtomicU64::new(0),
                 one_group: tokio::sync::Mutex::default(),
                 muting: tokio::sync::Mutex::default(),
+                acting: tokio::sync::Mutex::default(),
+                automations: Mutex::default(),
             }),
         }
     }
@@ -699,6 +715,7 @@ impl<S> Inner<S> {
                     sent_to: None,
                     wait_until: Instant::now(),
                     window: Window::default(),
+                    visited: false,
                     touched_at: Instant::now(),
                     again: None,
                     tries: Tries::default(),
@@ -739,7 +756,8 @@ impl<S> Inner<S> {
         };
         // First, because the person waits for it. Also one that is being closed,
         // in case the app quits before it is.
-        let mut opened = entries.iter().filter_map(|e| Some((e, e.handle?)));
+        let free = entries.iter().filter(|entry| !entry.visited);
+        let mut opened = free.filter_map(|e| Some((e, e.handle?)));
         if let Some((entry, handle)) =
             opened.find(|(entry, _)| entry.window.hidden && !entry.running.hidden)
         {
@@ -906,13 +924,16 @@ impl<S: Starter + 'static> Inner<S> {
         let mut looked_at = None;
         loop {
             changes.mark_unchanged();
-            match self.next_step(looked_at) {
+            let acting = self.acting.lock().await;
+            let step = self.next_step(looked_at);
+            match step {
                 Step::Act {
                     run,
                     handle,
                     action,
                 } => {
                     self.starter.act(handle, action).await;
+                    drop(acting);
                     if matches!(action, Action::Show | Action::PutBack) {
                         self.update(run, |entry| {
                             entry.window.hidden = false;
@@ -921,14 +942,17 @@ impl<S: Starter + 'static> Inner<S> {
                     }
                 }
                 Step::Look(handles) => {
+                    drop(acting);
                     let visible = self.starter.visible(&handles).await;
                     self.looked(&handles, &visible);
                     looked_at = Some(Instant::now());
                 }
                 Step::Wait(Some(until)) => {
+                    drop(acting);
                     let _ = timeout_at(until, changes.changed()).await;
                 }
                 Step::Wait(None) => {
+                    drop(acting);
                     let _ = changes.changed().await;
                 }
             }
@@ -1125,6 +1149,7 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    mod automations;
     mod rejoin;
 
     use super::*;
@@ -1196,6 +1221,11 @@ mod tests {
         act_takes: Duration,
         /// What the clients were told, and after how many milliseconds.
         acts: Vec<(u64, Action, u128)>,
+        /// What was pressed in which client, and after how many milliseconds.
+        visits: Vec<(u64, Vec<Press>, u128)>,
+        visiting: bool,
+        /// The accounts in whose window nothing can be pressed.
+        refuses: HashSet<u64>,
         /// The clients that were looked at, and after how many milliseconds.
         looks: Vec<(Vec<u64>, u128)>,
         shows_leftovers: usize,
@@ -1370,6 +1400,25 @@ mod tests {
             }
         }
 
+        /// Takes a second.
+        async fn visit(&self, handle: u64, presses: Vec<Press>) -> bool {
+            let was_visible = {
+                let mut state = self.state();
+                assert!(!state.visiting, "two visits at once");
+                state.visiting = true;
+                let at = state.began.elapsed().as_millis();
+                state.visits.push((handle, presses, at));
+                !state.visible.insert(handle)
+            };
+            sleep(SECOND).await;
+            let mut state = self.state();
+            state.visiting = false;
+            if !was_visible {
+                state.visible.remove(&handle);
+            }
+            !state.refuses.contains(&(handle - 100))
+        }
+
         async fn visible(&self, handles: &[u64]) -> Vec<u64> {
             let mut state = self.state();
             let at = state.began.elapsed().as_millis();
@@ -1416,6 +1465,9 @@ mod tests {
             stuck: HashSet::new(),
             act_takes: Duration::ZERO,
             acts: Vec::new(),
+            visits: Vec::new(),
+            visiting: false,
+            refuses: HashSet::new(),
             looks: Vec::new(),
             shows_leftovers: 0,
             drawings: 0,

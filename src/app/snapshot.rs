@@ -8,6 +8,7 @@ use crate::lock::LockState;
 use crate::log_reader::{LONGEST_REASON, shortened};
 use crate::log_view::Hide;
 use crate::model::{Account, Game, Saved, Settings};
+use crate::sessions::automations::Progress;
 use crate::sessions::{Phase, Running};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -21,6 +22,8 @@ pub struct Snapshot {
     pub windows_transparency: bool,
     pub lock: LockState,
     pub running: Vec<RunningAccount>,
+    /// Those that are on.
+    pub automations: Vec<Progress>,
 }
 
 /// What `save_settings` returns.
