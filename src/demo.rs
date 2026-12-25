@@ -55,6 +55,7 @@ use tokio::time::sleep;
 use crate::app::snapshot::{RunningAccount, SavedSettings, Snapshot};
 use crate::app::usage::{Details, Load, Usage, WindowSize};
 use crate::app::{Answer, Backend, Event};
+use crate::camera::Picture;
 use crate::friends::{Friending, Progress as Befriended};
 use crate::link::parse_place;
 use crate::lock::LockState;
@@ -807,6 +808,12 @@ impl Backend for Demo {
     fn logs(&self, _: u64, from: Option<Progress>, everything: bool) -> Answer<Option<LogPart>> {
         self.answer(|fake| async move { Some(logs(from, everything, fake.began)) })
     }
+
+    fn preview(&self, _: Vec<u64>) -> Answer<Option<(u64, Picture)>> {
+        self.answer(|_| async { None })
+    }
+
+    fn end_preview(&self) {}
 
     fn picture(&self, _: String) -> Answer<Option<Vec<u8>>> {
         self.answer(|_| async { None })

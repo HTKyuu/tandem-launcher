@@ -1,4 +1,5 @@
 pub mod app;
+pub mod camera;
 #[cfg(feature = "demo")]
 pub mod demo;
 pub mod drawing;

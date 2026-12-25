@@ -126,6 +126,11 @@ impl Client {
         self.windows().first().copied()
     }
 
+    /// Its window if a person can have it on the screen now.
+    pub(crate) fn shown_window(&self) -> Option<HWND> {
+        self.front_window().filter(|&window| visit::is_open(window))
+    }
+
     /// The windows that are visible or that `hide` hid.
     fn windows(&self) -> Vec<HWND> {
         windows_to_hide(&[self.0.pid])
@@ -316,18 +321,19 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
     use std::{env, fs, thread};
 
-    use windows::Win32::Foundation::{LRESULT, POINT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, LRESULT, POINT, WPARAM};
+    use windows::Win32::Graphics::Gdi::CreateSolidBrush;
     use windows::Win32::System::Memory::GetProcessWorkingSetSizeEx;
     use windows::Win32::System::Threading::{
         GetCurrentThreadId, GetPriorityClass, GetProcessInformation,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA,
-        GWLP_WNDPROC, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowTextW,
-        HCBT_ACTIVATE, HWND_TOPMOST, IsZoomed, MINMAXINFO, MSG, SW_MAXIMIZE, SW_SHOWNA,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetWindowLongPtrW, SetWindowPos,
-        SetWindowsHookExW, ShowWindow, WH_CBT, WM_APP, WM_GETMINMAXINFO, WM_KEYDOWN,
-        WM_LBUTTONDOWN, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+        CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GCLP_HBRBACKGROUND,
+        GWLP_USERDATA, GWLP_WNDPROC, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
+        GetWindowTextW, HCBT_ACTIVATE, HWND_TOPMOST, IsZoomed, MINMAXINFO, MSG, SW_MAXIMIZE,
+        SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetClassLongPtrW,
+        SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, WH_CBT, WM_APP,
+        WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
     };
     use windows::core::{PCWSTR, w};
 
@@ -568,6 +574,10 @@ pub(crate) mod tests {
         let main = create_window(w!("Tandem test"));
         create_window(w!("Tandem test helper window"));
         create_window(w!(""));
+        if mode == "colored" {
+            let color = unsafe { CreateSolidBrush(COLORREF(0x001e_14c8)) };
+            unsafe { SetClassLongPtrW(main, GCLP_HBRBACKGROUND, color.0 as isize) };
+        }
         let shown = match mode.as_str() {
             "maximized" => SW_MAXIMIZE,
             "windowless" => SW_HIDE,

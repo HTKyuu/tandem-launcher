@@ -115,6 +115,58 @@ pub fn visit(client: &Client, presses: &[Press], drawing: &Mutex<Drawing>) -> bo
     worked
 }
 
+/// A window that is shown and has the size for clicks for a while, so that a spot can
+/// be picked on a picture of it.
+pub struct Posed {
+    /// An `HWND`, which couldn't go to another thread.
+    window: isize,
+    was: WINDOWPLACEMENT,
+}
+
+impl Posed {
+    /// Changes nothing yet.
+    pub fn new(window: HWND) -> Option<Posed> {
+        let _hands = hands();
+        let was = placement_of(window)?;
+        let window = window.0 as isize;
+        Some(Posed { window, was })
+    }
+
+    pub fn window(&self) -> HWND {
+        HWND(self.window as *mut _)
+    }
+
+    /// Gives it the size if it has another one. False if that isn't possible now.
+    pub fn hold(&self) -> bool {
+        let _hands = hands();
+        let window = self.window();
+        let size = (i32::from(INSIDE.0), i32::from(INSIDE.1));
+        if !is_open(window) || hangs(window) {
+            return false;
+        }
+        // Not while the person may be dragging it.
+        sizes(window).is_some_and(|(_, inside)| inside == size)
+            || !holds_a_button() && come_up(window, true) && fit(window, size)
+    }
+
+    /// Gives it its size back, whether it is still shown or not.
+    pub fn release(self) {
+        let _hands = hands();
+        let window = self.window();
+        let was_maximized = self.was.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+        let how = if !is_visible(window) {
+            SW_HIDE
+        } else if !is_open(window) {
+            SW_SHOWMINNOACTIVE
+        } else if was_maximized {
+            SW_SHOWMAXIMIZED
+        } else {
+            SW_SHOWNOACTIVATE
+        };
+        put_placement(window, self.was, how);
+    }
+}
+
 /// A window that is up for a moment, and how it was before.
 struct Raised {
     window: HWND,
@@ -159,7 +211,12 @@ impl Raised {
             let left = if clicks { ALMOST_NOTHING } else { NOTHING };
             clear(window, left);
         }
-        raised.is_up = come_up(window, clicks) && (!clicks || fit(window, other_size(window)));
+        let size = if raised.was_hidden || raised.was_minimized {
+            other_size(window)
+        } else {
+            (INSIDE.0.into(), INSIDE.1.into())
+        };
+        raised.is_up = come_up(window, clicks) && (!clicks || fit(window, size));
         raised
     }
 
@@ -199,12 +256,16 @@ impl Raised {
     }
 
     fn put_place(&self, how: SHOW_WINDOW_CMD) {
-        if let Some(mut placement) = self.placement {
-            placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
-            placement.showCmd = how.0 as u32;
-            let _ = unsafe { SetWindowPlacement(self.window, &placement) };
+        if let Some(placement) = self.placement {
+            put_placement(self.window, placement, how);
         }
     }
+}
+
+fn put_placement(window: HWND, mut placement: WINDOWPLACEMENT, how: SHOW_WINDOW_CMD) {
+    placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
+    placement.showCmd = how.0 as u32;
+    let _ = unsafe { SetWindowPlacement(window, &placement) };
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

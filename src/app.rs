@@ -17,6 +17,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 
+use crate::camera::{Camera, Picture};
 use crate::friends::Friending;
 use crate::lock::{Lock, LockState};
 use crate::log_view::{LogPart, Progress};
@@ -91,6 +92,11 @@ pub trait Backend: Send + Sync + 'static {
         from: Option<Progress>,
         everything: bool,
     ) -> Answer<Option<LogPart>>;
+    /// What is in the window of the first of these accounts that has a shown one, and
+    /// whose it is. The window gets the size for clicks until `end_preview`.
+    fn preview(&self, user_ids: Vec<u64>) -> Answer<Option<(u64, Picture)>>;
+    /// The window gets its own size back.
+    fn end_preview(&self);
     /// The file of a picture at Roblox.
     fn picture(&self, url: String) -> Answer<Option<Vec<u8>>>;
     /// Something in Windows may have changed. The state comes again.
@@ -113,6 +119,7 @@ pub struct App {
     /// The one the launcher uses. Knows the process ids.
     starter: RobloxStarter,
     meter: Arc<Meter>,
+    camera: Arc<Camera>,
     /// Quitting waits for them.
     requests: Requests,
     events: mpsc::UnboundedSender<Event>,
@@ -193,6 +200,7 @@ impl App {
             launcher,
             starter,
             meter,
+            camera: Arc::default(),
             requests,
             events,
         })
@@ -349,6 +357,25 @@ impl Backend for App {
         let path = self.starter.log(user_id);
         let launcher = self.launcher.clone();
         self.answer(async move { launcher.read_log(path?, from, everything).await })
+    }
+
+    fn preview(&self, user_ids: Vec<u64>) -> Answer<Option<(u64, Picture)>> {
+        let clients = self.clients();
+        let camera = self.camera.clone();
+        let round = camera.round();
+        self.answer_blocking(move || {
+            let client = |id: &u64| {
+                let &(id, pid) = clients.iter().find(|client| client.0 == *id)?;
+                Some((id, Client::open(pid)?))
+            };
+            let clients: Vec<_> = user_ids.iter().filter_map(client).collect();
+            camera.picture(round, &clients)
+        })
+    }
+
+    fn end_preview(&self) {
+        let camera = self.camera.clone();
+        self.runtime.spawn_blocking(move || camera.end());
     }
 
     fn picture(&self, url: String) -> Answer<Option<Vec<u8>>> {
