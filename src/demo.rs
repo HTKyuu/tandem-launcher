@@ -32,6 +32,8 @@
 //!   fixed          another order of the accounts can't be saved
 //!   late=…         milliseconds until an order is saved
 //!   notice=…       shows this notice
+//!   auto           there are some automations
+//!   unseen         no account has a shown window, so there is no preview
 //!   login          the login window stays open
 //!   size=900x580   size of the window
 //!   do=…           what a person does then, one after another: click:x,y
@@ -60,8 +62,10 @@ use crate::friends::{Friending, Progress as Befriended};
 use crate::link::parse_place;
 use crate::lock::LockState;
 use crate::log_view::{Kind, LogLine, LogPart, Progress};
+use crate::model::automation::{Automation, Every, INSIDE, Key, Spot, Step};
 use crate::model::{Account, Game, Settings, Style, Theme, Windows};
 use crate::sessions::Phase;
+use crate::sessions::automations;
 use crate::ui::{self, Root};
 use crate::window::options;
 
@@ -217,6 +221,10 @@ impl Fake {
             streamer_mode: query.has("streamer"),
             developer_mode: query.has("dev"),
             ram_limit: Some(150),
+            automations: match query.has("auto") {
+                true => some_automations(),
+                false => Vec::new(),
+            },
             ..Settings::default()
         };
         let mut state = Snapshot {
@@ -245,6 +253,7 @@ impl Fake {
             .collect();
         let scene = scene(&state, query.get("home").unwrap_or_default());
         state.running = started.into_iter().chain(scene).collect();
+        state.automations = progress(&state.settings.automations);
         Fake {
             query,
             began: Instant::now(),
@@ -266,6 +275,7 @@ impl Fake {
     fn change(&self, change: impl FnOnce(&mut Snapshot)) {
         let mut state = self.state();
         change(&mut state);
+        state.automations = progress(&state.settings.automations);
         state.revision += 1;
         drop(state);
         self.send();
@@ -409,6 +419,69 @@ fn scene(state: &Snapshot, name: &str) -> Vec<RunningAccount> {
             all
         }
         _ => Vec::new(),
+    }
+}
+
+fn some_automations() -> Vec<Automation> {
+    let one = |id: u64, name: &str, every, steps: &[Step], users: &[u64]| Automation {
+        id,
+        name: name.to_owned(),
+        on_since: (id != 3).then_some(id),
+        every,
+        steps: steps.to_vec(),
+        users: users.to_vec(),
+    };
+    let click = |x, y| Step::Click(Some(Spot { x, y }));
+    let coins = [
+        Step::Key(Key::LeftThenRight),
+        Step::Wait(2),
+        click(664, 559),
+    ];
+    let chest = [click(120, 300), Step::Wait(5), click(400, 315)];
+    vec![
+        one(1, "Claim coins", Every::Ten, &coins, &[1, 2, 3]),
+        one(
+            2,
+            "Stay active",
+            Every::Five,
+            &[Step::Key(Key::Space)],
+            &[5, 6],
+        ),
+        one(3, "Daily chest", Every::Ten, &chest, &[4, 7]),
+    ]
+}
+
+/// The first one didn't work for the third account.
+fn progress(automations: &[Automation]) -> Vec<automations::Progress> {
+    let on = automations.iter().filter(|one| one.on_since.is_some());
+    on.map(|one| automations::Progress {
+        id: one.id,
+        next_ms: Some(now_ms() + if one.id == 1 { 252_000 } else { 100_000 }),
+        is_running: false,
+        failed: match one.id {
+            1 => vec![3],
+            _ => Vec::new(),
+        },
+    })
+    .collect()
+}
+
+/// Sky, grass and a button.
+fn a_game() -> Picture {
+    let (width, height) = (u32::from(INSIDE.0), u32::from(INSIDE.1));
+    let pixel = |at: u32| {
+        let (x, y) = (at % width, at / width);
+        let is_button = (570..760).contains(&x) && (525..592).contains(&y);
+        match (is_button, y) {
+            (true, _) => [0xe9, 0xe5, 0xe1, 0xff],
+            (_, ..340) => [0x98, 0x8c, 0x80, 0xff],
+            _ => [0x5a, 0x64, 0x5a, 0xff],
+        }
+    };
+    Picture {
+        width,
+        height,
+        bgra: (0..width * height).flat_map(pixel).collect(),
     }
 }
 
@@ -809,8 +882,11 @@ impl Backend for Demo {
         self.answer(|fake| async move { Some(logs(from, everything, fake.began)) })
     }
 
-    fn preview(&self, _: Vec<u64>) -> Answer<Option<(u64, Picture)>> {
-        self.answer(|_| async { None })
+    fn preview(&self, user_ids: Vec<u64>) -> Answer<Option<(u64, Picture)>> {
+        self.answer(|fake| async move {
+            let first = *user_ids.first()?;
+            (!fake.query.has("unseen")).then(|| (first, a_game()))
+        })
     }
 
     fn end_preview(&self) {}

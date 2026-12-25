@@ -5,7 +5,6 @@ mod heard;
 mod rejoin;
 pub mod roblox;
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1153,7 +1152,7 @@ mod tests {
     mod rejoin;
 
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use tokio::task::JoinHandle;
     use tokio::time::sleep;

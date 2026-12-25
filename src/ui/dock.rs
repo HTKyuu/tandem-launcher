@@ -1241,6 +1241,9 @@ impl Root {
 
     /// Everything glides back. False if nothing was dragged.
     pub fn cancel_drag(&mut self, cx: &mut Context<Root>) -> bool {
+        if self.cancel_step_drag(cx) {
+            return true;
+        }
         let Some(drag) = self.dock.drag.take() else {
             return false;
         };

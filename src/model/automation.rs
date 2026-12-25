@@ -26,6 +26,14 @@ pub struct Automation {
     pub users: Vec<u64>,
 }
 
+impl Automation {
+    /// Whether there is something to press and somebody to press it for.
+    pub fn does_something(&self) -> bool {
+        let presses = |step: &Step| matches!(step, Step::Key(_) | Step::Click(Some(_)));
+        self.steps.iter().any(presses) && !self.users.is_empty()
+    }
+}
+
 /// In minutes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "f64", into = "u32")]

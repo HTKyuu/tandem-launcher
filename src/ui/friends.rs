@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use gpui::{Context, Div, Role, Window, div, prelude::*, px};
+use gpui::{Context, Div, Hsla, Role, Window, div, prelude::*, px};
 
 use super::dock::text_button;
 use super::draw::moved;
@@ -22,6 +22,19 @@ pub struct Friends {
     is_running: bool,
     /// Start was pressed and there is no answer yet.
     is_asking: bool,
+}
+
+/// How an account that can be selected looks.
+pub struct Tile {
+    pub kind: &'static str,
+    pub is_on: bool,
+    /// A line below its name.
+    pub below: Option<String>,
+    /// Something next to it, in its color.
+    pub beside: Option<(String, Hsla)>,
+    pub is_dim: bool,
+    /// It can't be pressed.
+    pub is_off: bool,
 }
 
 /// What to say about an account that is made friends with others.
@@ -218,24 +231,37 @@ impl Root {
             }
             cx.notify();
         };
-        self.draw_choice("friend", account, is_on, text, press, window, cx)
+        let tile = Tile {
+            kind: "friend",
+            is_on,
+            below: text,
+            beside: None,
+            is_dim: false,
+            is_off: needs_login && self.login_is_open,
+        };
+        self.draw_choice(account, tile, press, window, cx)
     }
 
-    /// An account that can be selected, with a line below its name.
-    #[allow(clippy::too_many_arguments)]
+    /// An account that can be selected.
     pub fn draw_choice(
         &mut self,
-        kind: &'static str,
         account: &Account,
-        is_on: bool,
-        text: Option<String>,
+        tile: Tile,
         on_press: impl Fn(&mut Root, &mut Window, &mut Context<Root>) + 'static,
         window: &mut Window,
         cx: &mut Context<Root>,
     ) -> Div {
         let c = self.look.page;
+        let Tile {
+            kind,
+            is_on,
+            below,
+            beside,
+            is_dim,
+            is_off,
+        } = tile;
         // Then pressing it opens the login.
-        let needs_login = account.needs_login && text.is_some();
+        let needs_login = account.needs_login && below.is_some();
         let ground = if is_on { c.picture_on } else { c.picture };
         let face = self.face(account, Shape::face(28., &c).on(ground), window, cx);
         let hover = c.hover;
@@ -243,7 +269,7 @@ impl Root {
         let button = press((kind, account.user_id), &c)
             .round(9.)
             .ring_inside()
-            .off(needs_login && self.login_is_open)
+            .off(is_off)
             .role(Role::Button)
             .aria_label(account.display_name.clone())
             .when(!needs_login, |button| button.aria_selected(is_on))
@@ -256,7 +282,10 @@ impl Root {
             .rounded(px(9.))
             .bg(if is_on { c.sel } else { c.soft })
             .shadow(if is_on { c.rim_on() } else { c.rim() })
-            .when(!is_on, |button| button.hover(move |style| style.bg(hover)))
+            .when(!is_on && !is_off, |button| {
+                button.hover(move |style| style.bg(hover))
+            })
+            .when(is_dim, |button| button.opacity(0.45))
             .on_press(cx.listener(move |root, _, window, cx| on_press(root, window, cx)))
             .child(moved(face).glow(None))
             .child(
@@ -269,13 +298,20 @@ impl Root {
                             .font_weight(MEDIUM)
                             .line_height(px(17.)),
                     )
-                    .children(text.map(|text| {
+                    .children(below.map(|text| {
                         digits(name(text))
                             .text_size(px(12.))
                             .line_height(px(15.))
                             .when(needs_login, |line| line.underline())
                     })),
-            );
+            )
+            .children(beside.map(|(text, color)| {
+                name(text)
+                    .max_w(px(90.))
+                    .pr(px(7.))
+                    .text_size(px(12.))
+                    .text_color(color)
+            }));
         div().min_w_0().child(button)
     }
 }

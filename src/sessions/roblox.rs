@@ -2659,7 +2659,9 @@ mod tests {
         let server = server(401).await;
         let logins = logins(dir.path(), &server);
         let log_in = async {
-            sleep(Duration::from_millis(50)).await;
+            while server.received_requests().await.unwrap().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
             let newer = Secret::new("newer");
             logins.store.set_session(USER, &newer).unwrap();
         };

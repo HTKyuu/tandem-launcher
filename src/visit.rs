@@ -9,7 +9,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -28,11 +28,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HWND_BOTTOM, IsHungAppWindow, IsIconic,
     IsWindow, IsZoomed, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SET_WINDOW_POS_FLAGS,
     SHOW_WINDOW_CMD, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
+    SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SW_HIDE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
     SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
-    SetWindowPlacement, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT,
-    WS_EX_LAYERED, WindowFromPoint,
+    SendMessageTimeoutW, SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WM_NULL,
+    WPF_ASYNCWINDOWPLACEMENT, WS_EX_LAYERED, WindowFromPoint,
 };
 use windows::core::BOOL;
 
@@ -398,12 +398,32 @@ fn come_up(window: HWND, normal: bool) -> bool {
             let _ = unsafe { ShowWindowAsync(window, SW_SHOWMINNOACTIVE) };
         }
         let _ = unsafe { ShowWindowAsync(window, SW_RESTORE) };
-        if !wait(|| is_open(window)) {
+        if !wait(|| is_open(window)) || !is_through(window) {
             return false;
         }
         wait_for(SETTLES, is_done);
     }
     is_done()
+}
+
+/// Waits until the window has done what it is just doing. One that comes up doesn't
+/// count as minimized anymore a moment before it has its place and size back. False
+/// if it hangs.
+fn is_through(window: HWND) -> bool {
+    let most = WITHIN.as_millis() as u32;
+    // A message that means nothing. It is only answered in between.
+    let answered = unsafe {
+        SendMessageTimeoutW(
+            window,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            most,
+            None,
+        )
+    };
+    answered.0 != 0
 }
 
 /// The window with its frame, and the width and height inside of it.
@@ -746,8 +766,10 @@ mod tests {
             locked(&drawing).keep(&[helper.pid()]);
             client.bring_back();
             soon(|| helper.main(), SHOWN);
+            // It has its place back a moment after it isn't minimized anymore.
+            let place = |area: RECT| (area.left, area.top, area.right);
+            soon(|| place(area(window)), (0, 0, before.right));
             let after = area(window);
-            assert_eq!((after.left, after.top, after.right), (0, 0, before.right));
             assert!((after.bottom - before.bottom).abs() <= 1);
         }
     }

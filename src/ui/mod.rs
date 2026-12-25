@@ -102,6 +102,7 @@ pub struct Root {
     dock: dock::Dock,
     games: games::Games,
     friends: friends::Friends,
+    automations: automation::Automations,
     perf: perf::Perf,
     settings: settings::Page,
     accounts: accounts::Accounts,
@@ -188,6 +189,7 @@ impl Root {
             dock: dock::Dock::new(c, window, cx),
             games: games::Games::new(c, window, cx),
             friends: friends::Friends::default(),
+            automations: automation::Automations::new(c, window, cx),
             perf: perf::Perf::default(),
             settings: settings::Page::default(),
             accounts: accounts::Accounts::new(c, window, cx),
@@ -223,6 +225,7 @@ impl Root {
         self.take_dock(cx);
         self.take_games(cx);
         self.take_friends();
+        self.take_automations();
         self.take_perf(cx);
         self.take_settings();
         self.take_accounts(window, cx);
@@ -270,6 +273,7 @@ impl Root {
         let now = self.store.settings();
         let hides_names = now.streamer_mode && !before.streamer_mode;
         let is_other_limit = now.memory_warning != before.memory_warning;
+        let are_others = now.automations != before.automations;
         if now.streamer_mode != before.streamer_mode {
             self.names_changed(cx);
         }
@@ -279,6 +283,9 @@ impl Root {
         }
         if hides_names {
             self.close_notices();
+        }
+        if are_others {
+            self.take_automations();
         }
         if !self.store.settings().developer_mode && self.side.has_logs() {
             self.close_side(window, cx);
@@ -297,6 +304,7 @@ impl Root {
             for (field, colors) in [
                 (&self.dock.field, look.page),
                 (&self.games.field, look.page),
+                (&self.automations.name, look.page),
                 (&self.accounts.search, look.solid),
             ] {
                 field.update(cx, |field, _| field.colors = colors);
@@ -325,6 +333,8 @@ impl Root {
             self.tick(cx);
             self.watch(cx);
         }
+        // Nothing is drawn while it isn't seen, so that wouldn't notice.
+        self.mind_preview(cx);
         cx.notify();
     }
 
@@ -358,6 +368,7 @@ impl Root {
                 || self.home_measures()
                 || self.perf_measures()
                 || self.tab == Tab::Friends
+                || self.automation_has_time()
                 || self.side.is_open())
     }
 
@@ -369,6 +380,7 @@ impl Root {
             self.measure(cx);
         }
         self.ask_side(cx);
+        self.ask_preview(cx);
         cx.notify();
     }
 
@@ -410,6 +422,7 @@ impl Root {
             return;
         }
         self.close_side(window, cx);
+        self.leave_automation(window, cx);
         self.tab = tab;
         self.has_switched = true;
         if tab == Tab::Performance {
@@ -611,7 +624,10 @@ impl Root {
         if self.escape_accounts(window, cx) {
             return;
         }
-        self.close_side(window, cx);
+        if self.side.is_open() {
+            return self.close_side(window, cx);
+        }
+        self.escape_automation(window, cx);
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Root>) {
@@ -771,7 +787,11 @@ impl Root {
             .position(|(tab, ..)| *tab == self.tab)
             .unwrap_or(0);
         let first = if self.has_switched { 0. } else { 1. };
-        let there = self.motion.from(("page", at as u64), first, 1., fade(180));
+        // The list and each automation come in like pages.
+        let inside = self.automations.open().unwrap_or(0) * TABS.len() as u64;
+        let there = self
+            .motion
+            .from(("page", inside + at as u64), first, 1., fade(180));
         let (id, content) = match self.tab {
             // Only its list scrolls.
             Tab::Games => {
@@ -803,6 +823,7 @@ impl Render for Root {
         self.motion
             .begin(Instant::now(), window.last_input_was_keyboard());
         self.keep_focus(window, cx);
+        self.mind_preview(cx);
         let c = self.look.page;
         let is_known = self.store.state().is_some();
         let is_covered = self.accounts.is_all_open;
@@ -857,6 +878,8 @@ impl Render for Root {
         div()
             .id("root")
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Root::hear_key))
+            .on_modifiers_changed(cx.listener(Root::hear_modifiers))
             .on_key_down(cx.listener(Root::key))
             .capture_any_mouse_down(cx.listener(|root, event: &MouseDownEvent, _, cx| {
                 if event.click_count > 1 && root.ignores_double {

@@ -2,7 +2,7 @@
 
 Starts several of your own Roblox accounts side by side, so you can test your multiplayer game alone. Pick accounts, pick a game, press Play once: each joins in a Roblox of its own, all in the same server if you want. The ones that only stand there stay hidden and need very little.
 
-It doesn't change Roblox's program: no injected code, no pretended key presses. While an account starts hidden or with *Potato graphics*, some settings of Roblox are different for a few seconds, see [What hidden accounts do differently](#what-hidden-accounts-do-differently).
+It doesn't change Roblox's program and puts no code into it. It only presses keys or clicks in a game if you set up an [automation](#automations) for that. While an account starts hidden or with *Potato graphics*, some settings of Roblox are different for a few seconds, see [What hidden accounts do differently](#what-hidden-accounts-do-differently).
 
 ## Use it
 
@@ -12,7 +12,7 @@ It doesn't change Roblox's program: no injected code, no pretended key presses. 
 4. **Home** shows what is running. You can copy the place ID and game ID there. The **three dots** at an account show or hide its window, let it rejoin or restart, close it, and open **Details** with its processor, memory and graphics use.
 5. **Performance** shows what all accounts use together, and each of them in a table.
 6. **Friends** makes accounts friends with each other: select them and press **Make friends**. Friends that are there already are skipped.
-7. **Automation** keeps the accounts you select there from being kicked for idling: about 19 minutes after they started they leave and join again, one after another, and with many accounts earlier. Only hidden ones do, because you may be playing with one that is shown. They go back to the same server if another of your accounts is in it, otherwise to any server of the place. They also rejoin after a lost connection, like with *Auto rejoin*.
+7. **Automation** presses keys and clicks in your accounts every 1, 5 or 10 minutes, also in hidden ones, for example so that they aren't kicked for idling. See [Automations](#automations).
 8. Drag your main account to the first place in the account list, or move it with Ctrl and the arrow keys. In **Settings**, *Same server* puts accounts you start together into one server, and is off by default. *Roblox windows* decides which windows you see: *Hide all* (the default), *Only first shown* or *Show all*. That counts for accounts you start next. Hidden ones are muted.
 9. *Streamer mode* in **Settings** shows only the first letter of your accounts' names. Their pictures stay.
 10. *Developer mode* in **Settings** adds **Logs** to the three dots of an account: when it joined or was kicked, and what your game's scripts print, warn and get wrong on its side. *Everything* shows all that Roblox writes down. Logins, your Windows user name and addresses are left out.
@@ -24,6 +24,23 @@ It doesn't change Roblox's program: no injected code, no pretended key presses. 
 - **Exit** quits the launcher.
 
 Quitting closes every Roblox that the launcher started, and asks first if there is one. Roblox windows you opened yourself stay open. Quit the launcher before updating or uninstalling it.
+
+## Automations
+
+**Add automation** makes a new one. In it you put together what it does, pick the accounts and switch it on. It runs once right away, and then again and again.
+
+- **Key** presses a key for a moment. Press its value to choose another one: a letter, a number, an arrow, Space, Enter, Tab, Shift, Ctrl or F1 to F12. *← then →* turns the camera a bit and back.
+- **Click** clicks on a spot that you pick on a picture of the game. For that the window of one of the selected accounts has to be shown. While you see the picture, that window has the size that all windows get for a click, so the spot is the same one everywhere.
+- **Wait** waits up to 60 seconds before the next step.
+
+Good to know:
+
+- Roblox only listens to the window in front. So each account's window gets the focus for about a second, one account after another, and a click also takes the mouse for that long. Then you get both back. What you type in that moment can land in Roblox.
+- A hidden, minimized or covered window is see-through meanwhile, so you don't see it. One that you can see stays as it is.
+- An account can only be in one automation that is on. In the others it is gray.
+- Accounts that aren't in a game are skipped.
+- *Didn't work* at an account means that Windows didn't let the launcher press something there, for example because the PC is locked. Whether the game did something with it can't be seen.
+- Some games don't allow automations. Look at their rules first.
 
 ## What hidden accounts do differently
 
@@ -50,7 +67,7 @@ If you show such an account, it keeps Vulkan and the cap. Choose **Rejoin server
 - A hidden account needs about 150 MB of memory, no graphics power and about an eighth of a processor core, but Windows reserves about 1 GB for each. So many accounts need a big page file. The longer an account runs, the more it can get, and only a restart gives that back. **Home** marks accounts above the *Memory warning* in **Settings** (2 GB unless you choose 1.5 or 3 GB), and its *Restart* button restarts all of them, one after another. Each also keeps about 160 MB of video memory. While it joins, an account needs up to 3 GB for a moment. This was measured with one hidden account for a few minutes.
 - A window that was maximized comes back in its normal size if the account started hidden. Otherwise it would stay white.
 - If the launcher is ended without quitting, for example in Task Manager, Roblox stays open. Windows of accounts that started hidden can then turn white when you minimize and open them again. Close that Roblox and start the account again.
-- Roblox kicks accounts that stand idle for 20 minutes. **Automation** prevents that for accounts you select. For the others the launcher then says **Kicked for idling**. *Auto rejoin* in Settings lets them join again, and is off by default. It also counts for lost connections, and for hidden accounts whose Roblox crashes. If the internet is out, it goes on until that is back, otherwise it gives up after three times in a row. It leaves alone who was kicked by the game or whose server was closed, if Roblox's log says so. If it gives no reason, the account joins again.
+- Roblox kicks accounts that stand idle for 20 minutes. An automation that presses something at least every 10 minutes is meant to prevent that. Otherwise the launcher says **Kicked for idling**. *Auto rejoin* in Settings lets them join again, and is off by default. It also counts for lost connections, and for hidden accounts whose Roblox crashes. If the internet is out, it goes on until that is back, otherwise it gives up after three times in a row. It leaves alone who was kicked by the game or whose server was closed, if Roblox's log says so. If it gives no reason, the account joins again.
 - Each account sends one friend request per second. If Roblox says that's too many, only that account waits, 15 seconds at first and then longer and longer. After six times in a row it gives up. Roblox doesn't say how much it allows, and these requests aren't in its public documentation, so they can stop working. If Roblox wants a human check, the launcher says so, and you do it on roblox.com.
 - The app isn't signed, so Windows may warn you when you install it.
 

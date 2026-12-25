@@ -43,6 +43,16 @@ pub enum Icon {
     Warning,
     /// Three quarters of a circle.
     Ring,
+    /// One of a keyboard.
+    Key,
+    /// A pointer that clicks.
+    Click,
+    Clock,
+    Bin,
+    Back,
+    Forward,
+    /// Six dots, where something can be taken.
+    Grip,
 }
 
 impl Icon {
@@ -100,6 +110,29 @@ impl Icon {
             }
             Icon::Play => "M7 4.6v14.8L19.4 12z",
             Icon::Ring => "M12 4a8 8 0 1 1-8 8",
+            Icon::Key => {
+                "M6.5 4.5h11a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2v-11a2 2 0 0 1 2-2zM9 15.5h6"
+            }
+            Icon::Click => {
+                "M10 10l10 4-4.4 1.8L14 20zM8.5 4v2.5M4 8.5h2.5M5.2 5.2 7 7M12 5.4l-1 1.6M5.4 12 7 11"
+            }
+            Icon::Clock => return circle(12., 12., 8.) + "M12 7.5V12l3 2",
+            Icon::Bin => {
+                "M4.5 7h15M9.5 7V4.5h5V7M6.5 7l.8 12.5h9.4L17.5 7M10.3 10.5v5.5M13.7 10.5v5.5"
+            }
+            Icon::Back => "m14.5 6-6 6 6 6",
+            Icon::Forward => "m9.5 6 6 6-6 6",
+            Icon::Grip => {
+                let dots = [
+                    (9., 6.),
+                    (15., 6.),
+                    (9., 12.),
+                    (15., 12.),
+                    (9., 18.),
+                    (15., 18.),
+                ];
+                return dots.map(|(x, y)| circle(x, y, 1.4)).concat();
+            }
         };
         line.to_owned()
     }
@@ -107,7 +140,7 @@ impl Icon {
     /// The whole file.
     fn svg(self) -> String {
         let look = match self {
-            Icon::Dots | Icon::Play => r#"fill="black""#,
+            Icon::Dots | Icon::Play | Icon::Grip => r#"fill="black""#,
             Icon::Ring => r#"fill="none" stroke="black" stroke-width="2.4""#,
             _ => r#"fill="none" stroke="black" stroke-width="1.8""#,
         };

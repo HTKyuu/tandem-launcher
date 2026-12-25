@@ -147,10 +147,10 @@ impl Automations {
             let Some(automation) = self.wanted.iter().find(|one| one.id == on.id) else {
                 continue;
             };
-            let parts = parts(&automation.steps);
-            if !on.turns.is_empty() || parts.is_empty() || automation.users.is_empty() {
+            if !on.turns.is_empty() || !automation.does_something() {
                 continue;
             }
+            let parts = parts(&automation.steps);
             let due = on.ended.map_or(now, |(at, _)| at + every(automation));
             if due > now {
                 next = Some(next.map_or(due, |next| next.min(due)));
@@ -179,14 +179,12 @@ impl Automations {
         let progress = |on: &On| {
             let automation = self.wanted.iter().find(|one| one.id == on.id)?;
             let is_running = !on.turns.is_empty();
-            let does_something =
-                !parts(&automation.steps).is_empty() && !automation.users.is_empty();
             let next = on
                 .ended
                 .map(|(_, at)| at + every(automation).as_millis() as u64);
             Some(Progress {
                 id: on.id,
-                next_ms: next.filter(|_| !is_running && does_something),
+                next_ms: next.filter(|_| !is_running && automation.does_something()),
                 is_running,
                 failed: on.failed.iter().copied().collect(),
             })

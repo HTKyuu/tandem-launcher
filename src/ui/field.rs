@@ -94,6 +94,7 @@ pub struct Field {
     /// It can be read and copied, but not changed.
     pub is_locked: bool,
     pub colors: Colors,
+    height: Pixels,
     selected: Range<usize>,
     is_reversed: bool,
     marked: Option<Range<usize>>,
@@ -122,6 +123,7 @@ impl Field {
             label: label.into(),
             is_locked: false,
             colors,
+            height: px(38.),
             selected: 0..0,
             is_reversed: false,
             marked: None,
@@ -132,6 +134,12 @@ impl Field {
             before: Vec::new(),
             _left: None,
         }
+    }
+
+    /// As low as a line with small buttons.
+    pub fn low(self) -> Field {
+        let height = px(30.);
+        Field { height, ..self }
     }
 
     pub fn text(&self) -> &str {
@@ -608,7 +616,7 @@ impl Render for Field {
             .items_center()
             .w_full()
             .min_w_0()
-            .h(px(38.))
+            .h(self.height)
             .px(px(11.))
             .rounded(px(10.))
             .border_1()
