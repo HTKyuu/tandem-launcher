@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowPlacement, IsIconic, IsZoomed, SW_HIDE, SW_SHOWMINNOACTIVE, SetWindowPlacement,
     WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
@@ -14,7 +15,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::quiet::{is_visible, windows_to_hide};
 
 #[derive(Default)]
-pub struct Drawing(HashMap<isize, Drawn>);
+pub struct Drawing {
+    windows: HashMap<isize, Drawn>,
+    /// Somebody else has this one for a moment.
+    left: Option<isize>,
+}
 
 #[derive(Clone, Copy)]
 struct Drawn {
@@ -30,42 +35,64 @@ impl Drawing {
     /// and once more before one is shown.
     pub fn keep(&mut self, pids: &[u32]) {
         let windows = windows_to_hide(pids);
-        self.0
+        self.windows
             .retain(|&known, _| windows.iter().any(|window| window.0 as isize == known));
         for window in windows {
-            let mut placement = WINDOWPLACEMENT {
-                length: size_of::<WINDOWPLACEMENT>() as u32,
-                ..Default::default()
+            if self.left != Some(window.0 as isize) {
+                self.look_after(window);
+            }
+        }
+    }
+
+    /// This one comes up now, and is left alone until `take_back`.
+    pub fn leave(&mut self, window: HWND) {
+        self.look_after(window);
+        self.left = Some(window.0 as isize);
+    }
+
+    /// It was drawn with this height meanwhile.
+    pub fn take_back(&mut self, window: HWND, height: i32) {
+        let drawn = Drawn {
+            height,
+            told: false,
+        };
+        self.windows.insert(window.0 as isize, drawn);
+        self.left = None;
+    }
+
+    fn look_after(&mut self, window: HWND) {
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `placement` has its size set and outlives the call. A window
+        // that is gone only gives an error, here and below.
+        if unsafe { GetWindowPlacement(window, &mut placement) }.is_err() {
+            return;
+        }
+        let normal = &mut placement.rcNormalPosition;
+        let look = Look {
+            minimized: unsafe { IsIconic(window) }.as_bool(),
+            maximized: unsafe { IsZoomed(window) }.as_bool()
+                || placement.flags.contains(WPF_RESTORETOMAXIMIZED),
+            height: normal.bottom - normal.top,
+        };
+        let mut drawn = self.windows.get(&(window.0 as isize)).copied();
+        let height = look.comes_back_with(&mut drawn);
+        if let Some(drawn) = drawn {
+            self.windows.insert(window.0 as isize, drawn);
+        }
+        if let Some(height) = height {
+            normal.bottom = normal.top + height;
+            placement.flags = WPF_ASYNCWINDOWPLACEMENT;
+            // It stays as it is.
+            let how = if is_visible(window) {
+                SW_SHOWMINNOACTIVE
+            } else {
+                SW_HIDE
             };
-            // SAFETY: `placement` has its size set and outlives the call. A window
-            // that is gone only gives an error, here and below.
-            if unsafe { GetWindowPlacement(window, &mut placement) }.is_err() {
-                continue;
-            }
-            let normal = &mut placement.rcNormalPosition;
-            let look = Look {
-                minimized: unsafe { IsIconic(window) }.as_bool(),
-                maximized: unsafe { IsZoomed(window) }.as_bool()
-                    || placement.flags.contains(WPF_RESTORETOMAXIMIZED),
-                height: normal.bottom - normal.top,
-            };
-            let mut drawn = self.0.get(&(window.0 as isize)).copied();
-            let height = look.comes_back_with(&mut drawn);
-            if let Some(drawn) = drawn {
-                self.0.insert(window.0 as isize, drawn);
-            }
-            if let Some(height) = height {
-                normal.bottom = normal.top + height;
-                placement.flags = WPF_ASYNCWINDOWPLACEMENT;
-                // It stays as it is.
-                let how = if is_visible(window) {
-                    SW_SHOWMINNOACTIVE
-                } else {
-                    SW_HIDE
-                };
-                placement.showCmd = how.0 as u32;
-                let _ = unsafe { SetWindowPlacement(window, &placement) };
-            }
+            placement.showCmd = how.0 as u32;
+            let _ = unsafe { SetWindowPlacement(window, &placement) };
         }
     }
 }

@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::BOOL;
 
 use crate::processes::{Process, ROBLOX, list};
+use crate::visit;
 
 /// What Windows would keep in RAM at least. Roblox always has more.
 const LEAST_RAM: usize = 1024 * 1024;
@@ -77,7 +78,7 @@ impl Client {
     }
 
     /// Undoes `hide` and returns the window that belongs in front.
-    fn bring_back(&self) -> Option<HWND> {
+    pub(crate) fn bring_back(&self) -> Option<HWND> {
         self.full_power();
         let windows = self.windows();
         // Restoring a window that isn't minimized would make a maximized one
@@ -121,12 +122,16 @@ impl Client {
         area_of(*self.windows().first()?)
     }
 
+    pub(crate) fn front_window(&self) -> Option<HWND> {
+        self.windows().first().copied()
+    }
+
     /// The windows that are visible or that `hide` hid.
     fn windows(&self) -> Vec<HWND> {
         windows_to_hide(&[self.0.pid])
     }
 
-    fn full_power(&self) {
+    pub(crate) fn full_power(&self) {
         self.set_priority(NORMAL_PRIORITY_CLASS);
         self.set_efficiency_mode(false);
         self.limit_ram(None);
@@ -180,8 +185,8 @@ pub fn with_visible_window(pids: &[u32]) -> Vec<u32> {
     visible
 }
 
-/// Puts every hidden Roblox window back on the taskbar and gives every client
-/// full power, for after a crash. Returns the clients that had a hidden one.
+/// Puts every hidden Roblox window back on the taskbar, makes one solid that was just
+/// visited and gives every client full power, for after a crash. Returns the clients that had a hidden one.
 pub fn show_leftovers() -> Vec<u32> {
     show_leftovers_of(ROBLOX)
 }
@@ -196,6 +201,7 @@ fn show_leftovers_of(name: &str) -> Vec<u32> {
         // Also one without a hidden window: it may have opened it after `hide`.
         client.full_power();
         let mut hidden = windows_of(client.0.pid);
+        hidden.iter().copied().for_each(visit::solid_if_left);
         hidden.retain(|&window| is_hidden_by_us(window));
         minimize(&hidden);
         if !hidden.is_empty() {
@@ -301,7 +307,7 @@ unsafe extern "system" fn add_window(window: HWND, search: LPARAM) -> BOOL {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::drawing::Drawing;
     use std::io::{BufRead, BufReader, Write};
@@ -316,10 +322,12 @@ mod tests {
         GetCurrentThreadId, GetPriorityClass, GetProcessInformation,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_WNDPROC,
-        GetForegroundWindow, GetMessageW, GetWindowTextW, HCBT_ACTIVATE, IsZoomed, MINMAXINFO, MSG,
-        SW_MAXIMIZE, SW_SHOWNA, SetWindowLongPtrW, SetWindowsHookExW, ShowWindow, WH_CBT,
-        WM_GETMINMAXINFO, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+        CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA,
+        GWLP_WNDPROC, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowTextW,
+        HCBT_ACTIVATE, HWND_TOPMOST, IsZoomed, MINMAXINFO, MSG, SW_MAXIMIZE, SW_SHOWNA,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetWindowLongPtrW, SetWindowPos,
+        SetWindowsHookExW, ShowWindow, WH_CBT, WM_APP, WM_GETMINMAXINFO, WM_KEYDOWN,
+        WM_LBUTTONDOWN, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
     };
     use windows::core::{PCWSTR, w};
 
@@ -327,7 +335,7 @@ mod tests {
     const HELPER_ARGS: [&str; 3] = ["--exact", "quiet::tests::helper", "--ignored"];
     const SOON: Duration = Duration::from_secs(5);
     /// Time enough for a window to do everything it was told.
-    const SETTLED: Duration = Duration::from_millis(400);
+    pub const SETTLED: Duration = Duration::from_millis(400);
     const MB: u64 = 1024 * 1024;
     /// How much a helper has in RAM at least.
     const BALLAST: u64 = 100 * MB;
@@ -337,10 +345,10 @@ mod tests {
 
     /// A program with windows that these tests may hide: this test program,
     /// started again with only `helper` to run.
-    struct Helper(Child);
+    pub struct Helper(Child);
 
     impl Helper {
-        fn start(mode: &str) -> Helper {
+        pub fn start(mode: &str) -> Helper {
             Helper::start_from(&env::current_exe().unwrap(), mode)
         }
 
@@ -360,11 +368,11 @@ mod tests {
             helper
         }
 
-        fn pid(&self) -> u32 {
+        pub fn pid(&self) -> u32 {
             self.0.id()
         }
 
-        fn client(&self) -> Client {
+        pub fn client(&self) -> Client {
             Client::open_program(self.pid(), &own_name()).unwrap()
         }
 
@@ -376,8 +384,19 @@ mod tests {
                 .unwrap()
         }
 
-        fn main(&self) -> State {
-            state(self.window(MAIN))
+        pub fn main(&self) -> State {
+            state(self.main_window())
+        }
+
+        pub fn main_window(&self) -> HWND {
+            self.window(MAIN)
+        }
+
+        /// What it got since the last call: its last click, or else the codes of the
+        /// keys, 8 bits each.
+        pub fn input(&self) -> isize {
+            let window = self.main_window();
+            unsafe { SendMessageW(window, WM_APP, None, None) }.0
         }
     }
 
@@ -389,18 +408,18 @@ mod tests {
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct State {
-        visible: bool,
-        minimized: bool,
-        maximized: bool,
+    pub struct State {
+        pub visible: bool,
+        pub minimized: bool,
+        pub maximized: bool,
     }
 
-    const SHOWN: State = State {
+    pub const SHOWN: State = State {
         visible: true,
         minimized: false,
         maximized: false,
     };
-    const HIDDEN: State = State {
+    pub const HIDDEN: State = State {
         visible: false,
         minimized: true,
         maximized: false,
@@ -428,7 +447,7 @@ mod tests {
     }
 
     /// Whether it has low priority, and whether it is in efficiency mode.
-    fn slowed(client: &Client) -> (bool, bool) {
+    pub fn slowed(client: &Client) -> (bool, bool) {
         let mut throttling = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
             ..Default::default()
@@ -449,7 +468,7 @@ mod tests {
         )
     }
 
-    fn is_limited(client: &Client) -> bool {
+    pub fn is_limited(client: &Client) -> bool {
         let (mut least, mut most, mut flags) = (0, 0, 0);
         unsafe { GetProcessWorkingSetSizeEx(client.0.handle(), &mut least, &mut most, &mut flags) }
             .unwrap();
@@ -458,7 +477,7 @@ mod tests {
 
     /// Waits until `actual` gives `expected`.
     #[track_caller]
-    fn soon<T: PartialEq + std::fmt::Debug>(actual: impl Fn() -> T, expected: T) {
+    pub fn soon<T: PartialEq + std::fmt::Debug>(actual: impl Fn() -> T, expected: T) {
         let started = Instant::now();
         while actual() != expected && started.elapsed() < SOON {
             thread::sleep(Duration::from_millis(20));
@@ -472,7 +491,10 @@ mod tests {
         path.file_name().unwrap().to_str().unwrap().to_string()
     }
 
-    /// Keeps a maximized window as small as the others.
+    /// Marks a click among what `Helper::input` gives.
+    pub const INPUTS_OF_CLICKS: isize = 1 << 40;
+
+    /// Keeps a maximized window as small as the others, and notes its input.
     unsafe extern "system" fn small_window(
         window: HWND,
         message: u32,
@@ -484,6 +506,14 @@ mod tests {
             limits.ptMaxPosition = POINT { x: 0, y: 0 };
             limits.ptMaxSize = POINT { x: 260, y: 90 };
             return LRESULT(0);
+        }
+        let noted = || unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) };
+        let note = |input| unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, input) };
+        match message {
+            WM_KEYDOWN => _ = note((noted() & 0xffff) << 8 | wparam.0 as isize),
+            WM_LBUTTONDOWN => _ = note(INPUTS_OF_CLICKS | lparam.0),
+            WM_APP => return LRESULT(note(0)),
+            _ => {}
         }
         unsafe { DefWindowProcW(window, message, wparam, lparam) }
     }
@@ -544,6 +574,10 @@ mod tests {
             _ => SW_SHOWNA,
         };
         let _ = unsafe { ShowWindow(main, shown) };
+        if mode == "on top" {
+            let how = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            unsafe { SetWindowPos(main, Some(HWND_TOPMOST), 0, 0, 0, 0, how) }.unwrap();
+        }
         // Not `println!`, whose output the test runner holds back.
         writeln!(std::io::stdout(), "ready").unwrap();
 

@@ -19,6 +19,7 @@ pub mod shell;
 pub mod sound;
 pub mod storage;
 pub mod ui;
+pub mod visit;
 pub mod web;
 mod window;
 
