@@ -253,7 +253,7 @@ fn joined_within(entry: &Entry, time: Duration) -> bool {
 /// Whether it was hidden and in the game for as long as Roblox allows. A person
 /// may have touched one that was shown.
 fn is_idle_time(entry: &Entry) -> bool {
-    let since = entry.window.joined_at.max(Some(entry.hidden_at));
+    let since = entry.window.joined_at.max(Some(entry.touched_at));
     let idle = since.map(|at| at.elapsed());
     entry.running.hidden && idle.is_some_and(|idle| (IDLE_FROM..=IDLE_TO).contains(&idle))
 }

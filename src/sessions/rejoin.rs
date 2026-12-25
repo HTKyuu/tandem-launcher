@@ -9,7 +9,7 @@ use tokio::sync::MutexGuard;
 use tokio::time::{sleep, timeout};
 
 use super::{Entry, Group, Inner, Notice, Notices, Phase, PlayError, Running, Sessions, Starter};
-use super::{Window, locked, now_ms};
+use super::{Window, now_ms};
 use crate::link::Target;
 
 /// How often an account rejoins by itself without staying in the game.
@@ -29,7 +29,7 @@ const CLOSE_WITHIN: Duration = Duration::from_secs(15);
 /// The account is to start again as soon as it is its turn.
 #[derive(Clone, Copy)]
 pub(super) struct Again {
-    pub(super) same_server: bool,
+    same_server: bool,
     /// The person didn't ask for it.
     pub(super) by_itself: bool,
 }
@@ -39,20 +39,9 @@ pub(super) struct Again {
 pub(super) struct Tries {
     count: u32,
     /// Where it fell out.
-    pub(super) server: Option<String>,
+    server: Option<String>,
     /// The person chose "Show window" during the last one.
     pub(super) person_looked: bool,
-}
-
-impl Tries {
-    /// It is opened by itself for the first time since it was in this server.
-    pub(super) fn first(server: Option<String>) -> Tries {
-        Tries {
-            count: 1,
-            server,
-            person_looked: false,
-        }
-    }
 }
 
 enum Next {
@@ -91,13 +80,6 @@ impl Entry {
     pub(super) fn stop_rejoining(&mut self) {
         self.tries = Tries::default();
         self.again = self.again.filter(|again| !again.by_itself);
-    }
-
-    /// Its window was just shown, so it doesn't leave its game by itself anymore.
-    pub(super) fn stay_with_the_person(&mut self) {
-        if self.running.phase == Phase::InGame {
-            self.again = self.again.filter(|again| !again.by_itself);
-        }
     }
 
     /// It was opened by itself, and never got into the game.
@@ -257,10 +239,8 @@ impl<S: Starter + 'static> Inner<S> {
         self.quits.load(Ordering::SeqCst)
     }
 
-    /// Whether this account does it by itself.
-    pub(super) fn rejoins(&self, user_id: u64) -> bool {
-        let is_wanted = self.rejoins.load(Ordering::SeqCst);
-        (is_wanted || locked(&self.stay_active).contains(&user_id)) && !self.quits()
+    pub(super) fn rejoins(&self) -> bool {
+        self.rejoins.load(Ordering::SeqCst) && !self.quits()
     }
 
     /// Call it when the account may have fallen out of its game, or when a try to
@@ -272,8 +252,7 @@ impl<S: Starter + 'static> Inner<S> {
     fn try_next(self: &Arc<Self>, run: u64, is_offline: bool, notices: &Notices) {
         let next = self.change(|entries| {
             let entry = entries.iter_mut().find(|entry| entry.run == run)?;
-            let rejoins = self.rejoins(entry.running.user_id);
-            entry.next_try(rejoins, is_offline)
+            entry.next_try(self.rejoins(), is_offline)
         });
         match next {
             Some(Next::TryAfter(wait)) => {
@@ -339,7 +318,7 @@ impl<S: Starter + 'static> Inner<S> {
     }
 
     /// Waits for its turn, closes the account's client and opens a new one.
-    pub(super) async fn start_again(self: &Arc<Self>, run: u64, notices: &Notices) {
+    async fn start_again(self: &Arc<Self>, run: u64, notices: &Notices) {
         let _one_group = self.wait_for_turn(run).await;
         let Some(turn) = self.take_turn(run) else {
             return;
@@ -401,7 +380,7 @@ impl<S: Starter + 'static> Inner<S> {
                 same_server,
                 by_itself,
             } = entry.again?;
-            if self.quits() || by_itself && !self.rejoins(entry.running.user_id) {
+            if self.quits() || by_itself && !self.rejoins() {
                 entry.again = None;
                 return None;
             }

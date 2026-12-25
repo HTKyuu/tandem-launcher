@@ -1,7 +1,6 @@
 //! Starts accounts together and keeps the list of what is running.
 
 mod heard;
-mod idle;
 mod rejoin;
 pub mod roblox;
 
@@ -212,9 +211,6 @@ struct Inner<S> {
     quits: AtomicBool,
     /// Accounts rejoin by themselves after an idle kick or a lost connection.
     rejoins: AtomicBool,
-    /// The accounts that rejoin before they are kicked for idling, and also after
-    /// they fell out.
-    stay_active: Mutex<HashSet<u64>>,
     /// How many bytes a hidden client may have in RAM. 0 is no limit.
     ram_limit: AtomicU64,
     /// Held by the `play` whose accounts are starting, or while one account starts
@@ -238,16 +234,15 @@ struct Entry {
     /// How long others wait for its game id.
     wait_until: Instant,
     window: Window,
-    /// When the person or the setting hid it the last time.
-    hidden_at: Instant,
+    /// When it was hidden or an automation pressed something in it the last time.
+    /// Nobody has touched it since.
+    touched_at: Instant,
     /// Set until its new client is open.
     again: Option<Again>,
     tries: Tries,
     /// Whether it fell out of its game because the connection broke or its Roblox
     /// crashed. Then it may rejoin by itself, as after an idle kick.
     connection_broke: bool,
-    /// When it was last to start again because it would soon be kicked for idling.
-    left_before_kick: Option<Instant>,
     /// Only while its client is closed to start again: what `running` would be
     /// otherwise, in case the client doesn't close.
     if_it_stays: Option<Running>,
@@ -445,7 +440,6 @@ impl<S: Starter + 'static> Sessions<S> {
                 runs: AtomicU64::new(0),
                 quits: AtomicBool::new(false),
                 rejoins: AtomicBool::new(false),
-                stay_active: Mutex::default(),
                 ram_limit: AtomicU64::new(0),
                 one_group: tokio::sync::Mutex::default(),
                 muting: tokio::sync::Mutex::default(),
@@ -587,10 +581,9 @@ impl<S: Starter + 'static> Sessions<S> {
                 if running.hidden != hidden && users.contains(&running.user_id) {
                     running.hidden = hidden;
                     if hidden {
-                        entry.hidden_at = Instant::now();
+                        entry.touched_at = Instant::now();
                     } else {
                         entry.tries.person_looked = true;
-                        entry.stay_with_the_person();
                     }
                     (entry.window.visible, entry.window.told_at) = (None, None);
                 }
@@ -706,11 +699,10 @@ impl<S> Inner<S> {
                     sent_to: None,
                     wait_until: Instant::now(),
                     window: Window::default(),
-                    hidden_at: Instant::now(),
+                    touched_at: Instant::now(),
                     again: None,
                     tries: Tries::default(),
                     connection_broke: false,
-                    left_before_kick: None,
                     if_it_stays: None,
                 });
             }
@@ -1099,7 +1091,7 @@ impl<S: Starter + 'static> Inner<S> {
             entry.is_some_and(|entry| {
                 let was_in_game = entry.running.phase == Phase::InGame;
                 heard.client_ended(entry);
-                let rejoins = was_in_game && self.rejoins(entry.running.user_id);
+                let rejoins = was_in_game && self.rejoins();
                 rejoins && entry.fell_out() || entry.stays_after_end(error.is_some())
             })
         });
@@ -1133,7 +1125,6 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    mod idle;
     mod rejoin;
 
     use super::*;

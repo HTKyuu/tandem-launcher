@@ -123,7 +123,9 @@ impl Store {
         files.state.update(|saved| {
             saved.accounts.retain(|account| account.user_id != user_id);
             saved.settings.selected.retain(|&id| id != user_id);
-            saved.settings.stay_active.retain(|&id| id != user_id);
+            for automation in &mut saved.settings.automations {
+                automation.users.retain(|&id| id != user_id);
+            }
         })
     }
 
@@ -281,6 +283,7 @@ unsafe fn take(output: CRYPT_INTEGER_BLOB) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::automation::{Automation, Every, Key, Step};
     use crate::model::{Account, Game, Saved, Secret, Settings, Style, Theme, Windows};
     use crate::model::{Closing, FpsCap, MemoryWarning, StartCooldown};
     use std::fs::{self, OpenOptions};
@@ -297,6 +300,17 @@ mod tests {
             display_name: format!("User {user_id}"),
             avatar_url: None,
             needs_login: false,
+        }
+    }
+
+    fn automation(users: &[u64]) -> Automation {
+        Automation {
+            id: 1,
+            name: "Claim coins".into(),
+            on_since: Some(1_766_500_000_000),
+            every: Every::Five,
+            steps: vec![Step::Key(Key::Space), Step::Wait(2), Step::Click(None)],
+            users: users.to_vec(),
         }
     }
 
@@ -334,7 +348,7 @@ mod tests {
                     transparency: 30,
                     potato_graphics: true,
                     rejoin: true,
-                    stay_active: vec![1],
+                    automations: vec![automation(&[1])],
                     fps_cap: FpsCap::Fps60,
                     ram_limit: None,
                     memory_warning: MemoryWarning::Mb3072,
@@ -394,7 +408,7 @@ mod tests {
                 transparency: 0,
                 potato_graphics: false,
                 rejoin: false,
-                stay_active: vec![],
+                automations: vec![],
                 fps_cap: FpsCap::Fps15,
                 ram_limit: Some(150),
                 memory_warning: MemoryWarning::Mb2048,
@@ -618,7 +632,7 @@ mod tests {
             .update(|s| {
                 s.accounts = vec![account(1), account(2)];
                 s.settings.selected = vec![1, 2];
-                s.settings.stay_active = vec![2, 1];
+                s.settings.automations = vec![automation(&[2, 1]), automation(&[1])];
             })
             .unwrap();
         store.set_session(1, &Secret::new(COOKIE)).unwrap();
@@ -629,7 +643,8 @@ mod tests {
         for store in [&store, &Store::open(dir.path())] {
             assert_eq!(store.saved().accounts, vec![account(2)]);
             assert_eq!(store.saved().settings.selected, vec![2]);
-            assert_eq!(store.saved().settings.stay_active, vec![2]);
+            let left = vec![automation(&[2]), automation(&[])];
+            assert_eq!(store.saved().settings.automations, left);
             assert!(store.session(1).is_none());
             assert_eq!(store.session(2), Some(Secret::new("other")));
         }

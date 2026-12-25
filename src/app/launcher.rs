@@ -19,6 +19,7 @@ use crate::link::parse_place;
 use crate::lock::LockState;
 use crate::log_view::{self, Hide, LogPart, Progress};
 use crate::login::LoginError;
+use crate::model::automation::Automation;
 use crate::model::{Account, Game, Saved, Secret, Settings, Windows};
 use crate::requests::Requests;
 use crate::sessions::{Notice, Notices, PlayError, Sessions, Starter};
@@ -423,9 +424,13 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         let _in_order = self.saving_settings.lock().await;
         self.save(move |store| {
             store.update(|saved| {
+                let with_known = |automation: &Automation| Automation {
+                    users: known(saved, &automation.users),
+                    ..automation.clone()
+                };
                 saved.settings = Settings {
                     selected: known(saved, &settings.selected),
-                    stay_active: known(saved, &settings.stay_active),
+                    automations: settings.automations.iter().map(with_known).collect(),
                     last_place: saved.settings.last_place,
                     ..settings
                 };
@@ -491,12 +496,6 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
     /// Hides and shows the windows. Never ends.
     pub fn watch_windows(&self) -> impl Future<Output = ()> + Send + 'static {
         self.sessions.watch_windows()
-    }
-
-    /// Accounts that are to stay active rejoin before Roblox kicks them. Never ends.
-    pub fn watch_idle(self: &Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
-        let this = self.clone();
-        self.sessions.watch_idle(move || this.notices_of_play())
     }
 
     /// Starts the accounts. Returns once they are listed as running; the rest
@@ -740,7 +739,6 @@ fn would_change(store: &Store, f: impl Fn(&mut Saved)) -> bool {
 /// What of the settings also counts for the accounts that run.
 fn apply<S: Starter + 'static>(sessions: &Sessions<S>, settings: &Settings) {
     sessions.set_rejoin(settings.rejoin);
-    sessions.set_stay_active(&settings.stay_active);
     let ram_limit = settings.ram_limit.map(|mb| u64::from(mb) * 1024 * 1024);
     sessions.set_ram_limit(ram_limit);
 }
@@ -1742,6 +1740,14 @@ mod tests {
         assert!(test.saved().games.is_empty());
     }
 
+    fn automation(users: &[u64]) -> Automation {
+        Automation {
+            id: 1,
+            users: users.to_vec(),
+            ..Automation::default()
+        }
+    }
+
     #[tokio::test]
     async fn settings_are_saved_without_unknown_accounts() {
         let mut test = Test::new();
@@ -1751,7 +1757,7 @@ mod tests {
         let settings = Settings {
             same_server: false,
             selected: vec![3, 99, 1, 3],
-            stay_active: vec![99, 1],
+            automations: vec![automation(&[99, 1])],
             last_place: None,
             ..Settings::default()
         };
@@ -1760,7 +1766,7 @@ mod tests {
 
         let expected = Settings {
             selected: vec![3, 1],
-            stay_active: vec![1],
+            automations: vec![automation(&[1])],
             last_place: Some(1818),
             ..settings
         };

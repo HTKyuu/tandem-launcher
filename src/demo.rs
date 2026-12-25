@@ -19,7 +19,6 @@
 //!   running=1,2    accounts that are running
 //!   home=…         what Home shows: usual, states, unheard, out, mixed, many or
 //!                  long. With n= above 12, many has as many as that
-//!   active=1,2     accounts that stay active
 //!   heavy=1,2      accounts that need too much memory
 //!   stuck          a Roblox that is closed stays open
 //!   windows=…      which Roblox windows are hidden: hideAll, onlyMain or showAll
@@ -204,7 +203,6 @@ impl Fake {
             same_server: true,
             players_open: !query.has("closed"),
             selected: query.ids("sel", "3,4"),
-            stay_active: query.ids("active", ""),
             last_place: match query.get("place") {
                 Some(place) => place.parse().ok(),
                 None => Some(HARBOR),
@@ -564,7 +562,9 @@ impl Backend for Demo {
         self.fake.change(|state| {
             state.accounts.retain(|account| account.user_id != user_id);
             state.settings.selected.retain(|id| *id != user_id);
-            state.settings.stay_active.retain(|id| *id != user_id);
+            for automation in &mut state.settings.automations {
+                automation.users.retain(|id| *id != user_id);
+            }
         });
     }
 

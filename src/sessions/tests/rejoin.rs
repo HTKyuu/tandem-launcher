@@ -44,7 +44,7 @@ async fn disconnect(fake: &Fake, user_id: u64) {
 }
 
 /// Roblox kicks it for idling. Until that is noted.
-pub async fn idle_kick(fake: &Fake, user_id: u64) {
+async fn idle_kick(fake: &Fake, user_id: u64) {
     fake.say(user_id, reason(Some(IDLE), None)).await;
     disconnect(fake, user_id).await;
     sleep(5 * SECOND).await;
@@ -57,7 +57,7 @@ fn rejoin(sessions: &Sessions<Fake>, users: &[u64], same_server: bool) -> Told {
 }
 
 /// The places and game ids of all starts of the account but the first.
-pub fn starts_again(fake: &Fake, user_id: u64) -> Vec<(Option<u64>, Option<String>)> {
+fn starts_again(fake: &Fake, user_id: u64) -> Vec<(Option<u64>, Option<String>)> {
     let state = fake.state();
     let starts = state.starts.iter().filter(|start| start.0 == user_id);
     let targets = starts.map(|start| (start.1.place_id, start.1.game_id.clone()));
