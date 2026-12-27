@@ -1,4 +1,5 @@
 pub mod app;
+pub mod avatars;
 pub mod camera;
 #[cfg(feature = "demo")]
 pub mod demo;
@@ -12,6 +13,7 @@ pub mod log_view;
 pub mod login;
 pub mod meter;
 pub mod model;
+pub mod pace;
 pub mod processes;
 pub mod quiet;
 pub mod requests;

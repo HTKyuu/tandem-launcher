@@ -12,11 +12,12 @@ It doesn't change Roblox's program and puts no code into it. It only presses key
 4. **Home** shows what is running. You can copy the place ID and game ID there. The **three dots** at an account show or hide its window, let it rejoin or restart, close it, and open **Details** with its processor, memory and graphics use.
 5. **Performance** shows what all accounts use together, and each of them in a table.
 6. **Friends** makes accounts friends with each other: select them and press **Make friends**. Friends that are there already are skipped.
-7. **Automation** presses keys and clicks in your accounts every 1, 5 or 10 minutes, also in hidden ones, for example so that they aren't kicked for idling. See [Automations](#automations).
-8. Drag your main account to the first place in the account list, or move it with Ctrl and the arrow keys. In **Settings**, *Same server* puts accounts you start together into one server, and is off by default. *Roblox windows* decides which windows you see: *Hide all* (the default), *Only first shown* or *Show all*. That counts for accounts you start next. Hidden ones are muted.
-9. *Streamer mode* in **Settings** shows only the first letter of your accounts' names. Their pictures stay.
-10. *Developer mode* in **Settings** adds **Logs** to the three dots of an account: when it joined or was kicked, and what your game's scripts print, warn and get wrong on its side. *Everything* shows all that Roblox writes down. Logins, your Windows user name and addresses are left out.
-11. *Potato graphics* in **Settings** starts all accounts, also shown ones, with the lowest graphics Roblox allows: no anti-aliasing, no grass, simple textures and models, a gray sky and light that doesn't change. Accounts that run already get it when they rejoin or restart.
+7. **Avatar** dresses your accounts in free items that Roblox itself made: select accounts, pick items and press **Wear**. An account that doesn't have one yet gets it, always for 0 Robux. An item only takes the place of the same part. **Save preset** keeps what you picked as an outfit, and an outfit takes the place of everything an account wears.
+8. **Automation** presses keys and clicks in your accounts every 1, 5 or 10 minutes, also in hidden ones, for example so that they aren't kicked for idling. See [Automations](#automations).
+9. Drag your main account to the first place in the account list, or move it with Ctrl and the arrow keys. In **Settings**, *Same server* puts accounts you start together into one server, and is off by default. *Roblox windows* decides which windows you see: *Hide all* (the default), *Only first shown* or *Show all*. That counts for accounts you start next. Hidden ones are muted.
+10. *Streamer mode* in **Settings** shows only the first letter of your accounts' names. Their pictures stay.
+11. *Developer mode* in **Settings** adds **Logs** to the three dots of an account: when it joined or was kicked, and what your game's scripts print, warn and get wrong on its side. *Everything* shows all that Roblox writes down. Logins, your Windows user name and addresses are left out.
+12. *Potato graphics* in **Settings** starts all accounts, also shown ones, with the lowest graphics Roblox allows: no anti-aliasing, no grass, simple textures and models, a gray sky and light that doesn't change. Accounts that run already get it when they rejoin or restart.
 
 *When closing* in **Settings** decides what happens when you close the launcher's window:
 
@@ -69,6 +70,7 @@ If you show such an account, it keeps Vulkan and the cap. Choose **Rejoin server
 - If the launcher is ended without quitting, for example in Task Manager, Roblox stays open. Windows of accounts that started hidden can then turn white when you minimize and open them again. Close that Roblox and start the account again.
 - Roblox kicks accounts that stand idle for 20 minutes. An automation that presses something at least every 10 minutes is meant to prevent that. Otherwise the launcher says **Kicked for idling**. *Auto rejoin* in Settings lets them join again, and is off by default. It also counts for lost connections, and for hidden accounts whose Roblox crashes. If the internet is out, it goes on until that is back, otherwise it gives up after three times in a row. It leaves alone who was kicked by the game or whose server was closed, if Roblox's log says so. If it gives no reason, the account joins again.
 - Each account sends one friend request per second. If Roblox says that's too many, only that account waits, 15 seconds at first and then longer and longer. After six times in a row it gives up. Roblox doesn't say how much it allows, and these requests aren't in its public documentation, so they can stop working. If Roblox wants a human check, the launcher says so, and you do it on roblox.com.
+- **Avatar** also sends about one request per second for each account and waits in the same way. Emotes and backgrounds aren't in the list.
 - The app isn't signed, so Windows may warn you when you install it.
 
 ## Your data

@@ -2,34 +2,17 @@
 //! other one accepts it.
 //!
 //! Every account works for itself and at its own pace, so one that Roblox slows
-//! down doesn't hold up the others. The pace begins fast. From the first "too many
-//! requests" on the account waits, twice as long after each further one.
+//! down doesn't hold up the others.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::{Instant, sleep_until};
 
-use crate::web::{FriendError, Friendship};
-
-/// Between two requests of the same account, until Roblox complains.
-const GAP: Duration = Duration::from_secs(1);
-/// Between any two requests, or 50 accounts would send as many at once.
-const SPACING: Duration = Duration::from_millis(200);
-/// After the first "too many requests".
-const FIRST_WAIT: Duration = Duration::from_secs(15);
-const LONGEST_WAIT: Duration = Duration::from_secs(300);
-/// Roblox may ask for more than that, but not for any time.
-const LONGEST_ASKED: Duration = Duration::from_secs(900);
-/// An account gives up when it was too many so often in a row.
-const MOST_LIMITS: u32 = 6;
-/// A connection can fail for a moment. All give up when it did for one account so
-/// often in a row.
-const MOST_LOST: u32 = 3;
-const LOST_WAIT: Duration = Duration::from_secs(5);
+use crate::pace::{GAP, Line, Pace, Problem, locked};
+use crate::web::{AccountError, Friendship};
 
 /// What it needs from Roblox and the launcher. None of the calls may be dropped
 /// halfway.
@@ -39,17 +22,17 @@ pub trait Act: Send + Sync + 'static {
         &self,
         user_id: u64,
         others: Vec<u64>,
-    ) -> impl Future<Output = Result<HashMap<u64, Friendship>, FriendError>> + Send;
+    ) -> impl Future<Output = Result<HashMap<u64, Friendship>, AccountError>> + Send;
     fn request(
         &self,
         user_id: u64,
         to: u64,
-    ) -> impl Future<Output = Result<(), FriendError>> + Send;
+    ) -> impl Future<Output = Result<(), AccountError>> + Send;
     fn accept(
         &self,
         user_id: u64,
         from: u64,
-    ) -> impl Future<Output = Result<(), FriendError>> + Send;
+    ) -> impl Future<Output = Result<(), AccountError>> + Send;
     fn tell(&self, notice: FriendNotice) -> impl Future<Output = ()> + Send;
 }
 
@@ -66,14 +49,6 @@ pub enum FriendNotice {
     Finished(usize),
     /// So many of all pairs didn't become friends.
     Incomplete(usize, usize),
-}
-
-/// Why an account doesn't go on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Problem {
-    LoginExpired,
-    HumanCheck,
-    Limited,
 }
 
 /// For the window.
@@ -150,9 +125,6 @@ struct State {
     waiting: HashMap<u64, Instant>,
     problems: HashMap<u64, Problem>,
     ended: bool,
-    /// When the last notices about too many requests came: with many accounts there
-    /// would be far too many. The window shows all of it.
-    told: Vec<Instant>,
 }
 
 impl State {
@@ -226,50 +198,6 @@ impl State {
     }
 }
 
-/// How fast an account may go on.
-struct Pace {
-    gap: Duration,
-    /// How often it was too many in a row.
-    limits: u32,
-    /// How often there was no connection in a row.
-    lost: u32,
-    next: Instant,
-}
-
-impl Pace {
-    fn went(&mut self) {
-        self.limits = 0;
-        self.lost = 0;
-        self.next = Instant::now() + self.gap;
-    }
-
-    /// `asked` is what Roblox says. None if it should give up.
-    fn was_too_fast(&mut self, asked: Option<Duration>) -> Option<Duration> {
-        self.lost = 0;
-        self.limits += 1;
-        if self.limits >= MOST_LIMITS {
-            return None;
-        }
-        let longer = if self.gap < FIRST_WAIT {
-            FIRST_WAIT
-        } else {
-            (self.gap * 2).min(LONGEST_WAIT)
-        };
-        // What Roblox asks for counts only once.
-        let wait = asked.map_or(longer, |asked| asked.min(LONGEST_ASKED).max(longer));
-        self.gap = longer;
-        self.next = Instant::now() + wait;
-        Some(wait)
-    }
-
-    /// False if it should give up.
-    fn lost_connection(&mut self) -> bool {
-        self.lost += 1;
-        self.next = Instant::now() + self.gap.max(LOST_WAIT);
-        self.lost < MOST_LOST
-    }
-}
-
 /// What the window can start, stop and look at. One at a time.
 #[derive(Default)]
 pub struct Friends(Mutex<Option<Arc<Run>>>);
@@ -278,8 +206,7 @@ struct Run {
     state: Mutex<State>,
     /// Whenever a pair has got to its next step.
     changed: watch::Sender<()>,
-    stopped: watch::Sender<bool>,
-    spacing: tokio::sync::Mutex<()>,
+    line: Line,
 }
 
 impl Friends {
@@ -300,7 +227,7 @@ impl Friends {
     /// What is on its way to Roblox still comes to its end.
     pub fn stop(&self) {
         if let Some(run) = &*locked(&self.0) {
-            run.stopped.send_replace(true);
+            run.line.stop();
         }
     }
 
@@ -349,17 +276,12 @@ impl Run {
                 ..State::default()
             }),
             changed: watch::Sender::new(()),
-            stopped: watch::Sender::new(false),
-            spacing: tokio::sync::Mutex::default(),
+            line: Line::default(),
         }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         locked(&self.state)
-    }
-
-    fn is_stopped(&self) -> bool {
-        *self.stopped.borrow()
     }
 
     async fn go<A: Act>(self: Arc<Self>, act: Arc<A>) {
@@ -383,7 +305,7 @@ impl Run {
             )
         };
         // With fewer the others were removed meanwhile.
-        if !self.is_stopped() && count >= 2 {
+        if !self.line.is_stopped() && count >= 2 {
             let notice = if failed == 0 {
                 FriendNotice::Finished(count)
             } else {
@@ -396,14 +318,9 @@ impl Run {
     /// Does what this account has to do, until nothing is left.
     async fn work<A: Act>(&self, act: &A, user_id: u64) {
         let mut changed = self.changed.subscribe();
-        let mut pace = Pace {
-            gap: GAP,
-            limits: 0,
-            lost: 0,
-            next: Instant::now(),
-        };
+        let mut pace = Pace::default();
         loop {
-            if self.is_stopped() {
+            if self.line.is_stopped() {
                 return;
             }
             changed.borrow_and_update();
@@ -415,10 +332,9 @@ impl Run {
                 }
                 Next::Wait => {
                     self.state().waiting.remove(&user_id);
-                    let mut stopped = self.stopped.subscribe();
                     tokio::select! {
                         _ = changed.changed() => {}
-                        _ = stopped.wait_for(|stopped| *stopped) => {}
+                        () = self.line.stopped() => {}
                     }
                     continue;
                 }
@@ -427,11 +343,10 @@ impl Run {
                     if pace.next - Instant::now() > GAP {
                         self.state().waiting.insert(user_id, pace.next);
                     }
-                    let mut stopped = self.stopped.subscribe();
                     tokio::select! {
                         () = sleep_until(pace.next) => {}
                         _ = changed.changed() => {}
-                        _ = stopped.wait_for(|stopped| *stopped) => {}
+                        () = self.line.stopped() => {}
                     }
                     // There may be something better to do by now, or nothing.
                     continue;
@@ -439,7 +354,7 @@ impl Run {
                 _ => {}
             }
             self.state().waiting.remove(&user_id);
-            if !self.keep_apart().await {
+            if !self.line.keep_apart().await {
                 return;
             }
             // Others may have been removed or given up while it stood in line.
@@ -450,52 +365,53 @@ impl Run {
             let result = self.step(act, user_id, &next).await;
             self.changed.send_replace(());
             // Nobody wants to hear of it anymore.
-            if result.is_err() && (self.is_stopped() || !self.state().users.contains(&user_id)) {
+            if result.is_err() && (self.line.is_stopped() || !self.state().users.contains(&user_id))
+            {
                 return;
             }
             match result {
                 Ok(()) => pace.went(),
-                Err(FriendError::Limited(asked)) => {
+                Err(AccountError::Limited(asked)) => {
                     let Some(wait) = pace.was_too_fast(asked) else {
                         let notice = FriendNotice::GaveUp(user_id);
                         return self.give_up(act, user_id, Problem::Limited, notice).await;
                     };
-                    if self.may_tell() {
+                    if self.line.may_tell() {
                         act.tell(FriendNotice::Limited(user_id, wait.as_secs()))
                             .await;
                     }
                 }
-                Err(FriendError::LoginExpired) => {
+                Err(AccountError::LoginExpired) => {
                     let notice = FriendNotice::LoginExpired(user_id);
                     return self
                         .give_up(act, user_id, Problem::LoginExpired, notice)
                         .await;
                 }
-                Err(FriendError::HumanCheck) => {
+                Err(AccountError::HumanCheck) => {
                     let notice = FriendNotice::HumanCheck(user_id);
                     return self
                         .give_up(act, user_id, Problem::HumanCheck, notice)
                         .await;
                 }
-                Err(FriendError::NoConnection) if pace.lost_connection() => {}
-                Err(FriendError::NoConnection) => {
+                Err(AccountError::NoConnection) if pace.lost_connection() => {}
+                Err(AccountError::NoConnection) => {
                     // The others would only find out the same.
-                    if !self.stopped.send_replace(true) {
+                    if self.line.stop() {
                         act.tell(FriendNotice::NoConnection).await;
                     }
                     return;
                 }
-                Err(FriendError::Quitting) => {
-                    self.stopped.send_replace(true);
+                Err(AccountError::Quitting) => {
+                    self.line.stop();
                     return;
                 }
                 // `step` has dealt with it.
-                Err(FriendError::Refused) => pace.went(),
+                Err(AccountError::Refused) => pace.went(),
             }
         }
     }
 
-    async fn step<A: Act>(&self, act: &A, user_id: u64, next: &Next) -> Result<(), FriendError> {
+    async fn step<A: Act>(&self, act: &A, user_id: u64, next: &Next) -> Result<(), AccountError> {
         match next {
             Next::LookUp(others) => {
                 let found = act.friendships(user_id, others.clone()).await;
@@ -509,7 +425,7 @@ impl Run {
                         }
                         Ok(())
                     }
-                    Err(FriendError::Refused) => {
+                    Err(AccountError::Refused) => {
                         // It works without, except where it was to say why it didn't.
                         for &other in others {
                             if let Some(pair) = state.pair(user_id, other) {
@@ -520,7 +436,7 @@ impl Run {
                                 };
                             }
                         }
-                        Err(FriendError::Refused)
+                        Err(AccountError::Refused)
                     }
                     Err(error) => Err(error),
                 }
@@ -542,8 +458,8 @@ impl Run {
         user_id: u64,
         other: u64,
         then: Step,
-        result: Result<(), FriendError>,
-    ) -> Result<(), FriendError> {
+        result: Result<(), AccountError>,
+    ) -> Result<(), AccountError> {
         let mut state = self.state();
         match result {
             Ok(()) => {
@@ -551,7 +467,7 @@ impl Run {
                     pair.step = then;
                 }
             }
-            Err(FriendError::Refused) => state.refused(user_id, other),
+            Err(AccountError::Refused) => state.refused(user_id, other),
             Err(_) => {}
         }
         result
@@ -565,35 +481,6 @@ impl Run {
         }
         self.changed.send_replace(());
         act.tell(notice).await;
-    }
-
-    /// Whether there is room for one more notice about too many requests.
-    fn may_tell(&self) -> bool {
-        /// So long the window shows a notice, and so many at once.
-        const SEEN: Duration = Duration::from_secs(5);
-        const AT_ONCE: usize = 3;
-        let now = Instant::now();
-        let mut state = self.state();
-        state.told.retain(|&told| now < told + SEEN);
-        let has_room = state.told.len() < AT_ONCE;
-        if has_room {
-            state.told.push(now);
-        }
-        has_room
-    }
-
-    /// Waits in line for the next request. False if it is stopped meanwhile.
-    async fn keep_apart(&self) -> bool {
-        let mut stopped = self.stopped.subscribe();
-        let turn = async {
-            let _one_at_a_time = self.spacing.lock().await;
-            sleep(SPACING).await;
-        };
-        tokio::select! {
-            biased;
-            _ = stopped.wait_for(|stopped| *stopped) => false,
-            () = turn => true,
-        }
     }
 
     fn progress(&self) -> Friending {
@@ -627,14 +514,13 @@ impl Run {
     }
 }
 
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pace::SPACING;
     use std::collections::{HashSet, VecDeque};
+    use std::time::Duration;
+    use tokio::time::sleep;
 
     /// A Roblox that knows who is friends with whom.
     #[derive(Default)]
@@ -645,9 +531,9 @@ mod tests {
         requests: HashSet<(u64, u64)>,
         friends: HashSet<(u64, u64)>,
         /// What the account gets instead for its next calls.
-        errors: HashMap<u64, VecDeque<FriendError>>,
+        errors: HashMap<u64, VecDeque<AccountError>>,
         /// What it always gets.
-        always: HashMap<u64, FriendError>,
+        always: HashMap<u64, AccountError>,
         calls: Vec<(Instant, u64)>,
         told: Vec<FriendNotice>,
     }
@@ -657,7 +543,7 @@ mod tests {
             locked(&self.0)
         }
 
-        fn called(&self, user_id: u64) -> Result<(), FriendError> {
+        fn called(&self, user_id: u64) -> Result<(), AccountError> {
             let mut world = self.world();
             world.calls.push((Instant::now(), user_id));
             if let Some(&error) = world.always.get(&user_id) {
@@ -672,7 +558,7 @@ mod tests {
             friends.contains(&(one.min(other), one.max(other)))
         }
 
-        fn fails(&self, user_id: u64, errors: &[FriendError]) {
+        fn fails(&self, user_id: u64, errors: &[AccountError]) {
             let errors = errors.iter().copied().collect();
             self.world().errors.insert(user_id, errors);
         }
@@ -692,7 +578,7 @@ mod tests {
             &self,
             user_id: u64,
             others: Vec<u64>,
-        ) -> Result<HashMap<u64, Friendship>, FriendError> {
+        ) -> Result<HashMap<u64, Friendship>, AccountError> {
             self.called(user_id)?;
             let of = |other: u64| {
                 if self.are_friends(user_id, other) {
@@ -708,19 +594,19 @@ mod tests {
             Ok(others.into_iter().map(|other| (other, of(other))).collect())
         }
 
-        async fn request(&self, user_id: u64, to: u64) -> Result<(), FriendError> {
+        async fn request(&self, user_id: u64, to: u64) -> Result<(), AccountError> {
             self.called(user_id)?;
             if self.are_friends(user_id, to) || !self.world().requests.insert((user_id, to)) {
-                return Err(FriendError::Refused);
+                return Err(AccountError::Refused);
             }
             Ok(())
         }
 
-        async fn accept(&self, user_id: u64, from: u64) -> Result<(), FriendError> {
+        async fn accept(&self, user_id: u64, from: u64) -> Result<(), AccountError> {
             self.called(user_id)?;
             let mut world = self.world();
             if !world.requests.remove(&(from, user_id)) {
-                return Err(FriendError::Refused);
+                return Err(AccountError::Refused);
             }
             world.friends.insert((from.min(user_id), from.max(user_id)));
             Ok(())
@@ -731,7 +617,7 @@ mod tests {
         }
     }
 
-    const LIMITED: FriendError = FriendError::Limited(None);
+    const LIMITED: AccountError = AccountError::Limited(None);
 
     async fn end(friends: &Friends) {
         while friends.progress().running {
@@ -815,7 +701,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn roblox_may_ask_for_a_longer_wait() {
         let fake = Arc::new(Fake::default());
-        let asked = |seconds| FriendError::Limited(Some(Duration::from_secs(seconds)));
+        let asked = |seconds| AccountError::Limited(Some(Duration::from_secs(seconds)));
         fake.fails(1, &[asked(40), asked(1)]);
         run(&fake, &[1, 2]).await;
 
@@ -840,12 +726,12 @@ mod tests {
     async fn an_account_that_cant_go_on_only_stops_itself() {
         for (error, problem, notice) in [
             (
-                FriendError::LoginExpired,
+                AccountError::LoginExpired,
                 Problem::LoginExpired,
                 FriendNotice::LoginExpired(2),
             ),
             (
-                FriendError::HumanCheck,
+                AccountError::HumanCheck,
                 Problem::HumanCheck,
                 FriendNotice::HumanCheck(2),
             ),
@@ -864,12 +750,12 @@ mod tests {
     async fn a_no_is_looked_up_once() {
         // The first call of each is to look it up.
         let fake = Arc::new(Fake::default());
-        fake.world().errors = HashMap::from([(1, [FriendError::Refused; 2].into())]);
+        fake.world().errors = HashMap::from([(1, [AccountError::Refused; 2].into())]);
         run(&fake, &[1, 2]).await;
         assert!(fake.are_friends(1, 2));
 
         let fake = Arc::new(Fake::default());
-        fake.world().always.insert(1, FriendError::Refused);
+        fake.world().always.insert(1, AccountError::Refused);
         let progress = run(&fake, &[1, 2]).await;
         assert_eq!(friends_of(&progress), [0, 0]);
         assert_eq!(progress.accounts[0].problem, None);
@@ -883,7 +769,7 @@ mod tests {
         for user_id in 1..=3 {
             fake.world()
                 .always
-                .insert(user_id, FriendError::NoConnection);
+                .insert(user_id, AccountError::NoConnection);
         }
         run(&fake, &[1, 2, 3]).await;
         assert_eq!(fake.world().told, [FriendNotice::NoConnection]);
@@ -913,7 +799,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_connection_that_comes_back_ends_nothing() {
         let fake = Arc::new(Fake::default());
-        fake.fails(1, &[FriendError::NoConnection; 2]);
+        fake.fails(1, &[AccountError::NoConnection; 2]);
         run(&fake, &[1, 2]).await;
         assert_eq!(fake.world().told, [FriendNotice::Finished(2)]);
     }
@@ -929,7 +815,7 @@ mod tests {
             sleep(Duration::from_millis(50)).await;
         }
         fake.world().always =
-            HashMap::from([(1, FriendError::HumanCheck), (2, FriendError::Refused)]);
+            HashMap::from([(1, AccountError::HumanCheck), (2, AccountError::Refused)]);
         tokio::time::timeout(Duration::from_secs(3600), end(&friends))
             .await
             .expect("it hangs");
@@ -976,7 +862,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn one_that_waits_long_and_is_removed_holds_up_nobody() {
         let fake = Arc::new(Fake::default());
-        let long = FriendError::Limited(Some(Duration::from_secs(900)));
+        let long = AccountError::Limited(Some(Duration::from_secs(900)));
         fake.fails(1, &[long]);
         let friends = Friends::default();
         friends.start(fake.clone(), &[1, 2, 3]);

@@ -6,6 +6,7 @@ use std::mem::discriminant;
 use crate::app::notices::first_letter;
 use crate::app::snapshot::{SavedSettings, Snapshot};
 use crate::model::automation::Automation;
+use crate::model::preset::Preset;
 use crate::model::{Account, Closing, FpsCap, MemoryWarning, Settings, StartCooldown};
 use crate::model::{Style, Theme, Windows};
 
@@ -24,6 +25,7 @@ pub enum Change {
     PotatoGraphics(bool),
     Rejoin(bool),
     Automations(Vec<Automation>),
+    Presets(Vec<Preset>),
     FpsCap(FpsCap),
     RamLimit(Option<u16>),
     MemoryWarning(MemoryWarning),
@@ -46,6 +48,7 @@ impl Change {
             Change::PotatoGraphics(on) => settings.potato_graphics = on,
             Change::Rejoin(on) => settings.rejoin = on,
             Change::Automations(all) => settings.automations = all,
+            Change::Presets(all) => settings.presets = all,
             Change::FpsCap(cap) => settings.fps_cap = cap,
             Change::RamLimit(limit) => settings.ram_limit = limit,
             Change::MemoryWarning(warning) => settings.memory_warning = warning,

@@ -2,12 +2,14 @@
 //! with names in camelCase, as all versions have done it.
 
 pub mod automation;
+pub mod preset;
 
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
 use automation::{Automation, those_that_fit};
+use preset::Preset;
 
 /// A Roblox session cookie. It works like a password, so it can't be printed or
 /// serialized and only `expose` gives the text.
@@ -110,6 +112,9 @@ pub struct Settings {
     pub rejoin: bool,
     #[serde(deserialize_with = "those_that_fit")]
     pub automations: Vec<Automation>,
+    /// For avatars.
+    #[serde(deserialize_with = "those_that_fit")]
+    pub presets: Vec<Preset>,
     /// Of accounts that start hidden.
     pub fps_cap: FpsCap,
     /// How many MB of RAM each hidden account may have. None is no limit.
@@ -243,6 +248,7 @@ impl Default for Settings {
             potato_graphics: false,
             rejoin: false,
             automations: Vec::new(),
+            presets: Vec::new(),
             closing: Closing::default(),
             fps_cap: FpsCap::default(),
             ram_limit: Some(150),

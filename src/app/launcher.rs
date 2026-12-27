@@ -12,8 +12,10 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::sleep;
 
+use super::dressing::Known;
 use super::notices;
 use super::snapshot::{Names, RunningAccount, SavedSettings, Snapshot};
+use crate::avatars::Avatars;
 use crate::friends::Friends;
 use crate::link::parse_place;
 use crate::lock::LockState;
@@ -56,6 +58,8 @@ pub struct Launcher<S, C> {
     pub(super) web: Arc<Web>,
     pub(super) requests: Requests,
     pub(super) friends: Friends,
+    pub(super) avatars: Avatars,
+    pub(super) items: Known,
     sessions: Sessions<S>,
     computer: C,
     /// Changes when the store or something in Windows may have changed.
@@ -86,6 +90,8 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
             web,
             requests,
             friends: Friends::default(),
+            avatars: Avatars::default(),
+            items: Known::default(),
             sessions,
             computer,
             changed: watch::Sender::new(()),
@@ -322,7 +328,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         self.check_again();
     }
 
-    async fn refresh_avatars(&self, users: &[u64]) {
+    pub(super) async fn refresh_avatars(&self, users: &[u64]) {
         let Ok(avatars) = self.web.avatars(users).await else {
             return;
         };
@@ -380,6 +386,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
             return;
         }
         self.friends.leave(user_id);
+        self.avatars.leave(user_id);
         self.save(move |store| store.forget(user_id)).await;
         apply(&self.sessions, &self.on_store(Store::saved).await.settings);
     }
@@ -482,6 +489,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         // opened again.
         self.sessions.begin_to_quit();
         self.friends.stop();
+        self.avatars.stop();
         self.requests.close()
     }
 

@@ -1,6 +1,7 @@
 //! What the window can ask for, and the state and notices it gets. The window
 //! only knows `Backend`, so src/demo.rs can take the place of Roblox.
 
+mod dressing;
 mod friending;
 mod launcher;
 pub(crate) mod notices;
@@ -18,12 +19,14 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 
+use crate::avatars::{Dressing, Item};
 use crate::camera::{Camera, Picture};
 use crate::friends::Friending;
 use crate::lock::{Lock, LockState};
 use crate::log_view::{LogPart, Progress};
 use crate::login;
 use crate::meter::Meter;
+use crate::model::preset::ItemId;
 use crate::model::{Closing, Settings};
 use crate::quiet::{Client, WindowArea};
 use crate::requests::Requests;
@@ -82,6 +85,13 @@ pub trait Backend: Send + Sync + 'static {
     fn make_friends(&self, user_ids: Vec<u64>) -> Answer<bool>;
     fn stop_friends(&self);
     fn friending(&self) -> Friending;
+    /// What Roblox itself gives away for avatars. None if that couldn't be asked.
+    fn free_items(&self) -> Answer<Option<Arc<[Item]>>>;
+    /// Gets the accounts the items and puts them on. `is_all` takes everything else
+    /// off. Answers once it has begun. False if it hasn't.
+    fn wear(&self, user_ids: Vec<u64>, items: Vec<ItemId>, is_all: bool) -> Answer<bool>;
+    fn stop_wearing(&self);
+    fn dressing(&self) -> Dressing;
     /// What the running accounts use. Measures only when asked, so ask only while
     /// somebody sees it. The first answer can take half a second.
     fn load(&self) -> Answer<Option<Load>>;
@@ -326,6 +336,24 @@ impl Backend for App {
 
     fn friending(&self) -> Friending {
         self.launcher.friends.progress()
+    }
+
+    fn free_items(&self) -> Answer<Option<Arc<[Item]>>> {
+        let launcher = self.launcher.clone();
+        self.answer(async move { launcher.free_items().await.ok() })
+    }
+
+    fn wear(&self, user_ids: Vec<u64>, items: Vec<ItemId>, is_all: bool) -> Answer<bool> {
+        let launcher = self.launcher.clone();
+        self.answer(async move { launcher.wear(&user_ids, &items, is_all).await })
+    }
+
+    fn stop_wearing(&self) {
+        self.launcher.avatars.stop();
+    }
+
+    fn dressing(&self) -> Dressing {
+        self.launcher.avatars.progress()
     }
 
     fn load(&self) -> Answer<Option<Load>> {

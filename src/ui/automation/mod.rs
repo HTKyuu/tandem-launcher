@@ -190,7 +190,8 @@ impl Root {
         let steps = self.opened().map_or(&[][..], |one| &one.steps);
         let first = steps.iter().position(|step| matches!(step, Step::Click(_)));
         self.automations.chosen = first.unwrap_or(0);
-        self.scrolls[3].set_offset(Default::default());
+        self.scroll_of(Tab::Automation)
+            .set_offset(Default::default());
         self.has_switched = true;
         cx.notify();
     }

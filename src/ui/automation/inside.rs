@@ -10,7 +10,7 @@ use image::{Frame, RgbaImage};
 
 use super::super::dock::{small_button, text_button};
 use super::super::draw::Spot as Place;
-use super::super::friends::Tile;
+use super::super::friends::{Grid, Tile};
 use super::super::icons::Icon;
 use super::super::parts::{BOLD, MEDIUM, Pressed, choice, digits, icon_button, name, press};
 use super::super::store::Change;
@@ -441,7 +441,7 @@ impl Root {
                 root.draw_choice(account, tile, press, window, cx)
             }
         };
-        let drawn = self.draw_accounts(window, cx, tiles);
+        let drawn = self.draw_accounts(Grid::ALL, window, cx, tiles);
         div()
             .mt(px(12.))
             .child(

@@ -4,6 +4,8 @@
 //! goes over https to `*.roblox.com`, redirects are off, and no error carries
 //! anything that was sent or received.
 
+mod wardrobe;
+
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -51,9 +53,9 @@ pub enum Friendship {
     RequestReceived,
 }
 
-/// Why something with friends didn't work.
+/// Why something an account wanted to do didn't work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FriendError {
+pub enum AccountError {
     /// Too many requests, and how long Roblox wants the account to wait.
     Limited(Option<Duration>),
     LoginExpired,
@@ -66,13 +68,13 @@ pub enum FriendError {
     Quitting,
 }
 
-impl From<WebError> for FriendError {
-    fn from(error: WebError) -> FriendError {
+impl From<WebError> for AccountError {
+    fn from(error: WebError) -> AccountError {
         match error {
-            WebError::LoginExpired => FriendError::LoginExpired,
-            WebError::TooManyRequests(asked) => FriendError::Limited(asked),
-            WebError::NoConnection => FriendError::NoConnection,
-            WebError::NotFound | WebError::Unexpected(_) => FriendError::Refused,
+            WebError::LoginExpired => AccountError::LoginExpired,
+            WebError::TooManyRequests(asked) => AccountError::Limited(asked),
+            WebError::NoConnection => AccountError::NoConnection,
+            WebError::NotFound | WebError::Unexpected(_) => AccountError::Refused,
         }
     }
 }
@@ -245,7 +247,7 @@ impl Web {
         s: &Secret,
         user_id: u64,
         others: &[u64],
-    ) -> Reply<HashMap<u64, Friendship>, FriendError> {
+    ) -> Reply<HashMap<u64, Friendship>, AccountError> {
         let mut session = Session::new(s);
         let mut found = HashMap::new();
         // An address can't be of any length.
@@ -268,7 +270,7 @@ impl Web {
         &self,
         request: RequestBuilder,
         session: &mut Session,
-    ) -> Result<HashMap<u64, Friendship>, FriendError> {
+    ) -> Result<HashMap<u64, Friendship>, AccountError> {
         #[derive(Deserialize)]
         struct Statuses {
             data: Vec<Status>,
@@ -280,8 +282,9 @@ impl Web {
             status: serde_json::Value,
         }
 
-        let body = self.friend_answer(request, session).await?;
-        let statuses: Statuses = serde_json::from_slice(&body).map_err(|_| FriendError::Refused)?;
+        let body = self.account_answer(request, session).await?;
+        let statuses: Statuses =
+            serde_json::from_slice(&body).map_err(|_| AccountError::Refused)?;
         let of = |status: &serde_json::Value| match (status.as_u64(), status.as_str()) {
             (Some(1), _) | (_, Some("Friends")) => Friendship::Friends,
             (Some(2), _) | (_, Some("RequestSent")) => Friendship::RequestSent,
@@ -293,14 +296,14 @@ impl Web {
     }
 
     /// Sends a friend request to the other account.
-    pub async fn request_friendship(&self, s: &Secret, to: u64) -> Reply<(), FriendError> {
+    pub async fn request_friendship(&self, s: &Secret, to: u64) -> Reply<(), AccountError> {
         let path = format!("/v1/users/{to}/request-friendship");
         self.change_friendship(s, &path, r#"{"friendshipOriginSourceType":"UserProfile"}"#)
             .await
     }
 
     /// Accepts the friend request of the other account.
-    pub async fn accept_friendship(&self, s: &Secret, from: u64) -> Reply<(), FriendError> {
+    pub async fn accept_friendship(&self, s: &Secret, from: u64) -> Reply<(), AccountError> {
         let path = format!("/v1/users/{from}/accept-friend-request");
         self.change_friendship(s, &path, "{}").await
     }
@@ -310,7 +313,7 @@ impl Web {
         s: &Secret,
         path: &str,
         body: &'static str,
-    ) -> Reply<(), FriendError> {
+    ) -> Reply<(), AccountError> {
         #[derive(Default, Deserialize)]
         #[serde(default, rename_all = "camelCase")]
         struct Done {
@@ -325,13 +328,13 @@ impl Web {
             .header(CONTENT_TYPE, "application/json")
             .body(body);
         let mut session = Session::new(s);
-        let answer = self.friend_answer(request, &mut session).await;
+        let answer = self.account_answer(request, &mut session).await;
         session.reply(answer.and_then(|body| {
             let done: Done = serde_json::from_slice(&body).unwrap_or_default();
             if done.is_captcha_required == Some(true) {
-                Err(FriendError::HumanCheck)
+                Err(AccountError::HumanCheck)
             } else if done.success == Some(false) {
-                Err(FriendError::Refused)
+                Err(AccountError::Refused)
             } else {
                 Ok(())
             }
@@ -340,11 +343,11 @@ impl Web {
 
     /// The body of a good answer. Unlike `send` it doesn't wait if there were too
     /// many requests: the person is to be told.
-    async fn friend_answer(
+    async fn account_answer(
         &self,
         request: RequestBuilder,
         session: &mut Session,
-    ) -> Result<Vec<u8>, FriendError> {
+    ) -> Result<Vec<u8>, AccountError> {
         #[derive(Deserialize)]
         struct Errors {
             errors: Vec<Code>,
@@ -373,22 +376,22 @@ impl Web {
                 }
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
-                return Err(FriendError::Limited(retry_after(headers)));
+                return Err(AccountError::Limited(retry_after(headers)));
             }
             if headers.contains_key(CHALLENGE_HEADER) {
-                return Err(FriendError::HumanCheck);
+                return Err(AccountError::HumanCheck);
             }
             let body = response.bytes().await;
-            let body = body.map_err(|_| FriendError::NoConnection)?;
+            let body = body.map_err(|_| AccountError::NoConnection)?;
             if status.is_success() {
                 return Ok(body.into());
             }
             let codes = serde_json::from_slice::<Errors>(&body).map(|body| body.errors);
             let is_captcha = codes.is_ok_and(|codes| codes.iter().any(|e| e.code == NO_CAPTCHA));
             return Err(if is_captcha {
-                FriendError::HumanCheck
+                AccountError::HumanCheck
             } else {
-                FriendError::Refused
+                AccountError::Refused
             });
         }
     }
@@ -483,13 +486,7 @@ impl Web {
         url: &str,
         session: Option<&mut Session>,
     ) -> Result<T, WebError> {
-        let response = self.send(self.client.get(url), session, &mut 0).await?;
-        let status = response.status();
-        if status != StatusCode::OK {
-            return Err(unexpected(status));
-        }
-        let body = response.bytes().await.map_err(|_| WebError::NoConnection)?;
-        serde_json::from_slice(&body).map_err(|_| unexpected(status))
+        read(self.send(self.client.get(url), session, &mut 0).await?).await
     }
 
     /// Sends a request, with the cookie if there is a session, and repeats it
@@ -642,6 +639,15 @@ fn is_roblox_picture(url: &str) -> bool {
                 .host_str()
                 .is_some_and(|host| host == "rbxcdn.com" || host.ends_with(".rbxcdn.com"))
     })
+}
+
+async fn read<T: DeserializeOwned>(answer: Response) -> Result<T, WebError> {
+    let status = answer.status();
+    if status != StatusCode::OK {
+        return Err(unexpected(status));
+    }
+    let body = answer.bytes().await.map_err(|_| WebError::NoConnection)?;
+    serde_json::from_slice(&body).map_err(|_| unexpected(status))
 }
 
 fn unexpected(status: StatusCode) -> WebError {
@@ -805,22 +811,22 @@ mod tests {
             |status, code| answer(status).set_body_json(json!({"errors": [{"code": code}]}));
         let captcha = ok(json!({"success": false, "isCaptchaRequired": true}));
         for (response, expected) in [
-            (answer(429), FriendError::Limited(None)),
+            (answer(429), AccountError::Limited(None)),
             (
                 answer(429).insert_header("retry-after", "40"),
-                FriendError::Limited(Some(Duration::from_secs(40))),
+                AccountError::Limited(Some(Duration::from_secs(40))),
             ),
-            (answer(401), FriendError::LoginExpired),
+            (answer(401), AccountError::LoginExpired),
             (
                 answer(403).insert_header("rblx-challenge-id", "x"),
-                FriendError::HumanCheck,
+                AccountError::HumanCheck,
             ),
-            (error(403, 14), FriendError::HumanCheck),
-            (captcha, FriendError::HumanCheck),
-            (error(400, 5), FriendError::Refused),
-            (ok(json!({"success": false})), FriendError::Refused),
-            (refused("again and again"), FriendError::Refused),
-            (answer(500), FriendError::Refused),
+            (error(403, 14), AccountError::HumanCheck),
+            (captcha, AccountError::HumanCheck),
+            (error(400, 5), AccountError::Refused),
+            (ok(json!({"success": false})), AccountError::Refused),
+            (refused("again and again"), AccountError::Refused),
+            (answer(500), AccountError::Refused),
         ] {
             let server = server("POST", ASK, vec![response]).await;
             let web = Web::with_base(&server.uri());

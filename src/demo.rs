@@ -10,7 +10,8 @@
 //!   t=dark|light   theme, without it the system's
 //!   s=plain|tone   style
 //!   clear=…        transparency, 0 without it
-//!   tab=…          home, games, friends, automation, performance or settings
+//!   tab=…          home, games, friends, avatar, automation, performance or
+//!                  settings
 //!   dev            developer mode
 //!   streamer       streamer mode
 //!   n=…            number of accounts, 5 without it
@@ -33,12 +34,17 @@
 //!   late=…         milliseconds until an order is saved
 //!   notice=…       shows this notice
 //!   auto           there are some automations
+//!   presets        there are some presets for avatars
+//!   pictures=…     a folder with pictures of the free items, like a607702162.png
+//!   noitems        the free items can't be loaded
 //!   unseen         no account has a shown window, so there is no preview
 //!   login          the login window stays open
 //!   size=900x580   size of the window
 //!   do=…           what a person does then, one after another: click:x,y
 //!                  right:x,y down:x,y move:x,y up:x,y scroll:x,y,lines key:tab
 //!                  type:text wait:ms and shot:name for a picture in between
+
+mod items;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -57,13 +63,16 @@ use tokio::time::sleep;
 use crate::app::snapshot::{RunningAccount, SavedSettings, Snapshot};
 use crate::app::usage::{Details, Load, Usage, WindowSize};
 use crate::app::{Answer, Backend, Event};
+use crate::avatars::{Dressing, Item, Progress as Dressed};
 use crate::camera::Picture;
 use crate::friends::{Friending, Progress as Befriended};
 use crate::link::parse_place;
 use crate::lock::LockState;
 use crate::log_view::{Kind, LogLine, LogPart, Progress};
 use crate::model::automation::{Automation, Every, INSIDE, Key, Spot, Step};
+use crate::model::preset::{ItemId, Preset};
 use crate::model::{Account, Game, Settings, Style, Theme, Windows};
+use crate::pace::Problem;
 use crate::sessions::Phase;
 use crate::sessions::automations;
 use crate::ui::{self, Root};
@@ -128,11 +137,19 @@ struct Befriending {
     is_stopped: bool,
 }
 
+struct Wearing {
+    user_ids: Vec<u64>,
+    items: usize,
+    began: Instant,
+    is_stopped: bool,
+}
+
 struct Fake {
     query: Query,
     began: Instant,
     state: Mutex<Snapshot>,
     befriending: Mutex<Option<Befriending>>,
+    wearing: Mutex<Option<Wearing>>,
     events: mpsc::UnboundedSender<Event>,
 }
 
@@ -145,6 +162,53 @@ struct Demo {
 fn now_ms() -> u64 {
     let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     since.expect("it is later than 1970").as_millis() as u64
+}
+
+fn presets() -> Vec<Preset> {
+    let presets = [
+        (
+            "Street",
+            vec![
+                ItemId::Asset(451221329),
+                ItemId::Asset(7192553841),
+                ItemId::Asset(6984763785),
+                ItemId::Bundle(896),
+            ],
+        ),
+        (
+            "Cozy",
+            vec![
+                ItemId::Asset(1103003368),
+                ItemId::Asset(6984765766),
+                ItemId::Asset(8721985925),
+                ItemId::Bundle(894),
+            ],
+        ),
+        (
+            "Winter",
+            vec![
+                ItemId::Asset(9243992729),
+                ItemId::Asset(376527115),
+                ItemId::Asset(6984740059),
+                ItemId::Bundle(872),
+            ],
+        ),
+        (
+            "Pink",
+            vec![
+                ItemId::Asset(451220849),
+                ItemId::Bundle(949),
+                ItemId::Asset(9240776381),
+                ItemId::Bundle(905),
+            ],
+        ),
+    ];
+    let preset = |(id, (name, items)): (u64, (&str, _))| Preset {
+        id,
+        name: name.to_owned(),
+        items,
+    };
+    (1..).zip(presets).map(preset).collect()
 }
 
 fn account(i: usize, query: &Query) -> Account {
@@ -225,6 +289,10 @@ impl Fake {
                 true => some_automations(),
                 false => Vec::new(),
             },
+            presets: match query.has("presets") {
+                true => presets(),
+                false => Vec::new(),
+            },
             ..Settings::default()
         };
         let mut state = Snapshot {
@@ -259,6 +327,7 @@ impl Fake {
             began: Instant::now(),
             state: Mutex::new(state),
             befriending: Mutex::new(None),
+            wearing: Mutex::new(None),
             events,
         }
     }
@@ -842,6 +911,60 @@ impl Backend for Demo {
         }
     }
 
+    fn free_items(&self) -> Answer<Option<Arc<[Item]>>> {
+        self.answer(|fake| async move {
+            sleep(Duration::from_millis(300)).await;
+            (!fake.query.has("noitems")).then(|| items::items().into())
+        })
+    }
+
+    fn wear(&self, user_ids: Vec<u64>, items: Vec<ItemId>, _: bool) -> Answer<bool> {
+        self.answer(|fake| async move {
+            sleep(Duration::from_millis(300)).await;
+            *fake.wearing.lock().expect("no thread has panicked") = Some(Wearing {
+                user_ids,
+                items: items.len(),
+                began: Instant::now(),
+                is_stopped: false,
+            });
+            true
+        })
+    }
+
+    fn stop_wearing(&self) {
+        let mut wearing = self.fake.wearing.lock().expect("no thread has panicked");
+        if let Some(wearing) = &mut *wearing {
+            wearing.is_stopped = true;
+        }
+    }
+
+    /// Everybody gets an item per second, and the second account needs a human check.
+    fn dressing(&self) -> Dressing {
+        let wearing = self.fake.wearing.lock().expect("no thread has panicked");
+        let Some(wearing) = &*wearing else {
+            return Dressing::default();
+        };
+        let seconds = wearing.began.elapsed().as_secs() as usize;
+        let progress = |(i, user_id): (usize, &u64)| {
+            let is_checked = i == 1 && seconds > 1;
+            Dressed {
+                user_id: *user_id,
+                items: seconds.min(if i == 1 { 1 } else { wearing.items }),
+                all: wearing.items,
+                is_done: is_checked || seconds > wearing.items,
+                has_changed: !is_checked && seconds > wearing.items,
+                wait_ms: None,
+                problem: is_checked.then_some(Problem::HumanCheck),
+            }
+        };
+        let accounts = wearing.user_ids.iter().enumerate();
+        let accounts: Vec<_> = accounts.map(progress).collect();
+        Dressing {
+            running: !wearing.is_stopped && !accounts.iter().all(|one| one.is_done),
+            accounts,
+        }
+    }
+
     /// With room for 15 accounts.
     fn load(&self) -> Answer<Option<Load>> {
         self.answer(|fake| async move {
@@ -891,8 +1014,12 @@ impl Backend for Demo {
 
     fn end_preview(&self) {}
 
-    fn picture(&self, _: String) -> Answer<Option<Vec<u8>>> {
-        self.answer(|_| async { None })
+    fn picture(&self, url: String) -> Answer<Option<Vec<u8>>> {
+        self.answer(|fake| async move {
+            let folder = fake.query.get("pictures")?;
+            let file = format!("{}.png", url.rsplit('/').next()?);
+            std::fs::read(PathBuf::from(folder).join(file)).ok()
+        })
     }
 
     fn check_again(&self) {}

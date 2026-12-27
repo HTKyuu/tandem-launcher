@@ -25,6 +25,7 @@ mod stat;
 mod stay;
 mod store;
 mod theme;
+mod wardrobe;
 mod words;
 
 use std::borrow::Cow;
@@ -65,15 +66,17 @@ pub enum Tab {
     Home,
     Games,
     Friends,
+    Avatar,
     Automation,
     Performance,
     Settings,
 }
 
-const TABS: [(Tab, &str, Icon); 6] = [
+const TABS: [(Tab, &str, Icon); 7] = [
     (Tab::Home, "Home", Icon::Home),
     (Tab::Games, "Games", Icon::Games),
     (Tab::Friends, "Friends", Icon::Friends),
+    (Tab::Avatar, "Avatar", Icon::Shirt),
     (Tab::Automation, "Automation", Icon::Automation),
     (Tab::Performance, "Performance", Icon::Performance),
     (Tab::Settings, "Settings", Icon::Settings),
@@ -95,13 +98,14 @@ pub struct Root {
     tab: Tab,
     /// A page only fades in after another one.
     has_switched: bool,
-    scrolls: [ScrollHandle; 6],
+    scrolls: [ScrollHandle; 7],
     menu: Menu,
     notices: notices::Notices,
     home: home::Home,
     dock: dock::Dock,
     games: games::Games,
     friends: friends::Friends,
+    wardrobe: wardrobe::Wardrobe,
     automations: automation::Automations,
     /// Whether the person is in this window.
     is_active: bool,
@@ -193,6 +197,7 @@ impl Root {
             dock: dock::Dock::new(c, window, cx),
             games: games::Games::new(c, window, cx),
             friends: friends::Friends::default(),
+            wardrobe: wardrobe::Wardrobe::new(c, window, cx),
             automations: automation::Automations::new(c, window, cx),
             is_active: window.is_window_active(),
             perf: perf::Perf::default(),
@@ -230,6 +235,7 @@ impl Root {
         self.take_dock(cx);
         self.take_games(cx);
         self.take_friends();
+        self.take_wardrobe();
         self.take_automations();
         self.take_perf(cx);
         self.take_settings();
@@ -279,6 +285,7 @@ impl Root {
         let hides_names = now.streamer_mode && !before.streamer_mode;
         let is_other_limit = now.memory_warning != before.memory_warning;
         let are_others = now.automations != before.automations;
+        let are_other_presets = now.presets != before.presets;
         if now.streamer_mode != before.streamer_mode {
             self.names_changed(cx);
         }
@@ -291,6 +298,9 @@ impl Root {
         }
         if are_others {
             self.take_automations();
+        }
+        if are_other_presets {
+            self.take_wardrobe();
         }
         if !self.store.settings().developer_mode && self.side.has_logs() {
             self.close_side(window, cx);
@@ -310,6 +320,8 @@ impl Root {
                 (&self.dock.field, look.page),
                 (&self.games.field, look.page),
                 (&self.automations.name, look.page),
+                (&self.wardrobe.name, look.page),
+                (&self.wardrobe.search, look.page),
                 (&self.accounts.search, look.solid),
             ] {
                 field.update(cx, |field, _| field.colors = colors);
@@ -372,7 +384,7 @@ impl Root {
             && (self.home_has_time()
                 || self.home_measures()
                 || self.perf_measures()
-                || self.tab == Tab::Friends
+                || matches!(self.tab, Tab::Friends | Tab::Avatar)
                 || self.automation_has_time()
                 || self.side.is_open())
     }
@@ -380,6 +392,9 @@ impl Root {
     fn tick(&mut self, cx: &mut Context<Root>) {
         if self.tab == Tab::Friends {
             self.ask_friends(cx);
+        }
+        if self.tab == Tab::Avatar {
+            self.ask_wardrobe(cx);
         }
         if self.perf_measures() || self.side.has_details() || self.home_looks_again() {
             self.measure(cx);
@@ -428,6 +443,7 @@ impl Root {
         }
         self.close_side(window, cx);
         self.leave_automation(window, cx);
+        self.leave_wardrobe(window, cx);
         self.tab = tab;
         self.has_switched = true;
         if tab == Tab::Performance {
@@ -436,8 +452,17 @@ impl Root {
         if tab == Tab::Friends {
             self.ask_friends(cx);
         }
+        if tab == Tab::Avatar {
+            self.ask_wardrobe(cx);
+            self.load_items(cx);
+        }
         self.watch(cx);
         cx.notify();
+    }
+
+    fn scroll_of(&self, tab: Tab) -> ScrollHandle {
+        let at = TABS.iter().position(|one| one.0 == tab);
+        self.scrolls[at.unwrap_or(0)].clone()
     }
 
     /// The same one every time.
@@ -632,7 +657,10 @@ impl Root {
         if self.side.is_open() {
             return self.close_side(window, cx);
         }
-        self.escape_automation(window, cx);
+        if self.escape_automation(window, cx) {
+            return;
+        }
+        self.escape_wardrobe(window, cx);
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Root>) {
@@ -805,6 +833,7 @@ impl Root {
             }
             Tab::Home => ("home", self.draw_home(window, cx)),
             Tab::Friends => ("friends", self.draw_friends(window, cx)),
+            Tab::Avatar => ("avatar", self.draw_wardrobe(window, cx)),
             Tab::Automation => ("automation", self.draw_automation(window, cx)),
             Tab::Performance => ("performance", self.draw_perf(window, cx)),
             Tab::Settings => ("settings", self.draw_settings(window, cx)),

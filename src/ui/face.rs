@@ -189,7 +189,9 @@ impl Root {
         let answer = self.backend.picture(url.clone());
         cx.spawn(async move |root, cx| {
             let file = answer.await.ok().flatten();
-            let read = cx.background_spawn(async move { decode(&file?) }).await;
+            let read = cx
+                .background_spawn(async move { decode(&file?, LARGEST) })
+                .await;
             let picture = match read {
                 Some(picture) => Picture::Ready(Arc::new(picture)),
                 None => Picture::Failed(Instant::now()),
@@ -220,7 +222,8 @@ fn is_roblox_picture(address: &str) -> bool {
     })
 }
 
-fn decode(file: &[u8]) -> Option<RgbaImage> {
+/// Not larger than `largest` on each side.
+pub fn decode(file: &[u8], largest: u32) -> Option<RgbaImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(file))
         .with_guessed_format()
         .ok()?;
@@ -229,11 +232,11 @@ fn decode(file: &[u8]) -> Option<RgbaImage> {
     limits.max_image_height = Some(4096);
     reader.limits(limits);
     let picture = reader.decode().ok()?;
-    let small = picture.width().max(picture.height()) <= LARGEST;
+    let small = picture.width().max(picture.height()) <= largest;
     Some(match small {
         true => picture.to_rgba8(),
         false => picture
-            .resize_to_fill(LARGEST, LARGEST, FilterType::CatmullRom)
+            .resize_to_fill(largest, largest, FilterType::CatmullRom)
             .to_rgba8(),
     })
 }
@@ -328,10 +331,10 @@ mod tests {
 
     #[test]
     fn a_broken_file_is_no_picture() {
-        assert!(decode(b"not a picture").is_none());
+        assert!(decode(b"not a picture", LARGEST).is_none());
         let mut file = std::io::Cursor::new(Vec::new());
         let wide = RgbaImage::from_pixel(150, 150, image::Rgba([1, 2, 3, 255]));
         wide.write_to(&mut file, image::ImageFormat::Png).unwrap();
-        assert_eq!(decode(file.get_ref()).unwrap().width(), LARGEST);
+        assert_eq!(decode(file.get_ref(), LARGEST).unwrap().width(), LARGEST);
     }
 }

@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+use crate::avatars::AvatarNotice;
 use crate::friends::FriendNotice;
 use crate::link::PlaceError;
 use crate::login::LoginError;
@@ -12,6 +13,7 @@ use crate::web::WebError;
 pub const NOT_A_PLACE: &str = "That's not a place ID or game link.";
 pub const NO_PLACE: &str = "Pick a game or paste a place ID first.";
 const NO_CONNECTION: &str = "No internet connection.";
+pub const NOTHING_FREE: &str = "These items aren't free any more.";
 const ROBLOX_FAILED: &str = "Something went wrong at Roblox. Try again later.";
 pub const NOT_SAVED: &str = "Couldn't save your changes.";
 pub const CLOSE_ROBLOX_FIRST: &str = "Close Roblox first, then start your accounts here.";
@@ -92,22 +94,63 @@ fn wait_of(seconds: u64) -> String {
 
 pub fn of_friends(notice: FriendNotice, name: &str) -> String {
     match notice {
-        FriendNotice::Limited(_, seconds) => {
-            let wait = wait_of(seconds);
-            format!("Roblox is slowing {name} down. Retrying in {wait}.")
-        }
-        FriendNotice::GaveUp(_) => {
-            format!("Roblox still gets too many requests from {name}. Try again later.")
-        }
-        FriendNotice::LoginExpired(_) => format!("{name} has to log in again."),
-        FriendNotice::HumanCheck(_) => {
-            format!("Roblox wants a human check for {name} on roblox.com.")
-        }
+        FriendNotice::Limited(_, seconds) => slowed_down(name, seconds),
+        FriendNotice::GaveUp(_) => gave_up(name),
+        FriendNotice::LoginExpired(_) => login_expired(name),
+        FriendNotice::HumanCheck(_) => human_check(name),
         FriendNotice::NoConnection => NO_CONNECTION.into(),
         FriendNotice::Finished(count) => format!("All {count} accounts are friends."),
         FriendNotice::Incomplete(failed, all) => {
             format!("{failed} of {all} friendships didn't work.")
         }
+    }
+}
+
+pub fn of_avatars(notice: AvatarNotice, name: &str) -> String {
+    match notice {
+        AvatarNotice::Limited(_, seconds) => slowed_down(name, seconds),
+        AvatarNotice::GaveUp(_) => gave_up(name),
+        AvatarNotice::LoginExpired(_) => login_expired(name),
+        AvatarNotice::HumanCheck(_) => human_check(name),
+        AvatarNotice::NoConnection => NO_CONNECTION.into(),
+        AvatarNotice::Finished {
+            changed,
+            accounts,
+            has_gaps,
+        } => {
+            let plural = if accounts == 1 { "" } else { "s" };
+            let count = match changed == accounts {
+                true => format!("{accounts} account{plural}"),
+                false => format!("{changed} of {accounts} account{plural}"),
+            };
+            let rest = if has_gaps { ", some items missing" } else { "" };
+            format!("{count} changed{rest}.")
+        }
+    }
+}
+
+fn slowed_down(name: &str, seconds: u64) -> String {
+    let wait = wait_of(seconds);
+    format!("Roblox is slowing {name} down. Retrying in {wait}.")
+}
+
+fn gave_up(name: &str) -> String {
+    format!("Roblox still gets too many requests from {name}. Try again later.")
+}
+
+fn login_expired(name: &str) -> String {
+    format!("{name} has to log in again.")
+}
+
+fn human_check(name: &str) -> String {
+    format!("Roblox wants a human check for {name} on roblox.com.")
+}
+
+/// Why the free items couldn't be looked up.
+pub fn of_items(error: WebError) -> &'static str {
+    match error {
+        WebError::NoConnection => NO_CONNECTION,
+        _ => ROBLOX_FAILED,
     }
 }
 

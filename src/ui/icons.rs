@@ -17,6 +17,7 @@ pub enum Icon {
     Games,
     Settings,
     Friends,
+    Shirt,
     /// A bolt.
     Automation,
     Performance,
@@ -74,6 +75,9 @@ impl Icon {
                 let lines =
                     "M2.8 19q0-5 6.2-5t6.2 5M15.8 5.4a3.3 3.3 0 0 1 0 6.2M17.6 14.4q3.6.9 3.6 4.6";
                 return circle(9., 8.5, 3.3) + lines;
+            }
+            Icon::Shirt => {
+                "M8.5 4 3.3 6.9l1.9 4L7.5 9.9V20h9V9.9l2.3 1 1.9-4L15.5 4a3.5 3.5 0 0 1-7 0z"
             }
             Icon::Automation => "M13 3.5 5.5 13.5H11L10.5 20.5 18.5 10.5H12.8z",
             Icon::Performance => "M3 12.5h4l3-7.5 4 14 3-6.5h4",

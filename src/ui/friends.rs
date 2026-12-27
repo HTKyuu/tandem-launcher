@@ -11,8 +11,9 @@ use super::face::Shape;
 use super::parts::{MEDIUM, Pressed, digits, name, plain_button, press};
 use super::stay::Stay;
 use super::{Root, Tab, full_name, heading, nothing, tip};
-use crate::friends::{Friending, Problem, Progress};
+use crate::friends::{Friending, Progress};
 use crate::model::Account;
+use crate::pace::Problem;
 
 #[derive(Default)]
 pub struct Friends {
@@ -22,6 +23,24 @@ pub struct Friends {
     is_running: bool,
     /// Start was pressed and there is no answer yet.
     is_asking: bool,
+    /// Whether all accounts are shown where only a few rows would be.
+    is_unfolded: bool,
+}
+
+/// How accounts stand next to each other.
+#[derive(Clone, Copy)]
+pub struct Grid {
+    /// The least one is wide.
+    pub least: f32,
+    /// So many rows. Then the last one opens the rest.
+    pub most: Option<usize>,
+}
+
+impl Grid {
+    pub const ALL: Grid = Grid {
+        least: 190.,
+        most: None,
+    };
 }
 
 /// How an account that can be selected looks.
@@ -37,18 +56,25 @@ pub struct Tile {
     pub is_off: bool,
 }
 
+/// What to say about an account that can't go on, or not yet.
+pub fn trouble(problem: Option<Problem>, wait_ms: Option<u64>) -> Option<String> {
+    match (problem, wait_ms) {
+        (Some(Problem::LoginExpired), _) => Some("Has to log in again".to_owned()),
+        (Some(Problem::HumanCheck), _) => Some("Needs a human check".to_owned()),
+        (Some(Problem::Limited), _) => Some("Too many requests".to_owned()),
+        (None, Some(ms)) => Some(format!("Retrying in {}s", ms.div_ceil(1000).max(1))),
+        (None, None) => None,
+    }
+}
+
 /// What to say about an account that is made friends with others.
 fn line(progress: &Progress, is_running: bool) -> String {
     let (friends, others) = (progress.friends, progress.others);
-    match (progress.problem, progress.wait_ms) {
-        (Some(Problem::LoginExpired), _) => "Has to log in again".to_owned(),
-        (Some(Problem::HumanCheck), _) => "Needs a human check".to_owned(),
-        (Some(Problem::Limited), _) => "Too many requests".to_owned(),
-        (None, Some(ms)) => format!("Retrying in {}s", ms.div_ceil(1000).max(1)),
-        (None, None) if friends == others => format!("Friends with all {others}"),
-        (None, None) if is_running => format!("{friends} of {others}"),
-        (None, None) => format!("Friends with {friends} of {others}"),
-    }
+    trouble(progress.problem, progress.wait_ms).unwrap_or_else(|| match is_running {
+        _ if friends == others => format!("Friends with all {others}"),
+        true => format!("{friends} of {others}"),
+        false => format!("Friends with {friends} of {others}"),
+    })
 }
 
 impl Root {
@@ -60,7 +86,7 @@ impl Root {
                 .any(|one| one.user_id == *id && !one.needs_login)
         };
         self.friends.selected.retain(can);
-        let at_once = !matches!(self.tab, Tab::Friends | Tab::Automation);
+        let at_once = !matches!(self.tab, Tab::Friends | Tab::Avatar | Tab::Automation);
         let rows = accounts.into_iter().map(|one| (one.user_id, one));
         self.friends
             .rows
@@ -118,7 +144,7 @@ impl Root {
         let is_all = count == can.len();
         let can_go = !self.friends.is_asking && (is_running || count >= 2);
 
-        let drawn = self.draw_accounts(window, cx, Root::draw_friend);
+        let drawn = self.draw_accounts(Grid::ALL, window, cx, Root::draw_friend);
         div()
             .child(
                 div()
@@ -176,14 +202,22 @@ impl Root {
     /// All accounts, each drawn by `draw`, as many next to each other as fit.
     pub fn draw_accounts(
         &mut self,
+        grid: Grid,
         window: &mut Window,
         cx: &mut Context<Root>,
         draw: impl Fn(&mut Root, &Account, &mut Window, &mut Context<Root>) -> Div,
     ) -> Div {
         let mut rows = std::mem::take(&mut self.friends.rows);
         rows.sweep(self.motion.now);
+        let room = f32::from(window.viewport_size().width) - 156. - 30.;
+        let columns = ((room + 6.) / (grid.least + 6.)).floor().max(1.) as usize;
+        let all = rows.all().len();
+        let most = grid.most.map_or(all, |most| most * columns);
+        let is_folded = all > most && !self.friends.is_unfolded;
+        let shown = if is_folded { most.max(1) - 1 } else { all };
+        let more = (all > most).then(|| self.draw_more(all - shown, cx));
         let mut drawn = Vec::new();
-        for row in rows.all() {
+        for row in &rows.all()[..shown] {
             let shown = row.shown(&mut self.motion);
             let content = draw(self, &row.item, window, cx);
             drawn.push(
@@ -195,15 +229,44 @@ impl Root {
             );
         }
         self.friends.rows = rows;
-        // Each is at least 190 wide.
-        let room = f32::from(window.viewport_size().width) - 156. - 30.;
-        let columns = ((room + 6.) / 196.).floor().max(1.) as u16;
         div()
             .grid()
-            .grid_cols(columns)
+            .grid_cols(columns as u16)
             .gap(px(6.))
             .mt(px(8.))
             .children(drawn)
+            .children(more)
+    }
+
+    /// Opens the accounts that don't fit, or puts them away again.
+    fn draw_more(&mut self, hidden: usize, cx: &mut Context<Root>) -> Div {
+        let c = self.look.page;
+        let (text, label) = match hidden {
+            0 => ("Show less".to_owned(), "Show less".to_owned()),
+            _ => (format!("+{hidden}"), format!("Show {hidden} more accounts")),
+        };
+        let focus = self.handle("more-accounts", 0, cx);
+        let (hover, fg) = (c.hover, c.fg);
+        let button = press("more-accounts", &c)
+            .focus(&focus)
+            .round(9.)
+            .ring_inside()
+            .aria_label(label)
+            .w_full()
+            .h(px(40.))
+            .justify_center()
+            .rounded(px(9.))
+            .bg(c.soft)
+            .shadow(c.rim())
+            .font_weight(MEDIUM)
+            .text_color(c.mute)
+            .hover(move |style| style.bg(hover).text_color(fg))
+            .on_press(cx.listener(|root, _, _, cx| {
+                root.friends.is_unfolded = !root.friends.is_unfolded;
+                cx.notify();
+            }))
+            .child(digits(div()).child(text));
+        div().min_w_0().child(button)
     }
 
     fn draw_friend(

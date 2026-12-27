@@ -284,6 +284,7 @@ unsafe fn take(output: CRYPT_INTEGER_BLOB) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::model::automation::{Automation, Every, Key, Step};
+    use crate::model::preset::{ItemId, Preset};
     use crate::model::{Account, Game, Saved, Secret, Settings, Style, Theme, Windows};
     use crate::model::{Closing, FpsCap, MemoryWarning, StartCooldown};
     use std::fs::{self, OpenOptions};
@@ -349,6 +350,11 @@ mod tests {
                     potato_graphics: true,
                     rejoin: true,
                     automations: vec![automation(&[1])],
+                    presets: vec![Preset {
+                        id: 1,
+                        name: "Street".into(),
+                        items: vec![ItemId::Asset(5), ItemId::Bundle(6)],
+                    }],
                     fps_cap: FpsCap::Fps60,
                     ram_limit: None,
                     memory_warning: MemoryWarning::Mb3072,
@@ -409,6 +415,7 @@ mod tests {
                 potato_graphics: false,
                 rejoin: false,
                 automations: vec![],
+                presets: vec![],
                 fps_cap: FpsCap::Fps15,
                 ram_limit: Some(150),
                 memory_warning: MemoryWarning::Mb2048,
