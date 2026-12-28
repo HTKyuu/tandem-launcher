@@ -1,6 +1,6 @@
 # Tandem Launcher
 
-[![Download](https://img.shields.io/github/v/release/HTKyuu/tandem-launcher?style=for-the-badge&label=Download&labelColor=141414&color=555555)](https://github.com/HTKyuu/tandem-launcher/releases/latest) [![Stars](https://img.shields.io/github/stars/HTKyuu/tandem-launcher?style=for-the-badge&label=Stars&labelColor=141414&color=555555)](https://github.com/HTKyuu/tandem-launcher/stargazers)
+[![Download](https://img.shields.io/github/v/release/HTKyuu/tandem-launcher?style=for-the-badge&label=Download&labelColor=141414&color=555555)](https://github.com/HTKyuu/tandem-launcher/releases/latest) [![Stars](https://img.shields.io/github/stars/HTKyuu/tandem-launcher?style=for-the-badge&label=Stars&labelColor=141414&color=555555)](https://github.com/HTKyuu/tandem-launcher/stargazers) [![Discord](https://img.shields.io/badge/Discord-Join-555555?style=for-the-badge&labelColor=141414)](https://discord.gg/N3NQwtSFQu)
 
 Starts several of your own Roblox accounts side by side, so you can test your multiplayer game alone. Pick accounts, pick a game, press Play once: each joins in a Roblox of its own, all in the same server if you want. The ones that only stand there stay hidden and need very little.
 
