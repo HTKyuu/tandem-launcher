@@ -1,8 +1,17 @@
 # Tandem Launcher
 
+[![Download](https://img.shields.io/github/v/release/HTKyuu/tandem-launcher?style=for-the-badge&label=Download&labelColor=141414&color=555555)](https://github.com/HTKyuu/tandem-launcher/releases/latest) [![Stars](https://img.shields.io/github/stars/HTKyuu/tandem-launcher?style=for-the-badge&label=Stars&labelColor=141414&color=555555)](https://github.com/HTKyuu/tandem-launcher/stargazers)
+
 Starts several of your own Roblox accounts side by side, so you can test your multiplayer game alone. Pick accounts, pick a game, press Play once: each joins in a Roblox of its own, all in the same server if you want. The ones that only stand there stay hidden and need very little.
 
 It doesn't change Roblox's program and puts no code into it. It only presses keys or clicks in a game if you set up an [automation](#automations) for that. While an account starts hidden or with *Potato graphics*, some settings of Roblox are different for a few seconds, see [What hidden accounts do differently](#what-hidden-accounts-do-differently).
+
+## Download
+
+1. Open the [newest release](https://github.com/HTKyuu/tandem-launcher/releases/latest) and download the file that ends in `setup.exe`.
+2. Start it. The app isn't signed, so Windows may show a blue warning. If you want to go on, choose **More info** and then **Run anyway**.
+
+It is free, for Windows only, and needs no administrator rights.
 
 ## Use it
 
