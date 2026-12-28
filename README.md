@@ -70,7 +70,7 @@ If you show such an account, it keeps Vulkan and the cap. Choose **Rejoin server
 - If the launcher is ended without quitting, for example in Task Manager, Roblox stays open. Windows of accounts that started hidden can then turn white when you minimize and open them again. Close that Roblox and start the account again.
 - Roblox kicks accounts that stand idle for 20 minutes. An automation that presses something at least every 10 minutes is meant to prevent that. Otherwise the launcher says **Kicked for idling**. *Auto rejoin* in Settings lets them join again, and is off by default. It also counts for lost connections, and for hidden accounts whose Roblox crashes. If the internet is out, it goes on until that is back, otherwise it gives up after three times in a row. It leaves alone who was kicked by the game or whose server was closed, if Roblox's log says so. If it gives no reason, the account joins again.
 - Each account sends one friend request per second. If Roblox says that's too many, only that account waits, 15 seconds at first and then longer and longer. After six times in a row it gives up. Roblox doesn't say how much it allows, and these requests aren't in its public documentation, so they can stop working. If Roblox wants a human check, the launcher says so, and you do it on roblox.com.
-- **Avatar** also sends about one request per second for each account and waits in the same way. Emotes and backgrounds aren't in the list.
+- **Avatar** also sends about one request per second for each account and waits in the same way. Emotes, backgrounds and items that you only get inside a game aren't in the list.
 - The app isn't signed, so Windows may warn you when you install it.
 
 ## Your data

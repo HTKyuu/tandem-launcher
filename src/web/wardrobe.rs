@@ -17,6 +17,11 @@ const ROBLOX: u64 = 1;
 /// So many pages of 120 there are at most. Today there are two.
 const MOST_PAGES: usize = 20;
 
+/// Some free items can only be had inside a game, others also from the shop.
+fn is_in_shop(place: Option<&str>) -> bool {
+    place.is_some_and(|place| place.starts_with("Shop"))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Offer {
@@ -29,6 +34,7 @@ struct Offer {
     creator_target_id: Option<u64>,
     creator_type: Option<String>,
     collectible_item_id: Option<String>,
+    sale_location_type: Option<String>,
     #[serde(default)]
     bundled_items: Vec<Part>,
 }
@@ -59,11 +65,12 @@ struct Kind {
 }
 
 impl Offer {
-    /// None if it isn't free, not from Roblox or nothing to wear.
+    /// None if it isn't free, not from Roblox, not in the shop or nothing to wear.
     fn item(self) -> Option<Item> {
         let is_free = self.price == Some(0)
             && self.creator_target_id == Some(ROBLOX)
-            && self.creator_type.as_deref() == Some("User");
+            && self.creator_type.as_deref() == Some("User")
+            && is_in_shop(self.sale_location_type.as_deref());
         let collectible = self.collectible_item_id.filter(|_| is_free)?;
         let (id, assets) = match self.item_type.as_str() {
             "Asset" => (
@@ -171,7 +178,7 @@ impl Web {
     }
 
     /// What it takes to get and to wear the items. Leaves out those that aren't
-    /// free any more.
+    /// free or not in the shop any more.
     pub async fn pieces(&self, items: &[Item]) -> Result<Vec<Piece>, WebError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -182,6 +189,7 @@ impl Web {
             creator_id: Option<u64>,
             creator_type: Option<String>,
             item_target_id: Option<u64>,
+            sale_location_type: Option<String>,
         }
 
         if items.is_empty() {
@@ -208,6 +216,7 @@ impl Web {
                     && sale.price == Some(0)
                     && sale.creator_id == Some(ROBLOX)
                     && sale.creator_type.as_deref() == Some("User")
+                    && is_in_shop(sale.sale_location_type.as_deref())
             });
             let Some(product) = sale.and_then(|sale| sale.collectible_product_id.clone()) else {
                 continue;
@@ -439,6 +448,7 @@ mod tests {
         json!({
             "id": 5, "itemType": "Asset", "assetType": 11, "name": "Shirt", "price": 0,
             "creatorTargetId": 1, "creatorType": "User", "collectibleItemId": SHIRT,
+            "saleLocationType": "ShopAndAllExperiences",
         })
     }
 
@@ -446,6 +456,7 @@ mod tests {
         json!({
             "id": 6, "itemType": "Bundle", "bundleType": 1, "name": "Knight", "price": 0,
             "creatorTargetId": 1, "creatorType": "User", "collectibleItemId": KNIGHT,
+            "saleLocationType": "ShopOnly",
             "bundledItems": [
                 {"id": 60, "name": "Arm", "type": "Asset", "assetType": 28},
                 {"id": 62, "name": "Knight Head", "type": "UserOutfit"},
@@ -463,6 +474,7 @@ mod tests {
         json!({
             "collectibleItemId": collectible, "collectibleProductId": "product",
             "price": 0, "creatorId": 1, "creatorType": "User", "itemTargetId": id,
+            "saleLocationType": "ShopAndAllExperiences",
         })
     }
 
@@ -485,6 +497,8 @@ mod tests {
             ("creatorTargetId", json!(7)),
             ("creatorType", json!("Group")),
             ("collectibleItemId", Value::Null),
+            ("saleLocationType", json!("ExperiencesDevApiOnly")),
+            ("saleLocationType", Value::Null),
             // An emote and a background.
             ("assetType", json!(61)),
             ("assetType", json!(92)),
@@ -576,6 +590,8 @@ mod tests {
             ("creatorType", json!("Group")),
             ("itemTargetId", json!(9)),
             ("collectibleProductId", Value::Null),
+            ("saleLocationType", json!("ExperiencesDevApiOnly")),
+            ("saleLocationType", Value::Null),
         ] {
             let server = MockServer::start().await;
             let sales = json!([with(sale(SHIRT, 5), name, value)]);
@@ -720,6 +736,9 @@ mod tests {
         let web = Web::new(Requests::default());
         let items = web.free_items().await.unwrap();
         assert!(items.len() > 100, "{}", items.len());
+        // The green block can only be had inside a game.
+        let block = ItemId::Asset(117627132830661);
+        assert!(items.iter().all(|item| item.id != block));
         assert!(items.iter().filter(|item| item.picture.is_some()).count() > 100);
         let characters = items.iter().filter(|item| item.figure.is_some());
         let some: Vec<Item> = characters.take(2).chain(&items[..3]).cloned().collect();
