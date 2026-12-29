@@ -1,4 +1,4 @@
-//! macOS 14 and newer. Nothing here changes Roblox: it is opened like any other
+//! macOS 14.2 and newer. Nothing here changes Roblox: it is opened like any other
 //! program, and told what to do through what macOS offers every app.
 //!
 //! What is only arithmetic is in `plain` and `sealed`, so that it is tested on every
@@ -29,8 +29,7 @@ pub const ABILITIES: Abilities = Abilities {
     graphics_flags: false,
     // macOS has no such limit for other programs.
     ram_limit: false,
-    // Only by recording what the app plays, which a launcher shouldn't ask for.
-    mute: false,
+    mute: true,
     // No app may make the window of another one see-through.
     unseen_visits: false,
 };

@@ -110,7 +110,7 @@ makensis installer\tandem.nsi
 
 The program and the installer are then in `target/release`. It installs for your Windows user only and needs no administrator rights.
 
-A version for macOS 14 and newer is being made. It isn't released, and nobody has tried it with Roblox accounts yet. On a Mac with the Xcode command line tools, `scripts/mac/package.sh` makes the app and its DMG, and `installer/mac/SIGNING.md` says what is missing to give it to others. What belongs to one system only is in `src/platform`.
+A version for macOS 14.2 and newer is being made. It isn't released, and nobody has tried it with Roblox accounts yet. On a Mac with the Xcode command line tools, `scripts/mac/package.sh` makes the app and its DMG, and `installer/mac/SIGNING.md` says what is missing to give it to others. What belongs to one system only is in `src/platform`.
 
 The tests run with `cargo test`. `cargo run --features demo --example demo -- "home=usual"` opens the window with made-up accounts, without Roblox and without your data. `src/demo.rs` says what else it can show. After changing dependencies, `node scripts/third-party.mjs` writes `THIRD-PARTY.md` again; that needs [Node.js](https://nodejs.org).
 
