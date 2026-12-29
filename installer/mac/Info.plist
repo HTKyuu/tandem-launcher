@@ -25,14 +25,12 @@
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>14.2</string>
+	<string>14.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
-	<!-- macOS counts what a program asks for to the app that started it. Without the
-	     camera and microphone texts it would end a Roblox that wants to use voice chat.
-	     The launcher itself never uses these two. -->
-	<key>NSAudioCaptureUsageDescription</key>
-	<string>Hidden Roblox windows are muted this way. Nothing is recorded.</string>
+	<!-- macOS counts what a program asks for to the app that started it. Without these
+	     two it would end a Roblox that wants to use voice chat. The launcher itself
+	     never uses them. -->
 	<key>NSCameraUsageDescription</key>
 	<string>Roblox, which was opened here, wants to use the camera.</string>
 	<key>NSMicrophoneUsageDescription</key>

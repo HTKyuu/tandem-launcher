@@ -14,7 +14,7 @@ PROGRAM="tandem-launcher"
 IDENTIFIER="${TANDEM_IDENTIFIER:-com.tandemlauncher.app}"
 IDENTITY="${SIGN_IDENTITY:--}"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-export MACOSX_DEPLOYMENT_TARGET=14.2
+export MACOSX_DEPLOYMENT_TARGET=14.0
 
 case "${1:-universal}" in
   universal) ARCHS=(arm64 x86_64) ;;

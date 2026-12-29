@@ -1393,14 +1393,16 @@ mod tests {
         };
         assert!(test.launcher.play(&[1], 1818, None).await);
         sleep(Duration::from_secs(120)).await;
-        assert_eq!(limits(), [Some(150 << 20)]);
+        // Where there is no limit, a saved one from another system does nothing.
+        let given = |limit| Vec::from_iter(ABILITIES.ram_limit.then_some(limit));
+        assert_eq!(limits(), given(Some(150 << 20)));
 
         test.set(|settings| settings.ram_limit = Some(200)).await;
         sleep(Duration::from_secs(1)).await;
-        assert_eq!(limits(), [Some(200 << 20)]);
+        assert_eq!(limits(), given(Some(200 << 20)));
         test.set(|settings| settings.ram_limit = None).await;
         sleep(Duration::from_secs(1)).await;
-        assert_eq!(limits(), [None]);
+        assert_eq!(limits(), given(None));
     }
 
     #[tokio::test(start_paused = true)]

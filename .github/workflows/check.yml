@@ -21,8 +21,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # These two need a real graphics card, which the computers of GitHub don't
+          # have. They have to run before a release, on a PC.
           - name: Windows
             runner: windows-2025
+            leave_out: >-
+              --skip every_part_of_a_graphics_card_counts
+              --skip a_picture_has_only_the_inside_and_the_size_for_clicks
           - name: macOS Apple chip
             runner: macos-15
           - name: macOS Intel
@@ -46,7 +51,7 @@ jobs:
           rustup default 1.100.1
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets --features demo
-      - run: cargo test --locked --all-targets
+      - run: cargo test --locked --all-targets -- ${{ matrix.leave_out }}
       - run: bash scripts/demo-smoke.sh
       - uses: actions/upload-artifact@v7
         if: always()
@@ -57,7 +62,8 @@ jobs:
 
   mac-app:
     name: Mac app
-    runs-on: macos-15
+    # It makes the app for both chips. Those with an Apple chip are often all taken.
+    runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
