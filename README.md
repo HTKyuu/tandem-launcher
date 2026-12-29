@@ -11,7 +11,24 @@ It doesn't change Roblox's program and puts no code into it. It only presses key
 1. Open the [newest release](https://github.com/HTKyuu/tandem-launcher/releases/latest) and download the file that ends in `setup.exe`.
 2. Start it. The app isn't signed, so Windows may show a blue warning. If you want to go on, choose **More info** and then **Run anyway**.
 
-It is free, for Windows only, and needs no administrator rights.
+It is free and needs no administrator rights.
+
+### Test version for Mac
+
+For macOS 14 and newer, on Apple chips and Intel. It opens on a Mac, but **nobody has tried it with Roblox accounts yet**. It is a pre-release, so look for the file that ends in `.dmg` in the [list of all releases](https://github.com/HTKyuu/tandem-launcher/releases).
+
+1. Open the DMG and drag the app to Applications.
+2. Open it. macOS blocks it, because it isn't signed. If you want to go on, open **System Settings > Privacy & Security** and choose **Open Anyway**.
+3. macOS may ask about the keychain. The key that your logins are encrypted with is kept there.
+
+What is different on a Mac:
+
+- Hidden accounts keep their sound. There are no *Potato graphics*, no RAM limit, no Vulkan and no graphics use.
+- Automations need your permission in the system settings, and a hidden window shows up while one uses it.
+- **Quit** in the Dock ends the launcher at once and leaves Roblox open. Cmd+Q asks first and closes Roblox, as on Windows.
+- Everything is saved in `~/Library/Application Support/com.tandemlauncher.app`.
+
+The rest of this page is about Windows.
 
 ## Use it
 
@@ -66,7 +83,7 @@ If you show such an account, it keeps Vulkan and the cap. Choose **Rejoin server
 
 ## Limits
 
-- Windows only. Tested on Windows 11.
+- Tested on Windows 11. For Macs there is only the [test version](#test-version-for-mac).
 - Roblox's login page is shown with WebView2 from Microsoft. Windows 11 has it. If it is missing on Windows 10, install the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) once.
 - If Roblox was open before the launcher, close Roblox once. Until then the launcher can't start accounts.
 - Don't open Roblox yourself while an account is starting: the launcher could take that window for the account's.
@@ -110,7 +127,7 @@ makensis installer\tandem.nsi
 
 The program and the installer are then in `target/release`. It installs for your Windows user only and needs no administrator rights.
 
-A version for macOS 14 and newer is being made. It isn't released, and nobody has tried it with Roblox accounts yet. On a Mac with the Xcode command line tools, `scripts/mac/package.sh` makes the app and its DMG, and `installer/mac/SIGNING.md` says what is missing to give it to others. What belongs to one system only is in `src/platform`.
+On a Mac with the Xcode command line tools, `scripts/mac/package.sh` makes the app and its DMG, and `installer/mac/SIGNING.md` says what is missing to give it to others. What belongs to one system only is in `src/platform`.
 
 The tests run with `cargo test`. `cargo run --features demo --example demo -- "home=usual"` opens the window with made-up accounts, without Roblox and without your data. `src/demo.rs` says what else it can show. After changing dependencies, `node scripts/third-party.mjs` writes `THIRD-PARTY.md` again; that needs [Node.js](https://nodejs.org).
 
