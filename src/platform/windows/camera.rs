@@ -28,20 +28,12 @@ use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{Error, Interface, Result, factory};
 
-use crate::quiet::Client;
-use crate::visit::{Hands, Posed, hands};
+use crate::platform::Picture;
+use crate::platform::quiet::Client;
+use crate::platform::visit::{Hands, Posed, hands};
 
 /// The first picture comes much faster, unless nothing is drawn there.
 const WITHIN: Duration = Duration::from_secs(1);
-
-/// Only what is inside the window, without its frame.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Picture {
-    pub width: u32,
-    pub height: u32,
-    /// Four bytes for each pixel: blue, green, red and 255.
-    pub bgra: Vec<u8>,
-}
 
 /// Holds one window in the size for clicks at a time.
 #[derive(Default)]
@@ -241,7 +233,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    use crate::quiet::tests::{HIDDEN, Helper, SHOWN, soon};
+    use crate::platform::quiet::tests::{HIDDEN, Helper, SHOWN, soon};
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
     fn area(window: HWND) -> RECT {

@@ -12,7 +12,7 @@ use tokio::time::{Instant, timeout_at};
 
 use super::{Entry, Inner, Phase, Sessions, Starter, locked, now_ms};
 use crate::model::automation::{Automation, Step, owner};
-use crate::visit::Press;
+use crate::platform::Press;
 
 /// How an automation goes.
 #[derive(Clone, Debug, PartialEq, Eq)]

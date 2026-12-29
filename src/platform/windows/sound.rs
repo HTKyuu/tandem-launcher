@@ -23,7 +23,7 @@ use windows::Win32::System::Com::{
 };
 use windows::core::Interface;
 
-use crate::processes::{Process, ROBLOX};
+use crate::platform::processes::{Process, ROBLOX};
 
 const END_WITHIN: Duration = Duration::from_secs(1);
 
@@ -352,7 +352,7 @@ mod tests {
         fn start(program: &Path) -> Option<Player> {
             let mut child = Command::new(program)
                 .args([
-                    "sound::tests::helper",
+                    "platform::windows::sound::tests::helper",
                     "--exact",
                     "--ignored",
                     "--nocapture",

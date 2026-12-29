@@ -6,7 +6,7 @@ mod automation;
 mod dock;
 mod draw;
 mod face;
-mod field;
+pub mod field;
 mod friends;
 mod games;
 mod groups;
@@ -35,17 +35,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
-    AnyElement, AnyView, App, ClipboardItem, Context, Div, FocusHandle, KeyDownEvent,
+    AnyElement, AnyView, App, ClipboardItem, Context, Div, FocusHandle, KeyDownEvent, MouseButton,
     MouseDownEvent, Render, Role, ScrollHandle, SharedString, WeakEntity, Window,
     WindowControlArea, div, prelude::*, px, relative,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::HWND;
 
 use crate::app::snapshot::Snapshot;
 use crate::app::{Backend, Event};
 use crate::model::Account;
-use crate::shell::glass::{self, Behind};
+use crate::platform::shell::glass;
+use crate::platform::{Behind, HAS_MENU_BAR};
 use draw::{Glide, Spot, Spots, mark, moved};
 use icons::{Icon, icon};
 use menu::{Act, Menu};
@@ -56,6 +55,10 @@ use theme::{Colors, Look};
 
 const FONT: &str = "Onest";
 pub const TITLE_BAR: f32 = 50.;
+/// Where the title starts on macOS, right of the buttons of the window.
+const BESIDE_THE_LIGHTS: f32 = 84.;
+/// Where those are, so that they are in the middle of the title bar.
+pub const LIGHTS: (f32, f32) = (18., 18.);
 const EVERY: Duration = Duration::from_secs(1);
 const COPIED: Duration = Duration::from_millis(1500);
 /// Roblox gets 5 seconds to close by itself.
@@ -135,7 +138,7 @@ pub fn prepare(cx: &mut App) {
     ];
     let fonts = fonts.map(Cow::Borrowed).to_vec();
     if let Err(error) = cx.text_system().add_fonts(fonts) {
-        // Then the texts are in the font of Windows.
+        // Then the texts are in the font of the system.
         eprintln!("the font can't be used: {error}");
     }
     field::bind_keys(cx);
@@ -159,7 +162,7 @@ impl Root {
                 root.cancel_drag(cx);
             }
             if is_active {
-                // Something in Windows may be different now.
+                // Something in the system may be different now.
                 root.behind = None;
                 root.backend.check_again();
                 root.ask_preview(cx);
@@ -335,9 +338,7 @@ impl Root {
         let behind = (Behind::at(transparency, allowed), !look.light);
         if self.behind != Some(behind) {
             self.behind = Some(behind);
-            if let Some(handle) = hwnd(window) {
-                glass::put_behind(handle, behind.0, behind.1);
-            }
+            glass::put_behind(window, behind.0, behind.1);
         }
     }
 
@@ -697,6 +698,11 @@ impl Root {
         let c = self.look.page;
         let is_maximized = window.is_maximized();
         let faces = self.draw_faces(window, cx);
+        // macOS draws its own ones at the left, but not in full screen.
+        let left = match HAS_MENU_BAR && !window.is_fullscreen() {
+            true => BESIDE_THE_LIGHTS,
+            false => 18.5,
+        };
         let button = |id: &'static str, label: &'static str, shape, area| {
             icon_button(id, &c, label, shape)
                 .w(px(32.))
@@ -717,9 +723,18 @@ impl Root {
             .items_center()
             .gap(px(8.))
             .h(px(TITLE_BAR))
-            .pl(px(18.5))
+            .pl(px(left))
             .pr(px(10.))
             .window_control_area(WindowControlArea::Drag)
+            // Only Windows moves the window by itself there.
+            .when(HAS_MENU_BAR, |bar| {
+                bar.on_mouse_down(MouseButton::Left, |event, window, _| {
+                    match event.click_count {
+                        2 => window.titlebar_double_click(),
+                        _ => window.start_window_move(),
+                    }
+                })
+            })
             .child(
                 div()
                     .flex()
@@ -732,19 +747,21 @@ impl Root {
                     .child("Tandem Launcher"),
             )
             .child(faces)
-            .child(
-                div()
-                    .flex()
-                    .gap(px(2.))
-                    .child(button(
-                        "minimize",
-                        "Minimize",
-                        Icon::Minimize,
-                        WindowControlArea::Min,
-                    ))
-                    .child(button("maximize", label, shape, WindowControlArea::Max))
-                    .child(button("close", "Close", Icon::X, WindowControlArea::Close)),
-            )
+            .when(!HAS_MENU_BAR, |bar| {
+                bar.child(
+                    div()
+                        .flex()
+                        .gap(px(2.))
+                        .child(button(
+                            "minimize",
+                            "Minimize",
+                            Icon::Minimize,
+                            WindowControlArea::Min,
+                        ))
+                        .child(button("maximize", label, shape, WindowControlArea::Max))
+                        .child(button("close", "Close", Icon::X, WindowControlArea::Close)),
+                )
+            })
     }
 
     fn navigation(&mut self, cx: &mut Context<Root>) -> impl IntoElement + use<> {
@@ -954,14 +971,6 @@ fn measure_to(spot: Spot) -> impl IntoElement {
 fn is_light(window: &Window) -> bool {
     use gpui::WindowAppearance::{Light, VibrantLight};
     matches!(window.appearance(), Light | VibrantLight)
-}
-
-pub fn hwnd(window: &Window) -> Option<HWND> {
-    // There is another method with this name on it.
-    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
-        RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut _)),
-        _ => None,
-    }
 }
 
 /// The time on the clock, as the backend counts it.

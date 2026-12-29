@@ -15,7 +15,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 use crate::link::{Goal, Target};
 use crate::log_reader::LogEvent;
-use crate::visit::Press;
+use crate::platform::Press;
 use automations::Automations;
 use heard::Heard;
 use rejoin::{Again, Tries};
@@ -99,6 +99,8 @@ pub struct Running {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlayError {
     LoginExpired,
+    /// The system doesn't let the app read them, see `Store::is_locked`.
+    LoginsLocked,
     /// Only if the app quits while it waits because of that.
     TooManyRequests,
     NoConnection,

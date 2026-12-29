@@ -1,0 +1,75 @@
+# Checks every system and makes the Mac app to try out. It publishes nothing: what it
+# makes is only attached to its own run, for a week.
+name: Check
+
+on:
+  push:
+    branches: [main, macos-support]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            runner: windows-2025
+          - name: macOS Apple chip
+            runner: macos-15
+          - name: macOS Intel
+            runner: macos-15-intel
+          # Once there is src/platform/linux:
+          # - name: Linux
+          #   runner: ubuntu-24.04
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # The one the app is made with.
+      - run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt
+          rustup default 1.100.1
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets --features demo
+      - run: cargo test --locked --all-targets
+      - run: bash scripts/demo-smoke.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pictures of ${{ matrix.name }}
+          path: target/demo-smoke/*.png
+          retention-days: 7
+
+  mac-app:
+    name: Mac app
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install 1.100.1 --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
+          rustup default 1.100.1
+      - run: bash scripts/mac/package.sh
+      - run: bash scripts/mac/try-app.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Tandem Launcher for macOS, not signed
+          path: target/mac-package/*.dmg
+          retention-days: 7

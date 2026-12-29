@@ -348,6 +348,7 @@ fn write(file: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt;
     use std::thread;
     use std::time::Duration;
@@ -555,6 +556,8 @@ mod tests {
         assert!(test.is_as_before());
     }
 
+    // Only there a program can keep others from a file.
+    #[cfg(windows)]
     #[test]
     fn what_cant_be_undone_yet_is_not_forgotten() {
         let test = Test::new();
@@ -575,6 +578,8 @@ mod tests {
         assert!(test.is_as_before());
     }
 
+    // Only there a program can keep others from a file.
+    #[cfg(windows)]
     #[test]
     fn a_file_that_is_blocked_for_a_moment_is_put_back_all_the_same() {
         let test = Test::new();

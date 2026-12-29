@@ -9,14 +9,16 @@ use std::time::Instant;
 use gpui::{Context, Div, Entity, Focusable, Hsla, KeyDownEvent, Window, div, prelude::*, px};
 use gpui::{ModifiersChangedEvent, Role, Toggled};
 
+use super::dock::small_button;
 use super::field::{self, Field};
 use super::motion::out;
-use super::parts::{Press, press};
+use super::parts::{Press, Pressed, press};
 use super::stay::Stay;
 use super::store::Change;
 use super::theme::Colors;
 use super::{Root, Tab, now_ms, words};
 use crate::model::automation::{Automation, Key, Step};
+use crate::platform::{NAME, Permission};
 use crate::sessions::automations::Progress;
 
 /// Longer names are cut when they are typed in.
@@ -320,10 +322,40 @@ impl Root {
         self.tab == Tab::Automation && (is_any_on || self.wants_preview())
     }
 
+    /// What to do about a permission that is missing. None if the person gave it.
+    fn ask_row(&self, permission: Permission, c: &Colors, cx: &mut Context<Root>) -> Option<Div> {
+        let state = self.store.state()?;
+        if !state.missing.contains(&permission) {
+            return None;
+        }
+        let (id, text) = match permission {
+            Permission::Input => (
+                "allow-input",
+                format!("{NAME} doesn't let Tandem Launcher press keys yet."),
+            ),
+            Permission::Pictures => (
+                "allow-pictures",
+                format!("{NAME} doesn't let Tandem Launcher see Roblox windows yet."),
+            ),
+        };
+        let ask = cx.listener(move |root, _: &Pressed, _, _| root.backend.ask_for(permission));
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(div().flex_1().min_w_0().text_color(c.mute).child(text));
+        Some(row.child(small_button(id, c, "Allow").on_press(ask)))
+    }
+
     pub fn draw_automation(&mut self, window: &mut Window, cx: &mut Context<Root>) -> Div {
-        match self.opened().cloned() {
+        let allow = self.ask_row(Permission::Input, &self.look.page, cx);
+        let page = match self.opened().cloned() {
             Some(automation) => self.draw_inside(&automation, window, cx),
             None => self.draw_automations(window, cx),
+        };
+        match allow {
+            Some(allow) => div().child(allow.mb(px(14.))).child(page),
+            None => page,
         }
     }
 

@@ -51,6 +51,9 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
     /// Puts the items on those of the accounts that are saved. Answers once it has
     /// begun. False if it hasn't, and the notice says why.
     pub async fn wear(self: &Arc<Self>, users: &[u64], items: &[ItemId], is_all: bool) -> bool {
+        if self.is_locked().await {
+            return false;
+        }
         let look = match self.look(items, is_all).await {
             Ok(look) => look,
             Err(error) => {

@@ -1,8 +1,7 @@
 //! What each account uses, as the window gets it.
 
-use windows::Win32::Foundation::RECT;
-
-use crate::meter::Reading;
+use crate::platform::Reading;
+pub use crate::platform::WindowSize;
 
 const GB: u64 = 1024 * 1024 * 1024;
 /// So much stays free for everything else.
@@ -35,22 +34,6 @@ pub struct Load {
 pub struct Details {
     pub pid: u32,
     pub window: Option<WindowSize>,
-}
-
-/// In pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WindowSize {
-    pub width: u32,
-    pub height: u32,
-}
-
-impl WindowSize {
-    pub fn of(area: RECT) -> Option<WindowSize> {
-        Some(WindowSize {
-            width: u32::try_from(area.right - area.left).ok()?,
-            height: u32::try_from(area.bottom - area.top).ok()?,
-        })
-    }
 }
 
 impl Load {
@@ -98,7 +81,7 @@ fn room_for(free: u64, reserved: &[u64]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meter::ClientUse;
+    use crate::platform::ClientUse;
 
     fn client(pid: u32, reserved: u64) -> ClientUse {
         ClientUse {
@@ -160,17 +143,5 @@ mod tests {
         };
         let load = Load::new(&[(1, 10), (2, 20)], &reading);
         assert_eq!(load.total_cpu, 100.0);
-    }
-
-    #[test]
-    fn a_window_is_as_large_as_its_area() {
-        let area = RECT {
-            left: -900,
-            top: 40,
-            right: -84,
-            bottom: 678,
-        };
-        let size = WindowSize::of(area).unwrap();
-        assert_eq!((size.width, size.height), (816, 638));
     }
 }

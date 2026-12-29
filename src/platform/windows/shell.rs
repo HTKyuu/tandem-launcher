@@ -4,6 +4,7 @@ pub mod autostart;
 pub mod desk;
 pub mod glass;
 pub mod message;
+pub mod window;
 
 /// A text for Windows, with the zero at its end.
 pub(crate) fn wide(text: &str) -> Vec<u16> {

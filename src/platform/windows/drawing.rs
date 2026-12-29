@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
 };
 
-use crate::quiet::{is_visible, windows_to_hide};
+use crate::platform::quiet::{is_visible, windows_to_hide};
 
 #[derive(Default)]
 pub struct Drawing {

@@ -180,7 +180,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lock::LockState;
+    use crate::platform::LockState;
 
     fn state(revision: u64, transparency: u8, names: &[&str]) -> Snapshot {
         let account = |(i, name): (usize, &&str)| Account {
@@ -199,6 +199,7 @@ mod tests {
             revision,
             autostart: false,
             windows_transparency: true,
+            missing: Vec::new(),
             lock: LockState::Held,
             running: Vec::new(),
             automations: Vec::new(),

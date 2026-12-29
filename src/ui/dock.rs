@@ -19,8 +19,8 @@ use super::reorder::{self, lines, nearest};
 use super::store::Change;
 use super::theme::{Colors, shadow};
 use super::{Root, Tab, full_name, measure_to, tip};
-use crate::lock::LockState;
 use crate::model::{Account, Game};
+use crate::platform::LockState;
 
 const MOST_FACES: usize = 5;
 const CLOSE_ROBLOX_ONCE: &str = "Close Roblox once so several windows can work.";
@@ -1401,7 +1401,9 @@ impl Root {
         cx: &mut Context<Root>,
     ) {
         let held = event.keystroke.modifiers;
-        if !held.control || held.shift || held.alt || held.platform || self.dock.drag.is_some() {
+        // Ctrl on Windows and Command on macOS, and nothing else with it.
+        let is_only = held.secondary(cx) && held.control != held.platform;
+        if !is_only || held.shift || held.alt || self.dock.drag.is_some() {
             return;
         }
         let ids: Vec<u64> = self.players().iter().map(|one| one.user_id).collect();

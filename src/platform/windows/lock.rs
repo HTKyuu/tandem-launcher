@@ -10,17 +10,12 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::HSTRING;
 
+use crate::platform::LockState;
+
 /// The name of the mutex the Roblox client uses.
 pub const ROBLOX_LOCK: &str = "ROBLOX_singletonMutex";
 
 const RETRY_EVERY: Duration = Duration::from_secs(2);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LockState {
-    Held,
-    /// Someone else has the lock, usually a Roblox window that is already open.
-    Busy,
-}
 
 pub struct Lock {
     state: watch::Receiver<LockState>,

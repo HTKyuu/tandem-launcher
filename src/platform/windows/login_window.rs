@@ -47,7 +47,7 @@ use windows_for_webview2::Win32::UI::WindowsAndMessaging::{
 };
 use windows_for_webview2::core::{HSTRING, Interface, PCWSTR, PWSTR, Result, w};
 
-use super::{LOGIN_PAGE, allowed};
+use crate::login::{LOGIN_PAGE, allowed};
 use crate::model::Secret;
 use crate::web::SESSION_COOKIE;
 

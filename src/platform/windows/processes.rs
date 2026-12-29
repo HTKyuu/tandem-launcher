@@ -8,11 +8,11 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use std::{env, fs};
 
 use tokio::task::spawn_blocking;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{sleep, timeout};
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
 use windows::Win32::Foundation::{
     ERROR_NO_MORE_FILES, HANDLE, HWND, LPARAM, UNICODE_STRING, WAIT_TIMEOUT, WPARAM,
@@ -34,7 +34,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PWSTR};
 
 use crate::model::Secret;
-use crate::quiet::{is_hidden_by_us, is_visible, with_own_window};
+use crate::platform::quiet::{is_hidden_by_us, is_visible, with_own_window};
+use crate::platform::starting::new_after;
+pub use crate::platform::starting::{Client, StartError};
 
 pub(crate) const ROBLOX: &str = "RobloxPlayerBeta.exe";
 /// Runs while Roblox updates itself.
@@ -51,25 +53,6 @@ const CLOSE_WITHIN: Duration = Duration::from_secs(5);
 /// How long Windows may take to end a client.
 const END_WITHIN: Duration = Duration::from_secs(1);
 const CHECK_EVERY: Duration = Duration::from_millis(100);
-const START_WAITS: Waits = Waits {
-    every: Duration::from_millis(250),
-    alive: Duration::from_secs(2),
-    limit: Duration::from_secs(120),
-};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StartError {
-    NotInstalled,
-    TimedOut,
-}
-
-struct Waits {
-    every: Duration,
-    /// How long a new process has to live to count. Some end right away.
-    alive: Duration,
-    limit: Duration,
-}
-
 /// The process ids of all Roblox clients, oldest first, but without those that
 /// Roblox started for the tray. None if Windows can't tell.
 pub async fn clients() -> Option<Vec<u32>> {
@@ -156,15 +139,6 @@ pub(crate) fn list(name: &str) -> Option<Vec<u32>> {
     }
 }
 
-/// A client that was started.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Client {
-    pub pid: u32,
-    /// The program that was started is the client itself, and didn't start another
-    /// one for it.
-    pub is_direct: bool,
-}
-
 /// Opens the link and returns the new Roblox client once it stays.
 ///
 /// Start one at a time: two at once could both get the same process id.
@@ -197,38 +171,25 @@ async fn spawn(link: &Secret) -> Option<u32> {
     spawning.await.ok().flatten()
 }
 
-/// The new process there is after `open`, and what that gave. Every process
-/// from before counts as old, also one that an earlier start gave up on.
-async fn new_after<T>(
-    list: impl Fn() -> Option<Vec<u32>>,
-    open: impl Future<Output = Option<T>>,
-) -> Result<(u32, T), StartError> {
-    // Without this list an open client would be taken for the new one.
-    let old = first_list(&list, START_WAITS).await?;
-    let opened = open.await.ok_or(StartError::NotInstalled)?;
-    let pid = wait_for_new(old, list, START_WAITS).await?;
-    Ok((pid, opened))
-}
-
-/// The processes there are before the start.
-async fn first_list(
-    list: impl Fn() -> Option<Vec<u32>>,
-    waits: Waits,
-) -> Result<Vec<u32>, StartError> {
-    let started = Instant::now();
-    loop {
-        if let Some(old) = list() {
-            return Ok(old);
-        }
-        if started.elapsed() >= waits.limit {
-            return Err(StartError::TimedOut);
-        }
-        sleep(waits.every).await;
-    }
-}
-
 /// The folder of the Roblox that `start` opens.
-pub fn version_folder(local: &Path) -> Option<PathBuf> {
+pub fn current_version() -> Option<PathBuf> {
+    version_folder(Path::new(&env::var_os("LOCALAPPDATA")?))
+}
+
+/// Whether a version of the Roblox player was installed since then. Studio's
+/// versions are in the same folder. `roblox` is Roblox's own one.
+pub fn newer_version(roblox: &Path, since: SystemTime) -> bool {
+    let versions = fs::read_dir(roblox.join("Versions"));
+    versions.into_iter().flatten().flatten().any(|version| {
+        let version = version.path();
+        let created = version.metadata().and_then(|version| version.created());
+        created.is_ok_and(|at| at >= since)
+            && version.join(ROBLOX).is_file()
+            && !version.join("RobloxStudioBeta.exe").exists()
+    })
+}
+
+fn version_folder(local: &Path) -> Option<PathBuf> {
     Some(newest_roblox(local)?.parent()?.to_path_buf())
 }
 
@@ -258,44 +219,6 @@ fn newest_roblox(local: &Path) -> Option<PathBuf> {
         .filter_map(|program| Some((program.metadata().ok()?.modified().ok()?, program)))
         .max()
         .map(|(_, program)| program)
-}
-
-/// Waits for a process that isn't in `old`. Of several it takes the newest one
-/// that stays alive.
-async fn wait_for_new(
-    mut old: Vec<u32>,
-    list: impl Fn() -> Option<Vec<u32>>,
-    waits: Waits,
-) -> Result<u32, StartError> {
-    let started = Instant::now();
-    // The newest one is last.
-    let mut new: Vec<(u32, Instant)> = Vec::new();
-    loop {
-        let in_time = started.elapsed() < waits.limit;
-        if let Some(running) = list() {
-            // Windows may give the id of an ended process to a new one.
-            old.retain(|pid| running.contains(pid));
-            new.retain(|(pid, _)| running.contains(pid));
-            for pid in running {
-                let known = old.contains(&pid) || new.iter().any(|(other, _)| *other == pid);
-                if in_time && !known {
-                    new.push((pid, Instant::now()));
-                }
-            }
-            if let Some((pid, seen)) = new.last()
-                && seen.elapsed() >= waits.alive
-            {
-                return Ok(*pid);
-            }
-        }
-        // One that came just in time still gets the chance to stay alive, but
-        // the list may fail from now on.
-        let hard_end = waits.limit + 2 * waits.alive;
-        if !in_time && new.is_empty() || started.elapsed() >= hard_end {
-            return Err(StartError::TimedOut);
-        }
-        sleep(waits.every).await;
-    }
 }
 
 /// Closes a Roblox client: first through its windows, and if that takes too
@@ -483,11 +406,13 @@ fn private_part(memory: &PROCESS_MEMORY_COUNTERS_EX2) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::starting::{START_WAITS, first_list, wait_for_new};
     use std::fs::File;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::process::Child;
     use std::thread;
     use std::time::SystemTime;
+    use tokio::time::Instant;
 
     use windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -498,8 +423,42 @@ mod tests {
 
     const SOON: Duration = Duration::from_secs(5);
     const HELPER_MODE: &str = "TANDEM_TEST_HELPER";
-    const HELPER_ARGS: [&str; 3] = ["--exact", "processes::tests::helper", "--ignored"];
+    const HELPER_ARGS: [&str; 3] = [
+        "--exact",
+        "platform::windows::processes::tests::helper",
+        "--ignored",
+    ];
     const CLOSED_ITSELF: i32 = 7;
+
+    #[test]
+    fn sees_a_player_that_was_just_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let versions = dir.path().join("Versions");
+        fs::create_dir(&versions).unwrap();
+        let install = |version: &str, programs: &[&str]| {
+            let folder = versions.join(version);
+            fs::create_dir(&folder).unwrap();
+            for program in programs {
+                fs::write(folder.join(program), "").unwrap();
+            }
+        };
+        let now = SystemTime::now();
+        let before = now - Duration::from_secs(60);
+        assert!(!newer_version(&dir.path().join("missing"), before));
+
+        install("version-a", &["RobloxStudioBeta.exe"]);
+        install(
+            "version-b",
+            &["RobloxStudioBeta.exe", "RobloxPlayerBeta.exe"],
+        );
+        install("version-c", &[]);
+        fs::write(versions.join("RobloxPlayerBeta.exe"), "").unwrap();
+        assert!(!newer_version(dir.path(), before));
+
+        install("version-d", &["RobloxPlayerBeta.exe"]);
+        assert!(newer_version(dir.path(), before));
+        assert!(!newer_version(dir.path(), now + Duration::from_secs(60)));
+    }
 
     #[test]
     fn an_older_windows_does_not_tell_the_private_part() {

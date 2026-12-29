@@ -15,30 +15,28 @@ use std::time::Duration;
 
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{mpsc, oneshot, watch};
-use windows::Win32::Foundation::{POINT, RECT};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-};
 
 use crate::avatars::{Dressing, Item};
-use crate::camera::{Camera, Picture};
 use crate::friends::Friending;
-use crate::lock::{Lock, LockState};
 use crate::log_view::{LogPart, Progress};
 use crate::login;
-use crate::meter::Meter;
 use crate::model::preset::ItemId;
 use crate::model::{Closing, Settings};
-use crate::quiet::{Client, WindowArea};
+use crate::platform::LockState;
+use crate::platform::Picture;
+use crate::platform::camera::Camera;
+use crate::platform::lock::Lock;
+use crate::platform::quiet::Client;
+use crate::platform::shell::{autostart, glass};
+use crate::platform::visit;
+use crate::platform::{ENDS_AT_ONCE, Meter, Permission, meter, permissions};
 use crate::requests::Requests;
 use crate::sessions::roblox::RobloxStarter;
-use crate::shell::{autostart, glass};
 use crate::storage::Store;
-use crate::visit;
 use crate::web::Web;
 use launcher::{Computer, Launcher};
 use snapshot::{SavedSettings, Snapshot};
-use usage::{Details, Load, WindowSize};
+use usage::{Details, Load};
 
 /// What the window hears without asking.
 #[derive(Clone, Debug)]
@@ -118,6 +116,8 @@ pub trait Backend: Send + Sync + 'static {
     fn picture(&self, url: String) -> Answer<Option<Vec<u8>>>;
     /// Something in Windows may have changed. The state comes again.
     fn check_again(&self);
+    /// The system asks the person to allow it, or shows where they can.
+    fn ask_for(&self, permission: Permission);
     /// Whether closing the window only hides it.
     fn closes_to_tray(&self) -> bool;
     /// How many accounts are running.
@@ -128,6 +128,9 @@ pub trait Backend: Send + Sync + 'static {
     /// The app ends now, maybe because Windows shuts down.
     fn end(&self);
 }
+
+/// How long the system has to wait for the app if it ends it at once.
+const ENDS_WITHIN: Duration = Duration::from_secs(5);
 
 /// The real one.
 pub struct App {
@@ -161,6 +164,11 @@ impl Computer for ThisComputer {
 
     fn windows_transparency(&self) -> bool {
         glass::windows_transparency()
+    }
+
+    fn missing(&self) -> Vec<Permission> {
+        let all = [Permission::Input, Permission::Pictures].into_iter();
+        all.filter(|&one| !permissions::has(one)).collect()
     }
 }
 
@@ -210,7 +218,7 @@ impl App {
         let refreshed = launcher.clone();
         runtime.spawn(async move { refreshed.refresh().await });
 
-        let meter = Arc::new(Meter::start());
+        let meter = Arc::new(meter::start());
         drop(_here);
         Arc::new(App {
             runtime,
@@ -385,11 +393,7 @@ impl Backend for App {
         let pid = self.starter.pid(user_id);
         self.answer_blocking(move || {
             let pid = pid?;
-            let window = match Client::open(pid)?.window_area() {
-                Some(WindowArea::Exact(area)) => WindowSize::of(area),
-                Some(WindowArea::Maximized(before)) => screen_with(before),
-                None => None,
-            };
+            let window = Client::open(pid)?.window_size();
             Some(Details { pid, window })
         })
     }
@@ -433,6 +437,11 @@ impl Backend for App {
         self.launcher.check_again();
     }
 
+    fn ask_for(&self, permission: Permission) {
+        self.runtime
+            .spawn_blocking(move || permissions::ask(permission));
+    }
+
     fn closes_to_tray(&self) -> bool {
         self.launcher.store.saved().settings.closing == Closing::Tray
     }
@@ -464,24 +473,29 @@ impl Backend for App {
     }
 
     fn end(&self) {
+        if ENDS_AT_ONCE {
+            self.finish_now();
+        }
         self.starter.end();
     }
 }
 
-/// The size of the screen the middle of this area is on, without the taskbar.
-fn screen_with(area: RECT) -> Option<WindowSize> {
-    let middle = POINT {
-        x: area.left.midpoint(area.right),
-        y: area.top.midpoint(area.bottom),
-    };
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `info` says its size and outlives the call.
-    unsafe {
-        let screen = MonitorFromPoint(middle, MONITOR_DEFAULTTONEAREST);
-        GetMonitorInfoW(screen, &mut info).as_bool()
+impl App {
+    /// The part of `quit` that can't wait for the next start: a renewed login is saved,
+    /// a key that is just pressed is let go, and a window gets its size back. Blocks
+    /// until that is done, but never for long. After `quit` there is nothing left.
+    fn finish_now(&self) {
+        self.launcher.begin_to_quit();
+        let (requests, camera) = (self.requests.clone(), self.camera.clone());
+        let (sender, done) = std::sync::mpsc::channel();
+        self.runtime.spawn(async move {
+            let put_back = tokio::task::spawn_blocking(move || {
+                drop(visit::hands());
+                camera.end();
+            });
+            let _ = tokio::join!(requests.finished(), put_back);
+            let _ = sender.send(());
+        });
+        let _ = done.recv_timeout(ENDS_WITHIN);
     }
-    .then(|| WindowSize::of(info.rcWork))?
 }

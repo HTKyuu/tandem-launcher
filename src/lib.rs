@@ -1,40 +1,32 @@
 pub mod app;
 pub mod avatars;
-pub mod camera;
 #[cfg(feature = "demo")]
 pub mod demo;
-pub mod drawing;
 pub mod friends;
 pub mod light;
 pub mod link;
-pub mod lock;
 pub mod log_reader;
 pub mod log_view;
 pub mod login;
-pub mod meter;
 pub mod model;
 pub mod pace;
-pub mod processes;
-pub mod quiet;
+pub mod platform;
 pub mod requests;
 pub mod sessions;
-pub mod shell;
-pub mod sound;
 pub mod storage;
 pub mod ui;
-pub mod visit;
 pub mod web;
 mod window;
 
-use std::env;
 use std::path::PathBuf;
 
 use tokio::sync::mpsc;
 
 use app::{App, Backend, Event};
-use lock::{Lock, ROBLOX_LOCK};
-use shell::desk::{Call, only_once};
-use shell::message;
+use platform::lock::{Lock, ROBLOX_LOCK};
+use platform::shell::desk::{Call, only_once};
+use platform::shell::message;
+use platform::{folders, processes};
 
 /// The name of the folder with what is saved, and what makes a second start find
 /// the first one.
@@ -81,6 +73,5 @@ pub fn run() {
 
 /// Where the app has always saved its things.
 fn folder() -> PathBuf {
-    let roaming = env::var_os("APPDATA").expect("Windows always sets it");
-    PathBuf::from(roaming).join(IDENTIFIER)
+    folders::data().join(IDENTIFIER)
 }

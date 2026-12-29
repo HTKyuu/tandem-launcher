@@ -6,7 +6,7 @@
 //! the price in that request is always 0.
 
 use serde_json::{Value, json};
-use windows::Win32::System::Com::CoCreateGuid;
+use uuid::Uuid;
 
 use super::*;
 use crate::avatars::{Asset, Avatar, Body, Group, Item, Piece, Step, kind};
@@ -330,10 +330,7 @@ impl Web {
 
         let mut session = Session::new(s);
         // One of its own for every request, so that Roblox knows them apart.
-        // SAFETY: It only makes a number.
-        let Ok(key) = (unsafe { CoCreateGuid() }) else {
-            return session.reply(Err(AccountError::Refused));
-        };
+        let key = Uuid::new_v4().to_string();
         let path = format!(
             "/marketplace-sales/v1/item/{}/purchase-item",
             piece.collectible
@@ -347,7 +344,7 @@ impl Web {
             "expectedPurchaserType": "User",
             "expectedSellerId": ROBLOX,
             "expectedSellerType": "User",
-            "idempotencyKey": format!("{key:?}").to_lowercase(),
+            "idempotencyKey": key,
         });
         let answer = self.post("apis", &path, &body, &mut session).await;
         session.reply(answer.and_then(|body| {

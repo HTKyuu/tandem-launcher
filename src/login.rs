@@ -1,8 +1,6 @@
 //! Adding an account: the person logs in on Roblox's own page in a separate
 //! window with a throwaway browser profile. Only the session cookie is kept.
 
-mod window;
-
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{env, fs, io, thread};
@@ -12,13 +10,13 @@ use tokio::time::timeout;
 use url::Url;
 
 use crate::model::{Account, Secret};
+use crate::platform::login_window::{self as window, Window};
 use crate::requests::{Requests, UnderWay};
 use crate::storage::Store;
 use crate::web::{Web, WebError};
 use crate::{IDENTIFIER, IS_REAL};
-use window::Window;
 
-const LOGIN_PAGE: &str = "https://www.roblox.com/login";
+pub(crate) const LOGIN_PAGE: &str = "https://www.roblox.com/login";
 const MOST_ACCOUNTS: usize = 999;
 const CHECK_EVERY: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 1000 });
 /// How often a login is checked again when the check itself failed.
@@ -37,6 +35,8 @@ pub enum LoginError {
     Web(WebError),
     /// Windows has no WebView2, which shows the login page.
     NoWebView,
+    /// The login couldn't be saved, see `Store::is_locked`.
+    Locked,
     /// The window or saving the login failed, with the reason.
     Window(String),
 }
@@ -54,6 +54,10 @@ pub async fn add_account(
         return Ok(None);
     };
 
+    // Nobody should log in for nothing.
+    if tokio::task::block_in_place(|| store.is_locked()) {
+        return Err(LoginError::Locked);
+    }
     let mut login = blocking(LoginWindow::open).await?;
     let result = login.wait(web, requests).await.and_then(|found| {
         found
@@ -227,7 +231,10 @@ fn remember(store: &Store, mut account: Account, session: &Secret) -> Result<Acc
     // without having one.
     store
         .set_session(account.user_id, session)
-        .map_err(window_error)?;
+        .map_err(|error| match store.is_locked() {
+            true => LoginError::Locked,
+            false => window_error(error),
+        })?;
     let saved = store.update(|saved| {
         let user_id = account.user_id;
         match saved.accounts.iter_mut().find(|a| a.user_id == user_id) {
@@ -306,9 +313,11 @@ fn window_error(error: impl ToString) -> LoginError {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(windows)]
     use std::fs::OpenOptions;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -766,6 +775,8 @@ mod tests {
         assert_eq!(found, expected);
     }
 
+    // Only there a program can keep others from a file.
+    #[cfg(windows)]
     #[test]
     fn a_profile_is_deleted_once_its_files_are_free() {
         let dir = tempdir().unwrap();

@@ -343,7 +343,7 @@ mod tests {
         let _window = only.listen(false, move |call| sender.send(call).unwrap());
 
         let second = Command::new(env::current_exe().unwrap())
-            .arg("shell::desk::tests::a_second_start_does_nothing_but_tell_the_first")
+            .arg("platform::windows::shell::desk::tests::a_second_start_does_nothing_but_tell_the_first")
             .arg("--exact")
             .env(NAME, &name)
             .status()

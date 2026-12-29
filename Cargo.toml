@@ -19,7 +19,6 @@ cookie = "0.18"
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
-raw-window-handle = "0.6"
 reqwest = { version = "0.13", default-features = false, features = [
   "http2",
   "native-tls",
@@ -31,6 +30,10 @@ tempfile = "3.27.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 unicode-segmentation = "1"
 url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 webview2-com = "0.39"
 windows = { version = "0.101", features = [
   "Wdk_System_Threading",
@@ -81,7 +84,27 @@ windows-for-webview2 = { package = "windows", version = "0.62", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+chacha20poly1305 = "0.10"
+dispatch2 = "0.3"
+# Fonts, and shaders that need no Xcode to build.
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-media = "0.3"
+objc2-foundation = "0.3"
+objc2-screen-capture-kit = "0.3"
+objc2-service-management = "0.3"
+objc2-web-kit = "0.3"
+raw-window-handle = "0.6"
+security-framework = "3"
+
 [dev-dependencies]
+chacha20poly1305 = "0.10"
 tokio = { version = "1", features = ["test-util"] }
 wiremock = "0.6"
 

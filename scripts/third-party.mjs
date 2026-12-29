@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 
 const run = (program, ...args) =>
   execFileSync(program, args, { encoding: "utf8", maxBuffer: 1e9 });
-const TARGET = "x86_64-pc-windows-msvc";
+const TARGETS = ["x86_64-pc-windows-msvc", "aarch64-apple-darwin", "x86_64-apple-darwin"];
 const OWN = "tandem-launcher";
 
 /** The license texts in a folder, each trimmed so that equal ones can be found. */
@@ -23,11 +23,13 @@ function missingTexts() {
   const own = (file) => readFileSync(`scripts/licenses/${file}`, "utf8").trim();
   return {
     ...Object.fromEntries(
-      ["accesskit", "accesskit_consumer", "accesskit_windows"].map((name) => [
+      ["accesskit", "accesskit_consumer", "accesskit_macos", "accesskit_windows"].map((name) => [
         name,
         [own("accesskit.txt"), own("accesskit-chromium.txt")],
       ]),
     ),
+    pathfinder_geometry: [own("pathfinder.txt")],
+    pathfinder_simd: [own("pathfinder.txt")],
     lyon_geom: [own("lyon.txt")],
     lyon_path: [own("lyon.txt")],
     svg_fmt: [own("lyon.txt")],
@@ -44,9 +46,12 @@ function missingTexts() {
 
 function crates() {
   // Only what can end up in the app, so nothing for building or testing.
-  const tree = run("cargo", "tree", "--locked", "-e", "normal", "--target", TARGET, "--prefix", "none", "-f", "{p}");
-  const used = new Set(tree.split("\n").map((line) => line.split(" ").slice(0, 2).join(" ")));
-  const all = JSON.parse(run("cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", TARGET));
+  const used = new Set();
+  for (const target of TARGETS) {
+    const tree = run("cargo", "tree", "--locked", "-e", "normal", "--target", target, "--prefix", "none", "-f", "{p}");
+    for (const line of tree.split("\n")) used.add(line.split(" ").slice(0, 2).join(" "));
+  }
+  const all = JSON.parse(run("cargo", "metadata", "--locked", "--format-version", "1"));
   return all.packages
     .filter((p) => p.name !== OWN && used.has(`${p.name} v${p.version}`))
     .map((p) => ({
@@ -76,8 +81,11 @@ parts.push({
 });
 
 const others = missingTexts();
+// All of these are made in one place, https://github.com/madsmtm/objc2.
+const isOfObjc2 = (name) => /^(objc2(-.+)?|objc-sys|block2|dispatch2)$/.test(name);
+const objc2 = [readFileSync("scripts/licenses/objc2.txt", "utf8").trim()];
 for (const part of parts) {
-  if (part.texts.length === 0) part.texts = others[part.name] ?? [];
+  if (part.texts.length === 0) part.texts = others[part.name] ?? (isOfObjc2(part.name) ? objc2 : []);
 }
 const missing = parts.filter((part) => part.texts.length === 0);
 if (missing.length > 0) {

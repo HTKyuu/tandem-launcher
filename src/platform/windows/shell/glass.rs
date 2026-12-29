@@ -4,6 +4,7 @@
 use std::ffi::c_void;
 use std::process::Command;
 
+use gpui::Window;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
     DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
@@ -15,30 +16,14 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::core::{BOOL, s, w};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Behind {
-    /// The window draws every spot itself.
-    Solid,
-    /// The desktop shows through, blurred.
-    Glass,
-    /// The desktop shows through as it is.
-    Clear,
-}
-
-impl Behind {
-    /// Blurred only between the ends: at 0 % the window is solid, at 100 % it has
-    /// no background at all. `allowed` is `windows_transparency`.
-    pub fn at(transparency: u8, allowed: bool) -> Behind {
-        match transparency {
-            0 => Behind::Solid,
-            1..=99 if allowed => Behind::Glass,
-            _ => Behind::Clear,
-        }
-    }
-}
+use super::window::hwnd;
+use crate::platform::Behind;
 
 /// Fails silently: then the window looks as before.
-pub fn put_behind(window: HWND, behind: Behind, is_dark: bool) {
+pub fn put_behind(window: &Window, behind: Behind, is_dark: bool) {
+    let Some(window) = hwnd(window) else {
+        return;
+    };
     set_attribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, is_dark.into());
     let is_glass = behind == Behind::Glass;
     // Only Windows 11 since 22H2 knows it.
@@ -172,24 +157,4 @@ pub fn open_transparency_settings() {
     let _ = Command::new("explorer.exe")
         .arg("ms-settings:personalization-colors")
         .spawn();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_between_the_ends_and_if_windows_allows_it_is_the_glass_blurred() {
-        for (transparency, allowed, behind) in [
-            (0, true, Behind::Solid),
-            (1, true, Behind::Glass),
-            (99, true, Behind::Glass),
-            (100, true, Behind::Clear),
-            (0, false, Behind::Solid),
-            (1, false, Behind::Clear),
-            (100, false, Behind::Clear),
-        ] {
-            assert_eq!(Behind::at(transparency, allowed), behind, "{transparency}");
-        }
-    }
 }

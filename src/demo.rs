@@ -31,6 +31,7 @@
 //!   servers=…      number of private servers of the first game, 2 without it
 //!   server=…       the last private server
 //!   noblur         "Transparency effects" is off in Windows
+//!   ask            the system still has to allow keys and pictures
 //!   nostart        Start with Windows can't be switched
 //!   fixed          another order of the accounts can't be saved
 //!   late=…         milliseconds until an order is saved
@@ -66,20 +67,23 @@ use crate::app::snapshot::{RunningAccount, SavedSettings, Snapshot};
 use crate::app::usage::{Details, Load, Usage, WindowSize};
 use crate::app::{Answer, Backend, Event};
 use crate::avatars::{Dressing, Item, Progress as Dressed};
-use crate::camera::Picture;
 use crate::friends::{Friending, Progress as Befriended};
 use crate::link::{ServerLink, parse_place, parse_server};
-use crate::lock::LockState;
 use crate::log_view::{Kind, LogLine, LogPart, Progress};
 use crate::model::automation::{Automation, Every, INSIDE, Key, Spot, Step};
 use crate::model::preset::{ItemId, Preset};
 use crate::model::{Account, Game, Server, Settings, Style, Theme, Windows};
 use crate::pace::Problem;
+use crate::platform::{HAS_MENU_BAR, LockState, Permission, Picture};
 use crate::sessions::Phase;
 use crate::sessions::automations;
 use crate::ui::{self, Root};
 use crate::window::options;
 
+const SYSTEM: OperatingSystem = match HAS_MENU_BAR {
+    true => OperatingSystem::Mac,
+    false => OperatingSystem::Windows,
+};
 const NAMES: [&str; 12] = [
     "NovaBuilds",
     "TestPilot01",
@@ -315,6 +319,10 @@ impl Fake {
             revision: 1,
             autostart: false,
             windows_transparency: !query.has("noblur"),
+            missing: match query.has("ask") {
+                true => vec![Permission::Input, Permission::Pictures],
+                false => Vec::new(),
+            },
             lock: if query.has("busy") {
                 LockState::Busy
             } else {
@@ -1078,6 +1086,11 @@ impl Backend for Demo {
 
     fn end_preview(&self) {}
 
+    fn ask_for(&self, permission: Permission) {
+        let change = |state: &mut Snapshot| state.missing.retain(|one| *one != permission);
+        self.fake.change(change);
+    }
+
     fn picture(&self, url: String) -> Answer<Option<Vec<u8>>> {
         self.answer(|fake| async move {
             let folder = fake.query.get("pictures")?;
@@ -1254,7 +1267,7 @@ fn person(window: &WindowHandle<Root>, what: &str, how: &str, cx: &mut AsyncApp)
 }
 
 fn key(name: &str) -> Keystroke {
-    match Keystroke::parse_with_os(name, OperatingSystem::Windows) {
+    match Keystroke::parse_with_os(name, SYSTEM) {
         Ok(key) => key,
         Err(_) => panic!("{name} is no key"),
     }

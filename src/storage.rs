@@ -1,25 +1,21 @@
 //! Keeps `state.json` (accounts, games, settings) and `sessions.json` (the
-//! session cookies, encrypted for this Windows user) in one folder.
+//! session cookies, encrypted for this user of the computer) in one folder.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::Duration;
-use std::{ptr, slice, thread};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use windows::Win32::Foundation::{HLOCAL, LocalFree};
-use windows::Win32::Security::Cryptography::{
-    CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-};
-use windows::core::PCWSTR;
 
 use crate::model::{Saved, Secret};
+use crate::platform::vault::{self, protect, unprotect};
 
 const SAVE_TRIES: usize = 5;
 const SAVE_EVERY: Duration = Duration::from_millis(300);
@@ -39,6 +35,8 @@ pub fn with_retries<T>(save: impl Fn() -> io::Result<T>) -> io::Result<T> {
 
 pub struct Store {
     files: Mutex<Files>,
+    /// See `vault::is_locked`.
+    is_locked: fn() -> bool,
 }
 
 struct Files {
@@ -50,6 +48,10 @@ struct Files {
 impl Store {
     /// Loads what is in `dir`. Never fails: what can't be loaded starts empty.
     pub fn open(dir: &Path) -> Store {
+        Store::with(dir, vault::is_locked)
+    }
+
+    fn with(dir: &Path, is_locked: fn() -> bool) -> Store {
         // If this fails, so does every later write, and that one is reported.
         let _ = fs::create_dir_all(dir);
         Store {
@@ -57,6 +59,7 @@ impl Store {
                 state: DataFile::load(dir.join("state.json")),
                 sessions: DataFile::load(dir.join("sessions.json")),
             }),
+            is_locked,
         }
     }
 
@@ -76,18 +79,30 @@ impl Store {
         self.files().state.update(f)
     }
 
+    /// Whether the system doesn't let the app read its logins. They are still there
+    /// then. Blocks while the system asks the person, like all that has to do with
+    /// sessions.
+    pub fn is_locked(&self) -> bool {
+        vault::unlock(false);
+        (self.is_locked)()
+    }
+
     pub fn set_session(&self, user_id: u64, secret: &Secret) -> io::Result<()> {
+        // Before the files are taken, or the window would wait for the person too.
+        vault::unlock(true);
         self.files().set_session(user_id, secret)
     }
 
     /// None if there is no session or it can't be decrypted.
     pub fn session(&self, user_id: u64) -> Option<Secret> {
+        vault::unlock(false);
         self.files().session(user_id)
     }
 
     /// Replaces the account's session if it still is `old`. False if it isn't:
     /// then the person logged in again or removed the account.
     pub fn renew_session(&self, user_id: u64, old: &Secret, new: &Secret) -> io::Result<bool> {
+        vault::unlock(false);
         let mut files = self.files();
         if files.session(user_id).as_ref() != Some(old) {
             return Ok(false);
@@ -97,13 +112,17 @@ impl Store {
     }
 
     /// Like `update`, but only while `session` is still the account's one.
-    /// False if it isn't.
+    /// False if it isn't, or if nobody can tell: one that can't be read isn't gone.
     pub fn update_if_session(
         &self,
         user_id: u64,
         session: Option<&Secret>,
         f: impl FnOnce(&mut Saved),
     ) -> io::Result<bool> {
+        if session.is_none() && self.is_locked() {
+            return Ok(false);
+        }
+        vault::unlock(false);
         let mut files = self.files();
         if files.session(user_id).as_ref() != session {
             return Ok(false);
@@ -218,68 +237,6 @@ fn write_replacing(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(&temporary, path)
 }
 
-/// Encrypts with DPAPI: only this Windows user can decrypt the result.
-fn protect(plain: &[u8]) -> io::Result<Vec<u8>> {
-    let input = blob(plain)?;
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    // SAFETY: `input` points into `plain`, which outlives the call, and DPAPI
-    // only reads it. `output` is taken only after success.
-    unsafe {
-        CryptProtectData(
-            &input,
-            PCWSTR::null(),
-            None,
-            None,
-            None,
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut output,
-        )
-        .map_err(io::Error::other)?;
-        Ok(take(output))
-    }
-}
-
-fn unprotect(encrypted: &[u8]) -> io::Result<Vec<u8>> {
-    let input = blob(encrypted)?;
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    // SAFETY: as in `protect`.
-    unsafe {
-        CryptUnprotectData(
-            &input,
-            None,
-            None,
-            None,
-            None,
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut output,
-        )
-        .map_err(io::Error::other)?;
-        Ok(take(output))
-    }
-}
-
-fn blob(bytes: &[u8]) -> io::Result<CRYPT_INTEGER_BLOB> {
-    Ok(CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(bytes.len()).map_err(io::Error::other)?,
-        pbData: bytes.as_ptr().cast_mut(),
-    })
-}
-
-/// Copies what DPAPI returned, wipes its buffer and frees it.
-///
-/// # Safety
-/// `output` must come from a successful DPAPI call and not be used afterwards.
-unsafe fn take(output: CRYPT_INTEGER_BLOB) -> Vec<u8> {
-    let length = output.cbData as usize;
-    // SAFETY: DPAPI allocated `length` bytes at `pbData` with LocalAlloc.
-    unsafe {
-        let bytes = slice::from_raw_parts(output.pbData, length).to_vec();
-        ptr::write_bytes(output.pbData, 0, length);
-        LocalFree(Some(HLOCAL(output.pbData.cast())));
-        bytes
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,7 +244,10 @@ mod tests {
     use crate::model::preset::{ItemId, Preset};
     use crate::model::{Account, Game, Saved, Secret, Server, Settings, Style, Theme, Windows};
     use crate::model::{Closing, FpsCap, MemoryWarning, StartCooldown};
-    use std::fs::{self, OpenOptions};
+    use std::fs;
+    #[cfg(windows)]
+    use std::fs::OpenOptions;
+    #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::Path;
     use tempfile::tempdir;
@@ -547,6 +507,31 @@ mod tests {
         assert_eq!(read("sessions.bad.2.json"), "second");
     }
 
+    #[test]
+    fn a_login_that_the_system_keeps_locked_is_not_lost() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path());
+        store.update(|s| s.accounts.push(account(1))).unwrap();
+        // What another key has encrypted.
+        let file = dir.path().join("sessions.json");
+        fs::write(&file, r#"{"1":"AAAA"}"#).unwrap();
+        let expire = |saved: &mut Saved| saved.accounts[0].needs_login = true;
+
+        let locked = Store::with(dir.path(), || true);
+        assert!(locked.is_locked());
+        assert_eq!(locked.session(1), None);
+        assert!(!locked.update_if_session(1, None, expire).unwrap());
+        assert!(!locked.saved().accounts[0].needs_login);
+        assert_eq!(fs::read_to_string(&file).unwrap(), r#"{"1":"AAAA"}"#);
+
+        // If it isn't locked, it really is of no use anymore.
+        let open = Store::with(dir.path(), || false);
+        assert!(open.update_if_session(1, None, expire).unwrap());
+        assert!(open.saved().accounts[0].needs_login);
+    }
+
+    // Only there a program can keep others from a file.
+    #[cfg(windows)]
     #[test]
     fn unreadable_file_is_never_overwritten() {
         let dir = tempdir().unwrap();

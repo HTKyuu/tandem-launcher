@@ -37,9 +37,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-use crate::drawing::Drawing;
 use crate::model::automation::{INSIDE, Key, Spot};
-use crate::quiet::{Client, is_hidden_by_us, is_visible};
+use crate::platform::Press;
+use crate::platform::drawing::Drawing;
+use crate::platform::quiet::{Client, is_hidden_by_us, is_visible};
 
 /// How long the window has to do what it was told.
 const WITHIN: Duration = Duration::from_secs(3);
@@ -58,12 +59,6 @@ const FRAME: Duration = Duration::from_millis(16);
 /// through it.
 const NOTHING: u8 = 0;
 const ALMOST_NOTHING: u8 = 1;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Press {
-    Key(Key),
-    Click(Spot),
-}
 
 /// There is only one mouse and one keyboard. Who changes a window of Roblox for a
 /// while has this too.
@@ -792,8 +787,10 @@ fn click(window: HWND, spot: Spot) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quiet::tests::{HIDDEN, Helper, SETTLED, SHOWN, State, is_limited, slowed, soon};
-    use crate::quiet::{is_hidden_by_us, tests::INPUTS_OF_CLICKS};
+    use crate::platform::quiet::tests::{
+        HIDDEN, Helper, SETTLED, SHOWN, State, is_limited, slowed, soon,
+    };
+    use crate::platform::quiet::{is_hidden_by_us, tests::INPUTS_OF_CLICKS};
 
     const ON_THE_TASKBAR: State = State {
         visible: true,
@@ -990,7 +987,7 @@ mod tests {
         let drawing = Mutex::default();
         client.hide();
         soon(|| helper.main(), HIDDEN);
-        let camera = crate::camera::Camera::default();
+        let camera = crate::platform::camera::Camera::default();
         let round = camera.round();
         let clients = [(7, helper.client())];
         std::thread::scope(|scope| {

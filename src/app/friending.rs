@@ -15,6 +15,9 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
     /// Makes those of the accounts friends with each other that are saved. Returns
     /// at once. False if there are fewer than two or it is busy.
     pub async fn make_friends(self: &Arc<Self>, users: &[u64]) -> bool {
+        if self.is_locked().await {
+            return false;
+        }
         let saved = self.on_store(Store::saved).await;
         !self.requests.is_closed() && self.friends.start(self.clone(), &known(&saved, users))
     }

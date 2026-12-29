@@ -4,10 +4,10 @@ use std::collections::HashMap;
 
 use super::launcher::names_to_hide;
 use super::notices;
-use crate::lock::LockState;
 use crate::log_reader::{LONGEST_REASON, shortened};
 use crate::log_view::Hide;
 use crate::model::{Account, Game, Saved, Settings};
+use crate::platform::{LockState, Permission};
 use crate::sessions::automations::Progress;
 use crate::sessions::{Phase, Running};
 
@@ -20,6 +20,8 @@ pub struct Snapshot {
     pub revision: u64,
     pub autostart: bool,
     pub windows_transparency: bool,
+    /// What the person still has to allow, see `Permission`.
+    pub missing: Vec<Permission>,
     pub lock: LockState,
     pub running: Vec<RunningAccount>,
     /// Those that are on.

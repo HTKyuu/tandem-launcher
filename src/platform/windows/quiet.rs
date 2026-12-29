@@ -4,7 +4,10 @@
 //! windows, its priority and freeing memory it isn't using. Never looks inside
 //! a client.
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+};
 use windows::Win32::System::Memory::{
     QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MAX_ENABLE,
     QUOTA_LIMITS_HARDWS_MIN_DISABLE, SetProcessWorkingSetSizeEx,
@@ -22,8 +25,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-use crate::processes::{Process, ROBLOX, list};
-use crate::visit;
+use crate::platform::WindowSize;
+use crate::platform::processes::{Process, ROBLOX, list};
+use crate::platform::visit;
 
 /// What Windows would keep in RAM at least. Roblox always has more.
 const LEAST_RAM: usize = 1024 * 1024;
@@ -120,6 +124,14 @@ impl Client {
     /// the area it has once it is restored.
     pub fn window_area(&self) -> Option<WindowArea> {
         area_of(*self.windows().first()?)
+    }
+
+    /// The size of that area.
+    pub fn window_size(&self) -> Option<WindowSize> {
+        match self.window_area()? {
+            WindowArea::Exact(area) => window_size_of(area),
+            WindowArea::Maximized(before) => screen_with(before),
+        }
     }
 
     pub(crate) fn front_window(&self) -> Option<HWND> {
@@ -262,6 +274,31 @@ fn area_of(window: HWND) -> Option<WindowArea> {
     Some(WindowArea::Exact(area))
 }
 
+fn window_size_of(area: RECT) -> Option<WindowSize> {
+    Some(WindowSize {
+        width: u32::try_from(area.right - area.left).ok()?,
+        height: u32::try_from(area.bottom - area.top).ok()?,
+    })
+}
+
+/// The size of the screen the middle of this area is on, without the taskbar.
+fn screen_with(area: RECT) -> Option<WindowSize> {
+    let middle = POINT {
+        x: area.left.midpoint(area.right),
+        y: area.top.midpoint(area.bottom),
+    };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` says its size and outlives the call.
+    unsafe {
+        let screen = MonitorFromPoint(middle, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(screen, &mut info).as_bool()
+    }
+    .then(|| window_size_of(info.rcWork))?
+}
+
 pub(crate) fn is_visible(window: HWND) -> bool {
     // SAFETY: a window that is gone only gives false.
     unsafe { IsWindowVisible(window).as_bool() }
@@ -323,7 +360,7 @@ unsafe extern "system" fn add_window(window: HWND, search: LPARAM) -> BOOL {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::drawing::Drawing;
+    use crate::platform::drawing::Drawing;
     use std::io::{BufRead, BufReader, Write};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
@@ -347,7 +384,11 @@ pub(crate) mod tests {
     use windows::core::{PCWSTR, w};
 
     const HELPER_MODE: &str = "TANDEM_TEST_QUIET";
-    const HELPER_ARGS: [&str; 3] = ["--exact", "quiet::tests::helper", "--ignored"];
+    const HELPER_ARGS: [&str; 3] = [
+        "--exact",
+        "platform::windows::quiet::tests::helper",
+        "--ignored",
+    ];
     const SOON: Duration = Duration::from_secs(5);
     /// Time enough for a window to do everything it was told.
     pub const SETTLED: Duration = Duration::from_millis(400);
@@ -563,6 +604,18 @@ pub(crate) mod tests {
             SetWindowLongPtrW(window, GWLP_WNDPROC, procedure);
             window
         }
+    }
+
+    #[test]
+    fn a_window_is_as_large_as_its_area() {
+        let area = RECT {
+            left: -900,
+            top: 40,
+            right: -84,
+            bottom: 678,
+        };
+        let size = window_size_of(area).unwrap();
+        assert_eq!((size.width, size.height), (816, 638));
     }
 
     #[test]

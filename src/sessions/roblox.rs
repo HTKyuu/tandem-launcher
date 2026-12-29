@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
-use std::{env, fs, io};
+use std::{fs, io};
 
 use tokio::sync::{Notify, OwnedMutexGuard, mpsc, oneshot, watch};
 use tokio::task::spawn_blocking;
@@ -20,17 +20,18 @@ use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
 use super::{Action, Notice, Notices, PlayError, Route, Started, Starter, now_ms};
 use crate::IS_REAL;
-use crate::drawing::Drawing;
 use crate::light::{Light, Start};
 use crate::link::launch_link;
 use crate::log_reader::{LogEvent, Owner, find_log, find_log_of, find_older_log_of, follow};
 use crate::model::Secret;
-use crate::processes::{self, StartError};
-use crate::quiet;
+use crate::platform::drawing::Drawing;
+use crate::platform::processes::{self, StartError};
+use crate::platform::quiet;
+use crate::platform::sound::Sound;
+use crate::platform::visit;
+use crate::platform::{ABILITIES, ENDS_AT_ONCE, Press, folders};
 use crate::requests::{Requests, UnderWay};
-use crate::sound::Sound;
 use crate::storage::{Store, with_retries};
-use crate::visit::{self, Press};
 use crate::web::{Web, WebError};
 
 const LOOK_EVERY: Duration = Duration::from_millis(500);
@@ -139,7 +140,8 @@ pub trait System: Send + Sync {
     fn show_leftovers(&self);
 }
 
-pub struct Windows {
+/// The real one. What differs between the systems is in `platform`.
+pub struct Computer {
     store: Arc<Store>,
     logins: Logins,
     sound: Sound,
@@ -147,7 +149,7 @@ pub struct Windows {
     drawing: Arc<Mutex<Drawing>>,
 }
 
-impl System for Windows {
+impl System for Computer {
     async fn ticket(&self, user_id: u64, notices: &Notices) -> Result<Secret, NoTicket> {
         self.logins.ticket(user_id, notices).await
     }
@@ -159,16 +161,16 @@ impl System for Windows {
         quickly: bool,
     ) -> Result<processes::Client, StartError> {
         let settings = self.store.saved().settings;
+        let has_flags = ABILITIES.graphics_flags;
         let start = Start {
-            vulkan: light,
-            potato: settings.potato_graphics,
+            vulkan: light && has_flags,
+            potato: settings.potato_graphics && has_flags,
             fps: light.then(|| settings.fps_cap.into()),
         };
         if light || start.potato {
             let files = self.light.clone();
             let prepare = move || {
-                let local = env::var_os("LOCALAPPDATA").unwrap_or_default();
-                let version = processes::version_folder(Path::new(&local));
+                let version = has_flags.then(processes::current_version).flatten();
                 files.prepare(version.as_deref(), start);
             };
             let _ = spawn_blocking(prepare).await;
@@ -234,7 +236,11 @@ impl System for Windows {
 
     async fn act(&self, pid: u32, action: Action) {
         let act = move || {
-            if let Some(client) = quiet::Client::open(pid) {
+            let is_possible = match action {
+                Action::Trim { .. } | Action::LimitRam(_) => ABILITIES.ram_limit,
+                _ => true,
+            };
+            if let Some(client) = quiet::Client::open(pid).filter(|_| is_possible) {
                 match action {
                     Action::Hide => client.hide(),
                     Action::Show => client.show(),
@@ -314,8 +320,12 @@ impl Logins {
     async fn ticket(&self, user_id: u64, notices: &Notices) -> Result<Secret, NoTicket> {
         let _under_way = self.requests.begin().ok_or(PlayError::Other)?;
         let store = self.store.clone();
-        let session = spawn_blocking(move || store.session(user_id)).await;
-        let Some(mut session) = session.ok().flatten() else {
+        let session = spawn_blocking(move || (store.session(user_id), store.is_locked())).await;
+        let (session, is_locked) = session.unwrap_or_default();
+        let Some(mut session) = session else {
+            if is_locked {
+                return Err(PlayError::LoginsLocked.into());
+            }
             self.expired(user_id, None).await;
             return Err(PlayError::LoginExpired.into());
         };
@@ -368,14 +378,15 @@ impl Logins {
     }
 }
 
-pub struct RobloxStarter<W = Windows> {
+pub struct RobloxStarter<W = Computer> {
     inner: Arc<Inner<W>>,
 }
 
 struct Inner<W> {
     system: W,
-    /// Roblox's own folder, with its logs and versions.
+    /// Roblox's own folder, with its versions.
     folder: PathBuf,
+    logs_folder: PathBuf,
     requests: Requests,
     /// See `Turn`.
     turn: Arc<tokio::sync::Mutex<Line>>,
@@ -488,22 +499,20 @@ impl RobloxStarter {
         muted: PathBuf,
         changed: PathBuf,
     ) -> RobloxStarter {
-        // Without this folder Roblox isn't installed, which starting it reports.
-        let local = env::var_os("LOCALAPPDATA").unwrap_or_default();
         let logins = Logins {
             store: store.clone(),
             web,
             requests: requests.clone(),
         };
-        let folder = Path::new(&local).join("Roblox");
-        let system = Windows {
+        let folder = folders::roblox();
+        let system = Computer {
             store,
             logins,
             sound: Sound::of_roblox(muted),
             light: Arc::new(Light::new(folder.clone(), changed)),
             drawing: Arc::default(),
         };
-        RobloxStarter::with(system, folder, requests)
+        RobloxStarter::with(system, folder, folders::roblox_logs(), requests)
     }
 
     /// Gives all clients their sound back and Roblox its files, because the app ends
@@ -511,6 +520,10 @@ impl RobloxStarter {
     pub fn end(&self) {
         self.inner.system.light.put_back();
         self.inner.system.sound.end();
+        // Otherwise the next launcher does that, see `ENDS_AT_ONCE`.
+        if ENDS_AT_ONCE {
+            self.inner.system.show_leftovers();
+        }
     }
 }
 
@@ -538,11 +551,17 @@ impl<W> RobloxStarter<W> {
         self.inner.logs().get(&user_id).cloned()
     }
 
-    fn with(system: W, folder: PathBuf, requests: Requests) -> RobloxStarter<W> {
+    fn with(
+        system: W,
+        folder: PathBuf,
+        logs_folder: PathBuf,
+        requests: Requests,
+    ) -> RobloxStarter<W> {
         RobloxStarter {
             inner: Arc::new(Inner {
                 system,
                 folder,
+                logs_folder,
                 requests,
                 turn: Arc::default(),
                 reading: Default::default(),
@@ -889,7 +908,7 @@ impl<W: System + 'static> Inner<W> {
         }
         // The logs there are now belong to other clients, also if those ended
         // before their log was found.
-        let folder = self.folder.join("logs");
+        let folder = self.logs_folder.clone();
         let logs = spawn_blocking(move || files_in(&folder)).await;
         turn.logs.extend(logs.unwrap_or_default());
         let (target, waiting, quickly, mut reading) = loop {
@@ -1095,7 +1114,7 @@ impl<W: System + 'static> Inner<W> {
         };
         let began = Instant::now();
         loop {
-            let folder = self.folder.join("logs");
+            let folder = self.logs_folder.clone();
             let mut others = others.clone();
             others.extend(self.logs().values().cloned());
             let search = spawn_blocking(move || find(&folder, owner, since, &others));
@@ -1116,7 +1135,7 @@ impl<W: System + 'static> Inner<W> {
     async fn log_since(&self, since: SystemTime, taken: &mut Turn) -> Option<PathBuf> {
         let until = Instant::now() + LOG_WITHIN;
         loop {
-            let (folder, others) = (self.folder.join("logs"), taken.logs.clone());
+            let (folder, others) = (self.logs_folder.clone(), taken.logs.clone());
             let search = spawn_blocking(move || find_log(&folder, since, &others));
             if let Some(log) = search.await.ok().flatten() {
                 taken.logs.insert(log.clone());
@@ -1132,8 +1151,8 @@ impl<W: System + 'static> Inner<W> {
     async fn was_update(&self, handle: u64, mut end: End, since: SystemTime) -> bool {
         let until = Instant::now() + SIGNS_WITHIN;
         while end.could_be_update() {
-            let versions = self.folder.join("Versions");
-            let search = spawn_blocking(move || newer_version(&versions, since));
+            let folder = self.folder.clone();
+            let search = spawn_blocking(move || processes::newer_version(&folder, since));
             end.new_version = search.await.unwrap_or(false);
             end.installer_runs = self.system.installer_runs().await == Some(true);
             if end.is_update() {
@@ -1252,17 +1271,6 @@ impl End {
     }
 }
 
-/// Whether a version of the Roblox player was installed since then. Studio's
-/// versions are in the same folder.
-fn newer_version(versions: &Path, since: SystemTime) -> bool {
-    files_in(versions).iter().any(|version| {
-        let created = version.metadata().and_then(|version| version.created());
-        created.is_ok_and(|at| at >= since)
-            && version.join("RobloxPlayerBeta.exe").is_file()
-            && !version.join("RobloxStudioBeta.exe").exists()
-    })
-}
-
 /// The paths of what is in the folder.
 fn files_in(folder: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(folder) else {
@@ -1283,6 +1291,7 @@ mod tests {
     use super::*;
     use std::fs::OpenOptions;
     use std::io::Write;
+    #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt;
 
     use tempfile::{TempDir, tempdir};
@@ -1607,7 +1616,12 @@ mod tests {
         };
         let fake = Fake(Arc::new((Mutex::new(world), dir)));
         (
-            RobloxStarter::with(fake.clone(), folder, Requests::default()),
+            RobloxStarter::with(
+                fake.clone(),
+                folder.clone(),
+                folder.join("logs"),
+                Requests::default(),
+            ),
             fake,
         )
     }
@@ -2706,34 +2720,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sees_a_player_that_was_just_installed() {
-        let dir = tempdir().unwrap();
-        let install = |version: &str, programs: &[&str]| {
-            let folder = dir.path().join(version);
-            fs::create_dir(&folder).unwrap();
-            for program in programs {
-                fs::write(folder.join(program), "").unwrap();
-            }
-        };
-        let now = SystemTime::now();
-        let before = now - 60 * SECOND;
-        assert!(!newer_version(&dir.path().join("missing"), before));
-
-        install("version-a", &["RobloxStudioBeta.exe"]);
-        install(
-            "version-b",
-            &["RobloxStudioBeta.exe", "RobloxPlayerBeta.exe"],
-        );
-        install("version-c", &[]);
-        fs::write(dir.path().join("RobloxPlayerBeta.exe"), "").unwrap();
-        assert!(!newer_version(dir.path(), before));
-
-        install("version-d", &["RobloxPlayerBeta.exe"]);
-        assert!(newer_version(dir.path(), before));
-        assert!(!newer_version(dir.path(), now + 60 * SECOND));
-    }
-
     fn logins(dir: &Path, server: &MockServer) -> Logins {
         let store = Store::open(dir);
         store.set_session(USER, &Secret::new("old")).unwrap();
@@ -2757,7 +2743,7 @@ mod tests {
 
     fn starter_for(logins: Logins, dir: &TempDir) -> RobloxStarter<Logins> {
         let requests = logins.requests.clone();
-        RobloxStarter::with(logins, dir.path().into(), requests)
+        RobloxStarter::with(logins, dir.path().into(), dir.path().join("logs"), requests)
     }
 
     /// Answers every request like this, with a renewed session cookie.
@@ -2811,6 +2797,8 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
+    // Only there a program can keep others from a file.
+    #[cfg(windows)]
     #[tokio::test]
     async fn a_renewed_session_is_saved_once_the_file_is_free() {
         let dir = tempdir().unwrap();

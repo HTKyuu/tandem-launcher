@@ -1,6 +1,5 @@
 //! What the commands do. No window is needed here, so tests can run it.
 
-use std::env;
 use std::future::poll_fn;
 use std::io;
 use std::path::PathBuf;
@@ -18,11 +17,11 @@ use super::snapshot::{Names, RunningAccount, SavedSettings, Snapshot};
 use crate::avatars::Avatars;
 use crate::friends::Friends;
 use crate::link::{Goal, parse_place};
-use crate::lock::LockState;
 use crate::log_view::{self, Hide, LogPart, Progress};
 use crate::login::LoginError;
 use crate::model::automation::Automation;
 use crate::model::{Account, Game, Saved, Secret, Settings, Windows};
+use crate::platform::{ABILITIES, LockState, Permission, folders};
 use crate::requests::Requests;
 use crate::sessions::{Notice, Notices, PlayError, Sessions, Starter};
 use crate::storage::{Store, with_retries};
@@ -51,6 +50,8 @@ pub trait Computer: Send + Sync + 'static {
     fn set_autostart(&self, on: bool) -> bool;
     /// Whether "Transparency effects" is on.
     fn windows_transparency(&self) -> bool;
+    /// What the person still has to allow in the settings of the system.
+    fn missing(&self) -> Vec<Permission>;
 }
 
 pub struct Launcher<S, C> {
@@ -120,6 +121,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
                 revision,
                 autostart: this.computer.autostart(),
                 windows_transparency: this.computer.windows_transparency(),
+                missing: this.computer.missing(),
                 lock: *this.computer.lock().borrow(),
                 running,
                 automations: this.sessions.automations(),
@@ -202,6 +204,8 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
     /// Asks Roblox for the names and pictures there are now, and whether the
     /// logins still work.
     pub async fn refresh(self: &Arc<Self>) {
+        // Once at the start, not for every account.
+        self.is_locked().await;
         let saved = self.on_store(Store::saved).await;
         let users: Vec<u64> = saved.accounts.iter().map(|a| a.user_id).collect();
         let logins = async {
@@ -215,6 +219,15 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
             }
         };
         tokio::join!(logins, games, self.refresh_avatars(&users));
+    }
+
+    /// Whether the system keeps the logins from the app. Then a notice says so.
+    pub(super) async fn is_locked(&self) -> bool {
+        let is_locked = self.on_store(Store::is_locked).await;
+        if is_locked {
+            self.tell(notices::LOGINS_LOCKED);
+        }
+        is_locked
     }
 
     /// Never drop this halfway: Roblox may just be replacing the session.
@@ -285,7 +298,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
             if !saved.settings.developer_mode {
                 return None;
             }
-            let home = env::var("USERPROFILE").ok();
+            let home = folders::home();
             let hide = Hide::new(home.as_deref(), names_to_hide(&saved));
             let game = |place_id| {
                 let game = saved.games.iter().find(|game| game.place_id == place_id);
@@ -537,6 +550,9 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
             self.tell(notices::CLOSE_ROBLOX_FIRST);
             return false;
         }
+        if self.is_locked().await {
+            return false;
+        }
 
         let _one_at_a_time = self.one_at_a_time.lock().await;
         let saved = self.on_store(Store::saved).await;
@@ -723,7 +739,10 @@ fn once_per_play(notice: Notice) -> Option<Notice> {
     match notice {
         Notice::Failed(
             _,
-            error @ (PlayError::NoConnection | PlayError::NotInstalled | PlayError::Other),
+            error @ (PlayError::LoginsLocked
+            | PlayError::NoConnection
+            | PlayError::NotInstalled
+            | PlayError::Other),
         ) => Some(Notice::Failed(0, error)),
         Notice::MaybeDifferentServers | Notice::LoginNotSaved(_) => Some(notice),
         Notice::Failed(
@@ -781,7 +800,8 @@ fn would_change(store: &Store, f: impl Fn(&mut Saved)) -> bool {
 fn apply<S: Starter + 'static>(sessions: &Sessions<S>, settings: &Settings) {
     sessions.set_rejoin(settings.rejoin);
     sessions.set_automations(settings.automations.clone());
-    let ram_limit = settings.ram_limit.map(|mb| u64::from(mb) * 1024 * 1024);
+    let ram_limit = settings.ram_limit.filter(|_| ABILITIES.ram_limit);
+    let ram_limit = ram_limit.map(|mb| u64::from(mb) * 1024 * 1024);
     sessions.set_ram_limit(ram_limit);
 }
 
@@ -800,8 +820,8 @@ mod tests {
 
     use crate::log_reader::LogEvent;
     use crate::model::Server;
+    use crate::platform::Press;
     use crate::sessions::{Action, Phase, Route, Started};
-    use crate::visit::Press;
 
     const COOKIE: &str = "_|WARNING:-DO-NOT-SHARE-THIS.--fake-test-cookie-1234567890";
     const WHO: &str = "/v1/users/authenticated";
@@ -947,6 +967,10 @@ mod tests {
 
         fn windows_transparency(&self) -> bool {
             self.transparency.load(Ordering::SeqCst)
+        }
+
+        fn missing(&self) -> Vec<Permission> {
+            Vec::new()
         }
     }
 

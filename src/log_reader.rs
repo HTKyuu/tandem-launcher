@@ -58,6 +58,8 @@ const BEGINNING: u64 = 512 * 1024;
 const LONG_BEGINNING: u64 = 8 * 1024 * 1024;
 const JOIN_REPORT: &str = "FLog::GameJoinLoadTime";
 const TRACKER_COOKIE: &str = "Set-Cookie RBXEventTrackerV2 detected from ";
+/// How Roblox says the same on macOS.
+const TRACKER_ON_MAC: &str = "(AppDelegate) web browserTrackerId = [";
 const TRACKER: &str = "?suggestedBrowserTrackerId=";
 
 /// What the page with a check tells the client.
@@ -300,6 +302,11 @@ fn is_log_of(log: &Path, owner: Owner, most: u64) -> bool {
 
 fn read_tracker(line: &str) -> Option<u64> {
     let (tag, message) = split_line(line)?;
+    if tag == "FLog::Output"
+        && let Some(id) = message.strip_prefix(TRACKER_ON_MAC)
+    {
+        return id.trim_end().strip_suffix("].")?.parse().ok();
+    }
     let address = message.strip_prefix(TRACKER_COOKIE)?;
     let (_, digits) = address.split_once(TRACKER)?;
     digits.parse().ok().filter(|_| tag == "FLog::Warning")
@@ -432,6 +439,9 @@ mod tests {
     use super::*;
     use std::fs::FileTimes;
     use std::io::Write;
+    #[cfg(target_os = "macos")]
+    use std::os::darwin::fs::FileTimesExt;
+    #[cfg(windows)]
     use std::os::windows::fs::FileTimesExt;
 
     use tokio::task::JoinHandle;
@@ -778,6 +788,23 @@ mod tests {
             tracked("FLog::Warning", 100000000007),
         );
         assert_eq!(find(1000004), Some(its));
+    }
+
+    #[test]
+    fn reads_the_tracker_as_roblox_says_it_on_a_mac() {
+        let line = |tag: &str, text: &str| {
+            format!("2026-12-16T19:01:02.345Z,0.345678,1f2,6 [{tag}] {text}")
+        };
+        let text = "(AppDelegate) web browserTrackerId = [111000111].";
+        assert_eq!(read_tracker(&line("FLog::Output", text)), Some(111000111));
+        assert_eq!(read_tracker(&line("FLog::Other", text)), None);
+        for other in [
+            "(AppDelegate) web browserTrackerId = [].",
+            "(AppDelegate) web browserTrackerId = [1 2].",
+            "(AppDelegate) web browserTrackerId = [12",
+        ] {
+            assert_eq!(read_tracker(&line("FLog::Output", other)), None);
+        }
     }
 
     #[test]

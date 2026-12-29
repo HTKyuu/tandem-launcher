@@ -17,9 +17,9 @@ use super::super::store::Change;
 use super::super::theme::Colors;
 use super::super::{Root, Tab, measure_to, now_ms};
 use super::status;
-use crate::camera::Picture;
 use crate::model::Account;
 use crate::model::automation::{Automation, Every, INSIDE, Spot, Step, owner};
+use crate::platform::{Permission, Picture};
 
 const EVERY: [Every; 3] = [Every::One, Every::Five, Every::Ten];
 /// The queue is never narrower, and the picture never wider.
@@ -320,6 +320,9 @@ impl Root {
             .bg(c.soft)
             .shadow(c.rim());
         let Some((_, picture)) = &preview.shown else {
+            let allow = self
+                .ask_row(Permission::Pictures, c, cx)
+                .map(|row| row.w_full().mb(px(14.)).text_left());
             let texts = div()
                 .size_full()
                 .flex()
@@ -329,6 +332,7 @@ impl Root {
                 .px(px(24.))
                 .text_center()
                 .text_color(c.mute)
+                .children(allow)
                 .child(
                     div()
                         .font_weight(MEDIUM)

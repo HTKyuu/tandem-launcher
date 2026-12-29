@@ -13,6 +13,7 @@ use gpui::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::theme::Colors;
+use crate::platform::HAS_MENU_BAR;
 
 actions!(
     field,
@@ -45,36 +46,62 @@ const FIELD: &str = "Field";
 
 /// Call it once.
 pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys(keys(HAS_MENU_BAR));
+}
+
+/// macOS has Command where others have Ctrl, and Option for whole words.
+fn keys(is_mac: bool) -> Vec<KeyBinding> {
     let on = Some(FIELD);
-    cx.bind_keys([
+    let either = |mac: &'static str, other: &'static str| if is_mac { mac } else { other };
+    let mut keys = vec![
         KeyBinding::new("backspace", Backspace, on),
         KeyBinding::new("shift-backspace", Backspace, on),
-        KeyBinding::new("ctrl-backspace", BackspaceWord, on),
+        KeyBinding::new(either("alt-backspace", "ctrl-backspace"), BackspaceWord, on),
         KeyBinding::new("delete", Delete, on),
-        KeyBinding::new("ctrl-delete", DeleteWord, on),
+        KeyBinding::new(either("alt-delete", "ctrl-delete"), DeleteWord, on),
         KeyBinding::new("left", Left, on),
         KeyBinding::new("right", Right, on),
-        KeyBinding::new("ctrl-left", WordLeft, on),
-        KeyBinding::new("ctrl-right", WordRight, on),
+        KeyBinding::new(either("alt-left", "ctrl-left"), WordLeft, on),
+        KeyBinding::new(either("alt-right", "ctrl-right"), WordRight, on),
         KeyBinding::new("shift-left", SelectLeft, on),
         KeyBinding::new("shift-right", SelectRight, on),
-        KeyBinding::new("ctrl-shift-left", SelectWordLeft, on),
-        KeyBinding::new("ctrl-shift-right", SelectWordRight, on),
-        KeyBinding::new("ctrl-a", SelectAll, on),
+        KeyBinding::new(
+            either("alt-shift-left", "ctrl-shift-left"),
+            SelectWordLeft,
+            on,
+        ),
+        KeyBinding::new(
+            either("alt-shift-right", "ctrl-shift-right"),
+            SelectWordRight,
+            on,
+        ),
+        KeyBinding::new(either("cmd-a", "ctrl-a"), SelectAll, on),
         KeyBinding::new("shift-home", SelectHome, on),
         KeyBinding::new("shift-end", SelectEnd, on),
         KeyBinding::new("home", Home, on),
         KeyBinding::new("up", Home, on),
         KeyBinding::new("end", End, on),
         KeyBinding::new("down", End, on),
-        KeyBinding::new("ctrl-v", Paste, on),
-        KeyBinding::new("shift-insert", Paste, on),
-        KeyBinding::new("ctrl-x", Cut, on),
-        KeyBinding::new("shift-delete", Cut, on),
-        KeyBinding::new("ctrl-c", Copy, on),
-        KeyBinding::new("ctrl-insert", Copy, on),
-        KeyBinding::new("ctrl-z", Undo, on),
-    ]);
+        KeyBinding::new(either("cmd-v", "ctrl-v"), Paste, on),
+        KeyBinding::new(either("cmd-x", "ctrl-x"), Cut, on),
+        KeyBinding::new(either("cmd-c", "ctrl-c"), Copy, on),
+        KeyBinding::new(either("cmd-z", "ctrl-z"), Undo, on),
+    ];
+    if is_mac {
+        keys.extend([
+            KeyBinding::new("cmd-left", Home, on),
+            KeyBinding::new("cmd-right", End, on),
+            KeyBinding::new("cmd-shift-left", SelectHome, on),
+            KeyBinding::new("cmd-shift-right", SelectEnd, on),
+        ]);
+    } else {
+        keys.extend([
+            KeyBinding::new("shift-insert", Paste, on),
+            KeyBinding::new("shift-delete", Cut, on),
+            KeyBinding::new("ctrl-insert", Copy, on),
+        ]);
+    }
+    keys
 }
 
 /// What the person did.
@@ -810,6 +837,25 @@ impl Element for Text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mac_has_its_own_keys() {
+        let has = |is_mac, key: &'static str| {
+            let wanted = gpui::Keystroke::parse(key).unwrap();
+            keys(is_mac).iter().any(|one| {
+                let keys = one.keystrokes();
+                keys.len() == 1
+                    && keys[0].key() == wanted.key
+                    && *keys[0].modifiers() == wanted.modifiers
+            })
+        };
+        for key in ["ctrl-c", "ctrl-v", "ctrl-left", "shift-insert", "ctrl-z"] {
+            assert!(has(false, key) && !has(true, key), "{key}");
+        }
+        for key in ["cmd-c", "cmd-v", "alt-left", "cmd-left", "cmd-shift-right"] {
+            assert!(has(true, key) && !has(false, key), "{key}");
+        }
+    }
 
     #[test]
     fn a_place_in_the_old_text_is_one_in_the_new_text() {

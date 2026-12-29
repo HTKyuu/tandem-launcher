@@ -1,1 +1,3 @@
 vendor/** linguist-vendored
+# They have to run on a Mac, also from a checkout on Windows.
+*.sh text eol=lf

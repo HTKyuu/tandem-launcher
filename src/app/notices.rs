@@ -20,6 +20,8 @@ const NO_CONNECTION: &str = "No internet connection.";
 pub const NOTHING_FREE: &str = "These items aren't free any more.";
 const ROBLOX_FAILED: &str = "Something went wrong at Roblox. Try again later.";
 pub const NOT_SAVED: &str = "Couldn't save your changes.";
+pub const LOGINS_LOCKED: &str =
+    "The Keychain didn't open your saved logins. Restart Tandem Launcher and allow it.";
 pub const CLOSE_ROBLOX_FIRST: &str = "Close Roblox first, then start your accounts here.";
 
 /// How the notices call an account.
@@ -85,6 +87,7 @@ pub fn of_play(notice: Notice, name: &str) -> String {
         }
         Notice::Failed(_, error) => match error {
             PlayError::LoginExpired => format!("{name} has to log in again."),
+            PlayError::LoginsLocked => LOGINS_LOCKED.into(),
             PlayError::TooManyRequests => {
                 format!("Roblox got too many requests. {name} didn't start.")
             }
@@ -202,6 +205,7 @@ pub fn of_login(error: &LoginError) -> &'static str {
         LoginError::Web(WebError::NoConnection) => NO_CONNECTION,
         LoginError::Web(_) => ROBLOX_FAILED,
         LoginError::NoWebView => "The login page needs WebView2 from Microsoft. Install it first.",
+        LoginError::Locked => LOGINS_LOCKED,
         LoginError::Window(_) => "This account couldn't be added. Try again.",
     }
 }

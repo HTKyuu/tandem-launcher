@@ -11,7 +11,9 @@ use super::store::Change;
 use super::{Listener, Root};
 use crate::model::{Closing, FpsCap, MemoryWarning, Settings, StartCooldown};
 use crate::model::{Style, Theme, Windows};
-use crate::shell::glass::{self, Behind};
+use crate::platform::shell::glass;
+use crate::platform::{ABILITIES, AUTOSTART, Abilities, Behind, IS_EXPERIMENTAL};
+use crate::platform::{NAME, NO_GLASS, TRAY};
 
 /// The state with the new autostart comes within this time after the answer.
 const REPORTED: Duration = Duration::from_millis(500);
@@ -187,7 +189,7 @@ impl Root {
             "closing",
             "When closing",
             None,
-            vec!["Tray", "Exit"],
+            vec![TRAY, "Exit"],
             match now.closing {
                 Closing::Tray => 0,
                 Closing::Exit => 1,
@@ -226,13 +228,9 @@ impl Root {
         );
 
         let start = cx.listener(|root, on: &bool, _, cx| root.switch_autostart(*on, cx));
-        let start = self.row("Start with Windows", None).child(on_off(
-            "autostart",
-            "Start with Windows",
-            &c,
-            autostart,
-            start,
-        ));
+        let start =
+            self.row(AUTOSTART, None)
+                .child(on_off("autostart", AUTOSTART, &c, autostart, start));
         let switch = |id,
                       name: &'static str,
                       line,
@@ -287,6 +285,14 @@ impl Root {
         );
         let transparency = self.transparency_row(&now, cx);
         let ram = self.ram_row(&now, cx);
+        // Not what the system can't do anyway.
+        let potato = ABILITIES.graphics_flags.then_some(potato);
+        let ram = ABILITIES.ram_limit.then_some(ram);
+        let performance = potato.into_iter().chain([fps]).chain(ram).chain([memory]);
+        let differences: Vec<Div> = differences(ABILITIES, IS_EXPERIMENTAL)
+            .into_iter()
+            .map(|line| div().py(px(4.)).text_color(c.mute).child(line))
+            .collect();
 
         div()
             .child(part(
@@ -302,12 +308,10 @@ impl Root {
                 vec![windows, cooldown, same_server, rejoin],
                 &c,
             ))
-            .child(part(
-                "Performance",
-                false,
-                vec![potato, fps, ram, memory],
-                &c,
-            ))
+            .child(part("Performance", false, performance.collect(), &c))
+            .when(!differences.is_empty(), |page| {
+                page.child(part(NAME, false, differences, &c))
+            })
     }
 
     /// The name of a setting and maybe a line below it.
@@ -359,13 +363,7 @@ impl Root {
                         .flex()
                         .items_center()
                         .gap(px(10.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_color(c.mute)
-                                .child("Transparency effects are off in Windows"),
-                        )
+                        .child(div().flex_1().min_w_0().text_color(c.mute).child(NO_GLASS))
                         .child(
                             small_button("open-settings", &c, "Open settings")
                                 .on_press(|_: &Pressed, _, _| glass::open_transparency_settings()),
@@ -397,6 +395,29 @@ impl Root {
     }
 }
 
+/// What is not as on Windows, for the person to read. Nothing on Windows.
+fn differences(abilities: Abilities, is_experimental: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    if is_experimental {
+        lines.push("Several accounts at once are still experimental here.".to_owned());
+    }
+    let missing: Vec<&str> = [
+        (abilities.graphics_flags, "potato graphics"),
+        (abilities.ram_limit, "a RAM limit"),
+        (abilities.mute, "muting hidden accounts"),
+    ]
+    .into_iter()
+    .filter_map(|(is_there, name)| (!is_there).then_some(name))
+    .collect();
+    if !missing.is_empty() {
+        lines.push(format!("Not possible here: {}.", missing.join(", ")));
+    }
+    if !abilities.unseen_visits {
+        lines.push("A hidden window shows up while an automation uses it.".to_owned());
+    }
+    lines
+}
+
 /// Settings that belong together, below their name.
 fn part(name: &'static str, is_first: bool, rows: Vec<Div>, c: &super::theme::Colors) -> Div {
     div()
@@ -414,4 +435,32 @@ fn part(name: &'static str, is_first: bool, rows: Vec<Div>, c: &super::theme::Co
                 .child(name),
         )
         .children(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_settings_say_what_a_system_cant_do() {
+        let all = Abilities {
+            graphics_flags: true,
+            ram_limit: true,
+            mute: true,
+            unseen_visits: true,
+        };
+        assert!(differences(all, false).is_empty());
+        let some = Abilities { mute: false, ..all };
+        assert_eq!(
+            differences(some, false),
+            ["Not possible here: muting hidden accounts."]
+        );
+        let none = Abilities {
+            graphics_flags: false,
+            ram_limit: false,
+            mute: false,
+            unseen_visits: false,
+        };
+        assert_eq!(differences(none, true).len(), 3);
+    }
 }

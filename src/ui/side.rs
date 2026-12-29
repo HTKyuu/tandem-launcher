@@ -7,8 +7,6 @@ use gpui::{
     AnyElement, Context, Div, FocusHandle, FollowMode, FontWeight, ListAlignment, ListState, Role,
     ScrollHandle, Window, div, list, prelude::*, px,
 };
-use windows::Win32::Foundation::SYSTEMTIME;
-use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 
 use super::draw::moved;
 use super::face::Shape;
@@ -24,6 +22,7 @@ use super::{Root, TITLE_BAR, Tab, now_ms, tip};
 use crate::app::snapshot::RunningAccount;
 use crate::app::usage::{Details, Load, Usage};
 use crate::log_view::{Kind, LogLine, Progress};
+use crate::platform::clock;
 use crate::sessions::Phase;
 
 /// As many as the backend sends at once.
@@ -141,20 +140,14 @@ fn time_of(line: &LogLine) -> String {
 /// From a time in UTC like `2026-12-24T12:00:00.000Z`.
 fn local_time(utc: &str) -> Option<[u16; 3]> {
     let number = |from: usize, to: usize| utc.get(from..to)?.parse::<u16>().ok();
-    let utc = SYSTEMTIME {
-        wYear: number(0, 4)?,
-        wMonth: number(5, 7)?,
-        wDayOfWeek: 0,
-        wDay: number(8, 10)?,
-        wHour: number(11, 13)?,
-        wMinute: number(14, 16)?,
-        wSecond: number(17, 19)?,
-        wMilliseconds: 0,
-    };
-    let mut local = SYSTEMTIME::default();
-    // SAFETY: both are there while the call runs.
-    unsafe { SystemTimeToTzSpecificLocalTime(None, &utc, &mut local) }.ok()?;
-    Some([local.wHour, local.wMinute, local.wSecond])
+    clock::local([
+        number(0, 4)?,
+        number(5, 7)?,
+        number(8, 10)?,
+        number(11, 13)?,
+        number(14, 16)?,
+        number(17, 19)?,
+    ])
 }
 
 fn text_of(line: &LogLine) -> String {
