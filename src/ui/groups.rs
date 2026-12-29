@@ -106,6 +106,9 @@ impl Group {
             };
             return head(line, self.game_id.clone());
         }
+        if has(Phase::Verifying) {
+            return head(NEEDS_VERIFICATION.to_owned(), None);
+        }
         if has(Phase::Joining) {
             return head("Joining".to_owned(), None);
         }
@@ -128,6 +131,8 @@ impl Group {
         head(line, self.game_id.clone())
     }
 }
+
+const NEEDS_VERIFICATION: &str = "Needs verification";
 
 /// The name of the game an account is in or goes to.
 pub fn game_of(one: &RunningAccount) -> String {
@@ -169,24 +174,36 @@ pub fn status_of(one: &RunningAccount, now_ms: u64) -> String {
         Phase::Failed => "Couldn't join",
         Phase::Kicked => "Kicked for idling",
         Phase::Disconnected => "Disconnected",
+        Phase::Verifying => NEEDS_VERIFICATION,
         Phase::Joining => "Joining",
         Phase::Starting => "Starting",
     };
     status.to_owned()
 }
 
-/// The line under the name of an account that is out. The head says why one
-/// failed, in a whole sentence.
+/// Only its person can help it.
+pub fn is_warning(one: &RunningAccount) -> bool {
+    matches!(one.phase, Phase::Kicked | Phase::Verifying)
+}
+
+/// The line under the name of an account that is out or waits for its person. The
+/// head says why one failed, in a whole sentence.
 pub fn reason_of(one: &RunningAccount) -> Option<String> {
     match (one.phase, &one.message) {
         (Phase::Disconnected, Some(message)) => Some(format!("Disconnected: {message}")),
-        (Phase::Disconnected | Phase::Kicked, _) => Some(status_of(one, 0)),
+        (Phase::Disconnected | Phase::Kicked | Phase::Verifying, _) => Some(status_of(one, 0)),
         _ => None,
     }
 }
 
-/// How many accounts still need the room that is free now: their Roblox isn't
-/// open yet, or only just.
+/// How many accounts still need the room that is free now: their game doesn't load
+/// yet.
+pub fn need_room(running: &[RunningAccount]) -> usize {
+    let waits = |one: &&RunningAccount| matches!(one.phase, Phase::Starting | Phase::Verifying);
+    running.iter().filter(waits).count()
+}
+
+/// How many accounts open by themselves right now.
 pub fn still_starting(running: &[RunningAccount]) -> usize {
     let starting = running.iter().filter(|one| one.phase == Phase::Starting);
     starting.count()
@@ -201,9 +218,10 @@ pub struct Can {
 }
 
 pub fn can(one: &RunningAccount, is_closing: bool) -> Can {
-    let window = !is_closing && one.phase != Phase::Starting;
+    // Also while it starts: Roblox may show something there that a person has to see.
+    let window = !is_closing;
     // Nobody restarts what joins, or what has no place.
-    let restart = window && one.phase != Phase::Joining && one.place_id.is_some();
+    let restart = window && !is_coming(one) && one.place_id.is_some();
     Can {
         window,
         restart,
@@ -348,7 +366,8 @@ mod tests {
             } = can(&account(1, game, phase), false);
             (window, restart, rejoin)
         };
-        assert_eq!(all(Phase::Starting, None), (false, false, false));
+        // Roblox may be open already and want something from the person.
+        assert_eq!(all(Phase::Starting, None), (true, false, false));
         assert_eq!(all(Phase::Joining, Some("a")), (true, false, false));
         assert_eq!(all(Phase::InGame, Some("a")), (true, true, true));
         assert_eq!(all(Phase::Failed, None), (true, true, false));

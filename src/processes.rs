@@ -13,7 +13,10 @@ use std::{env, fs};
 
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, sleep, timeout};
-use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, HANDLE, HWND, LPARAM, WAIT_TIMEOUT, WPARAM};
+use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
+use windows::Win32::Foundation::{
+    ERROR_NO_MORE_FILES, HANDLE, HWND, LPARAM, UNICODE_STRING, WAIT_TIMEOUT, WPARAM,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -31,11 +34,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PWSTR};
 
 use crate::model::Secret;
-use crate::quiet::{is_hidden_by_us, is_visible};
+use crate::quiet::{is_hidden_by_us, is_visible, with_own_window};
 
 pub(crate) const ROBLOX: &str = "RobloxPlayerBeta.exe";
 /// Runs while Roblox updates itself.
 const INSTALLER: &str = "RobloxPlayerInstaller.exe";
+/// Roblox starts itself with this when a game is closed or Windows starts, and then
+/// waits in the tray without a window. That client has Roblox's lock, and takes over
+/// the next link that is opened: the new client ends after 4 to 5 seconds, and the
+/// game opens in the old one.
+const IN_TRAY: &str = "--launch-to-tray";
+/// The most bytes a command line can have on Windows.
+const LONGEST_COMMAND: usize = 2 * 32_768;
 /// How long a client has to close its windows before it is ended.
 const CLOSE_WITHIN: Duration = Duration::from_secs(5);
 /// How long Windows may take to end a client.
@@ -60,10 +70,57 @@ struct Waits {
     limit: Duration,
 }
 
-/// The process ids of all Roblox clients, oldest first. None if Windows can't
-/// tell.
+/// The process ids of all Roblox clients, oldest first, but without those that
+/// Roblox started for the tray. None if Windows can't tell.
 pub async fn clients() -> Option<Vec<u32>> {
-    spawn_blocking(|| list(ROBLOX)).await.ok().flatten()
+    spawn_blocking(list_opened).await.ok().flatten()
+}
+
+fn list_opened() -> Option<Vec<u32>> {
+    let mut clients = list(ROBLOX)?;
+    clients.retain(|&pid| !is_for_tray(pid, ROBLOX));
+    Some(clients)
+}
+
+fn is_for_tray(pid: u32, name: &str) -> bool {
+    Process::open(pid, name, PROCESS_ACCESS_RIGHTS(0)).is_some_and(|process| process.is_for_tray())
+}
+
+/// The clients that wait in the tray. One that has a window by now isn't among them,
+/// also if this launcher hid it.
+pub fn waiting() -> Vec<u32> {
+    waiting_among(&list(ROBLOX).unwrap_or_default(), ROBLOX)
+}
+
+/// Ends the clients that wait in the tray, but only if no other one is open. Those
+/// remember who waits, and every client that starts later would crash because it
+/// doesn't find it. Returns those that still wait.
+pub fn end_waiting() -> Vec<u32> {
+    end_waiting_of(ROBLOX)
+}
+
+fn end_waiting_of(name: &str) -> Vec<u32> {
+    let open = list(name).unwrap_or_default();
+    let mut waiting = waiting_among(&open, name);
+    if waiting.len() < open.len() {
+        return waiting;
+    }
+    waiting.retain(|&pid| match Process::open(pid, name, PROCESS_TERMINATE) {
+        Some(process) => {
+            process.end();
+            process.is_running_after(END_WITHIN)
+        }
+        None => list(name).is_none_or(|open| open.contains(&pid)),
+    });
+    waiting
+}
+
+fn waiting_among(pids: &[u32], name: &str) -> Vec<u32> {
+    let mut waiting = pids.to_vec();
+    waiting.retain(|&pid| is_for_tray(pid, name));
+    let with_window = with_own_window(&waiting);
+    waiting.retain(|pid| !with_window.contains(pid));
+    waiting
 }
 
 /// Whether Roblox is updating itself. None if Windows can't tell.
@@ -112,7 +169,7 @@ pub struct Client {
 ///
 /// Start one at a time: two at once could both get the same process id.
 pub async fn start(link: &Secret) -> Result<Client, StartError> {
-    let (pid, started) = new_after(|| list(ROBLOX), spawn(link)).await?;
+    let (pid, started) = new_after(list_opened, spawn(link)).await?;
     Ok(Client {
         pid,
         is_direct: pid == started,
@@ -262,7 +319,8 @@ async fn close_program(pid: u32, name: &str, within: Duration) {
 pub async fn ended(pid: u32) {
     while !program_ended(pid, ROBLOX).await {
         // Either there is none, or Windows doesn't let us watch it.
-        if clients().await.is_some_and(|open| !open.contains(&pid)) {
+        let all = spawn_blocking(|| list(ROBLOX)).await.ok().flatten();
+        if all.is_some_and(|open| !open.contains(&pid)) {
             return;
         }
         sleep(Duration::from_secs(1)).await;
@@ -321,6 +379,33 @@ impl Process {
         Some(OsString::from_wide(&path[..length as usize]).into())
     }
 
+    /// See `IN_TRAY`. The command line itself can hold a login, so it stays in here.
+    fn is_for_tray(&self) -> bool {
+        // Windows writes the struct and the text it points to behind each other.
+        let mut answer = vec![0u64; (size_of::<UNICODE_STRING>() + LONGEST_COMMAND).div_ceil(8)];
+        // SAFETY: `answer` has the given size, is aligned for the struct and outlives
+        // the call and `line`, which points into it.
+        let line = unsafe {
+            let filled = NtQueryInformationProcess(
+                self.handle(),
+                ProcessCommandLineInformation,
+                answer.as_mut_ptr().cast(),
+                size_of_val(answer.as_slice()) as u32,
+                std::ptr::null_mut(),
+            );
+            if filled.is_err() {
+                return false;
+            }
+            let line = &*answer.as_ptr().cast::<UNICODE_STRING>();
+            if line.Buffer.is_null() {
+                return false;
+            }
+            std::slice::from_raw_parts(line.Buffer.0, usize::from(line.Length) / 2)
+        };
+        let wanted: Vec<u16> = IN_TRAY.encode_utf16().collect();
+        line.windows(wanted.len()).any(|part| part == wanted)
+    }
+
     /// How much memory it has, not what is in there.
     pub(crate) fn memory(&self) -> Option<PROCESS_MEMORY_COUNTERS> {
         let mut memory = PROCESS_MEMORY_COUNTERS::default();
@@ -347,6 +432,12 @@ impl Process {
     pub(crate) fn is_running(&self) -> bool {
         // SAFETY: the handle is open and has the right to wait.
         unsafe { WaitForSingleObject(self.handle(), 0) == WAIT_TIMEOUT }
+    }
+
+    /// Whether it still runs after so long. Blocks until then.
+    fn is_running_after(&self, time: Duration) -> bool {
+        // SAFETY: the handle is open and has the right to wait.
+        unsafe { WaitForSingleObject(self.handle(), time.as_millis() as u32) == WAIT_TIMEOUT }
     }
 
     async fn ended(&self) {
@@ -429,8 +520,14 @@ mod tests {
 
     impl Helper {
         fn start(mode: &str) -> Helper {
-            let mut child = Command::new(env::current_exe().unwrap())
+            Helper::start_from(&env::current_exe().unwrap(), mode, None)
+        }
+
+        /// The test runner takes `more` for the name of one more test.
+        fn start_from(program: &Path, mode: &str, more: Option<&str>) -> Helper {
+            let mut child = Command::new(program)
                 .args(HELPER_ARGS)
+                .args(more.map(|more| ["--", more]).into_iter().flatten())
                 .env(HELPER_MODE, mode)
                 .stdout(Stdio::piped())
                 .spawn()
@@ -509,6 +606,9 @@ mod tests {
             )
         }
         .unwrap();
+        if mode == "windowless" {
+            let _ = unsafe { ShowWindow(window, SW_HIDE) };
+        }
         if mode == "hidden" {
             // The way `quiet` leaves it.
             for how in [SW_SHOWMINNOACTIVE, SW_HIDE] {
@@ -542,6 +642,47 @@ mod tests {
         assert!(!list(&name[1..]).unwrap().contains(&own));
         assert!(!list(&name[..name.len() - 1]).unwrap().contains(&own));
         assert!(!list(ROBLOX).unwrap().contains(&own));
+    }
+
+    /// This program under another name, so that the helpers of other tests don't count.
+    fn copy_as(dir: &Path, name: &str) -> PathBuf {
+        let program = dir.join(name);
+        fs::copy(env::current_exe().unwrap(), &program).unwrap();
+        program
+    }
+
+    #[test]
+    fn one_in_the_tray_is_only_ended_if_nothing_else_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "tandem-test-tray.exe";
+        let program = copy_as(dir.path(), name);
+        let mut waiting = Helper::start_from(&program, "windowless", Some(IN_TRAY));
+        let mut open = Helper::start_from(&program, "polite", None);
+        assert!(is_for_tray(waiting.pid(), name));
+        assert!(!is_for_tray(open.pid(), name));
+        assert!(!is_for_tray(waiting.pid(), ROBLOX));
+
+        assert_eq!(end_waiting_of(name), [waiting.pid()]);
+        assert!(waiting.is_running() && open.is_running());
+
+        open.0.kill().unwrap();
+        open.0.wait().unwrap();
+        assert!(end_waiting_of(name).is_empty());
+        assert!(!waiting.is_running());
+    }
+
+    #[test]
+    fn one_from_the_tray_with_a_window_does_not_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "tandem-test-tray-game.exe";
+        let program = copy_as(dir.path(), name);
+        for mode in ["polite", "hidden"] {
+            let mut game = Helper::start_from(&program, mode, Some(IN_TRAY));
+            assert!(is_for_tray(game.pid(), name), "{mode}");
+
+            assert!(end_waiting_of(name).is_empty(), "{mode}");
+            assert!(game.is_running(), "{mode}");
+        }
     }
 
     #[tokio::test]

@@ -10,7 +10,7 @@ use tokio::time::{sleep, timeout};
 
 use super::{Entry, Group, Inner, Notice, Notices, Phase, PlayError, Running, Sessions, Starter};
 use super::{Window, now_ms};
-use crate::link::Target;
+use crate::link::{Goal, Target};
 
 /// How often an account rejoins by itself without staying in the game.
 const TRIES: u32 = 3;
@@ -200,6 +200,7 @@ impl Entry {
 impl<S: Starter + 'static> Sessions<S> {
     /// Closes the accounts and starts them again: in the server they were in if
     /// that is known and `same_server`, otherwise in the same place on any server.
+    /// Those that were sent to a private server always go there.
     /// Returns at once. They wait for their turn like those of `play`, and each
     /// stays in its game until then. Leaves alone what starts or is being closed.
     pub fn rejoin(&self, users: &[u64], same_server: bool, notices: Notices) {
@@ -302,7 +303,10 @@ impl<S: Starter + 'static> Inner<S> {
             let mut entry = entries.iter().filter(|entry| entry.run == run);
             entry.any(|entry| {
                 // `Starting` is only possible here after an update.
-                let joins = matches!(entry.running.phase, Phase::Starting | Phase::Joining);
+                let joins = matches!(
+                    entry.running.phase,
+                    Phase::Starting | Phase::Verifying | Phase::Joining
+                );
                 joins && entry.rejoins_by_itself()
             })
         };
@@ -337,7 +341,10 @@ impl<S: Starter + 'static> Inner<S> {
             }
         }
         let group = Arc::new(Group {
-            place_id: turn.to.place_id,
+            goal: Goal {
+                place_id: turn.to.place_id,
+                link_code: turn.to.link_code,
+            },
             same_server: false,
             game_id: turn.to.game_id,
             notices: notices.clone(),
@@ -395,14 +402,33 @@ impl<S: Starter + 'static> Inner<S> {
             running.phase = Phase::Starting;
             running.reason = None;
             running.since_ms = now_ms();
+            let game_id = running.game_id.take().filter(|_| same_server);
+            let light = running.hidden;
+            let to = match &entry.goal {
+                // The game may have taken it to another place meanwhile.
+                Goal {
+                    place_id,
+                    link_code: Some(code),
+                } => {
+                    running.place_id = *place_id;
+                    Target {
+                        place_id: *place_id,
+                        link_code: Some(code.clone()),
+                        light,
+                        ..Target::default()
+                    }
+                }
+                _ => Target {
+                    place_id: running.place_id,
+                    game_id,
+                    link_code: None,
+                    light,
+                },
+            };
             Some(Turn {
                 user_id: running.user_id,
                 by_itself,
-                to: Target {
-                    place_id: running.place_id,
-                    game_id: running.game_id.take().filter(|_| same_server),
-                    light: running.hidden,
-                },
+                to,
                 handle: entry.handle,
             })
         })

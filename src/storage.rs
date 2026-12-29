@@ -285,7 +285,7 @@ mod tests {
     use super::*;
     use crate::model::automation::{Automation, Every, Key, Step};
     use crate::model::preset::{ItemId, Preset};
-    use crate::model::{Account, Game, Saved, Secret, Settings, Style, Theme, Windows};
+    use crate::model::{Account, Game, Saved, Secret, Server, Settings, Style, Theme, Windows};
     use crate::model::{Closing, FpsCap, MemoryWarning, StartCooldown};
     use std::fs::{self, OpenOptions};
     use std::os::windows::fs::OpenOptionsExt;
@@ -335,6 +335,12 @@ mod tests {
                     universe_id: 20,
                     name: "Game".into(),
                     icon_url: Some("https://example.invalid/i.png".into()),
+                    servers: vec![Server {
+                        id: 1,
+                        name: "Farm".into(),
+                        place_id: 11,
+                        link_code: "123".into(),
+                    }],
                 });
                 saved.settings = Settings {
                     theme: Theme::Light,
@@ -343,6 +349,7 @@ mod tests {
                     players_open: false,
                     selected: vec![1],
                     last_place: Some(10),
+                    last_server: Some(1),
                     windows: Windows::OnlyMain,
                     start_cooldown: StartCooldown::Ten,
                     closing: Closing::Exit,
@@ -408,6 +415,7 @@ mod tests {
                 players_open: true,
                 selected: vec![],
                 last_place: None,
+                last_server: None,
                 windows: Windows::HideAll,
                 start_cooldown: StartCooldown::One,
                 closing: Closing::Tray,

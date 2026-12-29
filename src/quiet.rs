@@ -182,12 +182,21 @@ impl Client {
 /// taskbar. Goes through the windows only once, however many processes it is
 /// asked about.
 pub fn with_visible_window(pids: &[u32]) -> Vec<u32> {
+    with_window(pids, is_visible)
+}
+
+/// The same, and also those whose window `Client::hide` hid.
+pub(crate) fn with_own_window(pids: &[u32]) -> Vec<u32> {
+    with_window(pids, |window| is_visible(window) || is_hidden_by_us(window))
+}
+
+fn with_window(pids: &[u32], counts: impl Fn(HWND) -> bool) -> Vec<u32> {
     let mut windows = windows_of_all(pids);
-    windows.retain(|&(_, window)| is_visible(window));
-    let mut visible: Vec<u32> = windows.into_iter().map(|(pid, _)| pid).collect();
-    visible.sort_unstable();
-    visible.dedup();
-    visible
+    windows.retain(|&(_, window)| counts(window));
+    let mut found: Vec<u32> = windows.into_iter().map(|(pid, _)| pid).collect();
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 /// Puts every hidden Roblox window back on the taskbar, makes one solid that was just

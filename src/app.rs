@@ -5,6 +5,7 @@ mod dressing;
 mod friending;
 mod launcher;
 pub(crate) mod notices;
+mod servers;
 pub mod snapshot;
 pub mod usage;
 
@@ -43,7 +44,7 @@ use usage::{Details, Load, WindowSize};
 #[derive(Clone, Debug)]
 pub enum Event {
     /// Now and after every change.
-    State(Snapshot),
+    State(Box<Snapshot>),
     /// Something to read for the person.
     Notice(String),
     /// The person wants to see the window: a click in the tray or a second start.
@@ -70,12 +71,16 @@ pub trait Backend: Send + Sync + 'static {
     /// Takes a place id or a link. False if the game wasn't saved.
     fn add_game(&self, text: String) -> Answer<bool>;
     fn remove_game(&self, place_id: u64);
-    /// Saves all but `last_place`. Answers with what is saved afterwards.
+    /// Takes a link to a private server of this saved game. False if it wasn't
+    /// saved.
+    fn add_server(&self, place_id: u64, name: String, link: String) -> Answer<bool>;
+    fn remove_server(&self, place_id: u64, server_id: u64);
+    /// Saves all but `last_place` and `last_server`. Answers with what is saved afterwards.
     fn save_settings(&self, settings: Settings) -> Answer<SavedSettings>;
     fn set_autostart(&self, on: bool) -> Answer<()>;
     /// Starts the accounts. Answers once they are listed as running. False if
-    /// nothing was started.
-    fn play(&self, user_ids: Vec<u64>, place_text: String) -> Answer<bool>;
+    /// nothing was started. Without a private server Roblox chooses one.
+    fn play(&self, user_ids: Vec<u64>, place_id: u64, server_id: Option<u64>) -> Answer<bool>;
     /// Can take a few seconds.
     fn close_running(&self, user_id: u64) -> Answer<()>;
     /// Closes running accounts and starts them again one after another.
@@ -192,7 +197,7 @@ impl App {
         // Sending fails only if the window is gone.
         let states = events.clone();
         runtime.spawn(launcher.send_states(move |state| {
-            let _ = states.send(Event::State(state));
+            let _ = states.send(Event::State(Box::new(state)));
         }));
         let texts = events.clone();
         runtime.spawn(async move {
@@ -295,6 +300,17 @@ impl Backend for App {
             .spawn(async move { launcher.remove_game(place_id).await });
     }
 
+    fn add_server(&self, place_id: u64, name: String, link: String) -> Answer<bool> {
+        let launcher = self.launcher.clone();
+        self.answer(async move { launcher.add_server(place_id, &name, &link).await })
+    }
+
+    fn remove_server(&self, place_id: u64, server_id: u64) {
+        let launcher = self.launcher.clone();
+        self.runtime
+            .spawn(async move { launcher.remove_server(place_id, server_id).await });
+    }
+
     fn save_settings(&self, settings: Settings) -> Answer<SavedSettings> {
         let launcher = self.launcher.clone();
         self.answer(async move { launcher.save_settings(settings).await })
@@ -305,9 +321,9 @@ impl Backend for App {
         self.answer(async move { launcher.set_autostart(on).await })
     }
 
-    fn play(&self, user_ids: Vec<u64>, place_text: String) -> Answer<bool> {
+    fn play(&self, user_ids: Vec<u64>, place_id: u64, server_id: Option<u64>) -> Answer<bool> {
         let launcher = self.launcher.clone();
-        self.answer(async move { launcher.play(&user_ids, &place_text).await })
+        self.answer(async move { launcher.play(&user_ids, place_id, server_id).await })
     }
 
     fn close_running(&self, user_id: u64) -> Answer<()> {

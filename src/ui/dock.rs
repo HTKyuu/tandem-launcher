@@ -1,35 +1,31 @@
-//! The play bar: the accounts, the game, the place ID and Play.
+//! The play bar: the accounts, the game, its server and Play.
 
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Bounds, Context, DispatchPhase, Div, Entity, Focusable, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollHandle, Task, Window,
-    div, point, prelude::*, px,
+    AnyElement, Bounds, Context, DispatchPhase, Div, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollHandle, SharedString, Window, div,
+    point, prelude::*, px,
 };
 
 use super::draw::{Spot, Spots, mark, moved};
 use super::face::{Bite, Shape};
-use super::field::{self, Field, shine};
-use super::groups::still_starting;
+use super::field::shine;
+use super::groups::{need_room, still_starting};
 use super::icons::{Icon, icon};
 use super::motion::{fade, out};
-use super::parts::{BOLD, MEDIUM, Press, Pressed, Typed, bar, digits, name, plain_button, press};
+use super::parts::{BOLD, MEDIUM, Press, Pressed, Typed, bar, name, plain_button, press};
 use super::reorder::{self, lines, nearest};
 use super::store::Change;
 use super::theme::{Colors, shadow};
 use super::{Root, Tab, full_name, measure_to, tip};
-use crate::link::{PlaceError, parse_place};
 use crate::lock::LockState;
 use crate::model::{Account, Game};
 
 const MOST_FACES: usize = 5;
 const CLOSE_ROBLOX_ONCE: &str = "Close Roblox once so several windows can work.";
-// The same sentences as in notices.rs.
-const NOT_A_PLACE: &str = "That's not a place ID or game link.";
-const PRIVATE_SERVER: &str = "Private server links don't work here yet.";
-/// Without a key for this long, the person has finished typing.
-const PAUSE: Duration = Duration::from_millis(600);
+/// The server that Roblox chooses.
+const RANDOM: &str = "Random";
 const GAP: f32 = 6.;
 const CHIP: f32 = 32.;
 /// How high the accounts get before they scroll.
@@ -38,7 +34,10 @@ const LIST_ROW: f32 = 34.;
 const LIST_ROWS: usize = 6;
 
 pub struct Dock {
-    pub field: Entity<Field>,
+    /// The chosen game. It may not be saved any more, see `Root::game`.
+    place: Option<u64>,
+    /// The chosen private server of it.
+    server: Option<u64>,
     has_place: bool,
     is_starting: bool,
     /// Asks first, because the accounts may not fit. Only as long as the choice is
@@ -48,9 +47,6 @@ pub struct Dock {
     /// whatever comes from there, so nothing undoes it.
     order: Option<Vec<u64>>,
     is_ordering: bool,
-    /// Whether the bar says what is wrong with the text in the field.
-    explains: bool,
-    pause: Option<Task<()>>,
     scroll: ScrollHandle,
     /// How high the accounts are when they are open.
     unfolded: Spot,
@@ -59,11 +55,12 @@ pub struct Dock {
     landing: Option<Landing>,
     /// From the start of a drag to the next press: letting go isn't a click.
     ignores_click: bool,
-    list: List,
+    games: List,
+    servers: List,
 }
 
 /// What Play would start now.
-type Chosen = (String, Vec<u64>, Vec<u64>);
+type Chosen = (Option<u64>, Option<u64>, Vec<u64>, Vec<u64>);
 
 /// An account that is held, and dragged once the pointer has moved a bit.
 struct Drag {
@@ -94,7 +91,45 @@ struct Landing {
     from: Point<Pixels>,
 }
 
-/// The games to choose from, above their field.
+/// The two fields that open a list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Which {
+    Game,
+    Server,
+}
+
+impl Which {
+    fn label(self) -> &'static str {
+        match self {
+            Which::Game => "Game",
+            Which::Server => "Server",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Which::Game => "picker",
+            Which::Server => "server-picker",
+        }
+    }
+
+    fn rows(self) -> &'static str {
+        match self {
+            Which::Game => "games",
+            Which::Server => "servers",
+        }
+    }
+
+    fn choice(self) -> &'static str {
+        match self {
+            Which::Game => "game-choice",
+            Which::Server => "server-choice",
+        }
+    }
+}
+
+/// What there is to choose from, above its field.
+#[derive(Default)]
 struct List {
     is_open: bool,
     lit: Option<usize>,
@@ -104,57 +139,44 @@ struct List {
 }
 
 impl Dock {
-    pub fn new(c: Colors, window: &mut Window, cx: &mut Context<Root>) -> Dock {
-        let field = cx.new(|cx| Field::new("Place ID", "Paste a place ID or link", c, cx));
-        cx.subscribe_in(&field, window, |root, _, event, window, cx| match event {
-            field::Event::Changed => {
-                root.dock.pause = Some(cx.spawn(async move |root, cx| {
-                    cx.background_executor().timer(PAUSE).await;
-                    let _ = root.update(cx, |root, cx| root.explain(cx));
-                }));
-                cx.notify();
-            }
-            field::Event::Left => root.explain(cx),
-            field::Event::Enter => root.start(false, window, cx),
-        })
-        .detach();
+    pub fn new() -> Dock {
         Dock {
-            field,
+            place: None,
+            server: None,
             has_place: false,
             is_starting: false,
             crowd: None,
             order: None,
             is_ordering: false,
-            explains: false,
-            pause: None,
             scroll: ScrollHandle::new(),
             unfolded: Spot::default(),
             spots: Spots::default(),
             drag: None,
             landing: None,
             ignores_click: false,
-            list: List {
-                is_open: false,
-                lit: None,
-                typed: Typed::default(),
-                spot: Spot::default(),
-                scroll: ScrollHandle::new(),
-            },
+            games: List::default(),
+            servers: List::default(),
         }
     }
-}
 
-/// The place in what was typed, if it can be played.
-pub fn place_in(text: &str) -> Option<u64> {
-    parse_place(text).ok().flatten()
-}
+    fn list(&self, which: Which) -> &List {
+        match which {
+            Which::Game => &self.games,
+            Which::Server => &self.servers,
+        }
+    }
 
-/// Why a text can't be played. None if it can or if there is none.
-fn problem_with(text: &str) -> Option<&'static str> {
-    match parse_place(text) {
-        Ok(_) => None,
-        Err(PlaceError::PrivateServer) => Some(PRIVATE_SERVER),
-        Err(PlaceError::NotAPlace) => Some(NOT_A_PLACE),
+    fn list_mut(&mut self, which: Which) -> &mut List {
+        match which {
+            Which::Game => &mut self.games,
+            Which::Server => &mut self.servers,
+        }
+    }
+
+    /// False if none was open.
+    fn close_lists(&mut self) -> bool {
+        let games = std::mem::take(&mut self.games.is_open);
+        std::mem::take(&mut self.servers.is_open) || games
     }
 }
 
@@ -181,12 +203,13 @@ fn in_order(accounts: &[Account], order: &[u64]) -> Vec<Account> {
 }
 
 impl Root {
-    pub fn take_dock(&mut self, cx: &mut Context<Root>) {
+    pub fn take_dock(&mut self) {
         if !std::mem::replace(&mut self.dock.has_place, true) {
-            let last = self.store.settings().last_place;
-            let text = last.map_or(String::new(), |id| id.to_string());
-            self.dock.field.update(cx, |field, cx| field.set(text, cx));
+            let settings = self.store.settings();
+            (self.dock.place, self.dock.server) = (settings.last_place, settings.last_server);
         }
+        // Another one could get its number later.
+        self.dock.server = self.server();
         let accounts = self.players();
         let ids: Vec<u64> = accounts.iter().map(|one| one.user_id).collect();
         // With other accounts, or another order, the places don't fit any more.
@@ -195,12 +218,13 @@ impl Root {
             None => ids.contains(&drag.user_id),
         };
         self.dock.drag.take_if(|drag| !fits(drag));
-        let games = self.saved_games().len();
-        if games == 0 {
-            self.dock.list.is_open = false;
+        for which in [Which::Game, Which::Server] {
+            let count = self.options(which).len();
+            let list = self.dock.list_mut(which);
+            list.is_open &= count > 0;
+            // Another one isn't lit instead of one that is gone.
+            list.lit = list.lit.filter(|lit| *lit < count);
         }
-        // Another game isn't lit instead of one that is gone.
-        self.dock.list.lit = self.dock.list.lit.filter(|lit| *lit < games);
     }
 
     pub fn saved_games(&self) -> &[Game] {
@@ -228,22 +252,29 @@ impl Root {
         players
     }
 
-    /// The place in the field.
-    pub fn place(&self, cx: &Context<Root>) -> Option<u64> {
-        place_in(self.dock.field.read(cx).text())
+    /// The chosen game, if it is saved.
+    fn game(&self) -> Option<&Game> {
+        let mut games = self.saved_games().iter();
+        games.find(|game| Some(game.place_id) == self.dock.place)
+    }
+
+    pub fn place(&self) -> Option<u64> {
+        self.game().map(|game| game.place_id)
+    }
+
+    /// The chosen private server. None is any server.
+    fn server(&self) -> Option<u64> {
+        let mut servers = self.game()?.servers.iter();
+        let server = servers.find(|server| Some(server.id) == self.dock.server)?;
+        Some(server.id)
     }
 
     /// Puts a game into the bar.
     pub fn choose_place(&mut self, place_id: u64, cx: &mut Context<Root>) {
-        let text = place_id.to_string();
-        self.dock.field.update(cx, |field, cx| field.set(text, cx));
-        self.dock.pause = None;
-        cx.notify();
-    }
-
-    fn explain(&mut self, cx: &mut Context<Root>) {
-        self.dock.pause = None;
-        self.dock.explains = true;
+        // The servers of another game have other numbers.
+        if self.dock.place.replace(place_id) != Some(place_id) {
+            self.dock.server = None;
+        }
         cx.notify();
     }
 
@@ -291,29 +322,29 @@ impl Root {
         .detach();
     }
 
-    fn can_play(&self, cx: &Context<Root>) -> bool {
+    fn can_play(&self) -> bool {
         let is_held = self
             .store
             .state()
             .is_some_and(|state| state.lock == LockState::Held);
-        !self.dock.is_starting && is_held && !self.selected().is_empty() && self.place(cx).is_some()
+        !self.dock.is_starting && is_held && !self.selected().is_empty() && self.game().is_some()
     }
 
-    fn chosen(&self, cx: &Context<Root>) -> Chosen {
-        let text = self.dock.field.read(cx).text().to_owned();
+    fn chosen(&self) -> Chosen {
         let selected = self.selected().iter().map(|one| one.user_id).collect();
         let running = self.running().iter().map(|one| one.user_id).collect();
-        (text, selected, running)
+        (self.place(), self.server(), selected, running)
     }
 
     /// `is_sure`: also if they may not fit.
     fn start(&mut self, is_sure: bool, window: &mut Window, cx: &mut Context<Root>) {
-        if !self.can_play(cx) {
+        if !self.can_play() {
             return;
         }
+        let Some(place) = self.place() else { return };
+        let server = self.server();
         self.dock.is_starting = true;
         cx.notify();
-        let place = self.dock.field.read(cx).text().to_owned();
         cx.spawn_in(window, async move |root, cx| {
             // The first account may get the only window, so the order comes first.
             while root
@@ -329,11 +360,11 @@ impl Root {
                 Ok(Some(load)) => load.await.ok().flatten(),
                 _ => None,
             };
-            let accepted = root.update(cx, |root, cx| {
-                let chosen = root.chosen(cx);
-                let is_new = |id: &&u64| !chosen.2.contains(id);
-                let count = chosen.1.iter().filter(is_new).count();
-                let starting = still_starting(root.running());
+            let accepted = root.update(cx, |root, _| {
+                let chosen = root.chosen();
+                let is_new = |id: &&u64| !chosen.3.contains(id);
+                let count = chosen.2.iter().filter(is_new).count();
+                let starting = need_room(root.running());
                 // Not knowing it is no reason not to play.
                 let text = load.and_then(|load| crowd(count, load.room_for as usize, starting));
                 match text.filter(|_| count > 0) {
@@ -343,7 +374,7 @@ impl Root {
                     }
                     None => {
                         root.dock.crowd = None;
-                        Some(root.backend.play(chosen.1, place))
+                        Some(root.backend.play(chosen.2, place, server))
                     }
                 }
             });
@@ -353,13 +384,9 @@ impl Root {
             };
             let _ = root.update_in(cx, |root, window, cx| {
                 root.dock.is_starting = false;
-                match accepted {
-                    Some(true) => root.open_tab(Tab::Home, window, cx),
-                    // A notice says why.
-                    Some(false) if root.handle("play", 0, cx).is_focused(window) => {
-                        root.dock.field.focus_handle(cx).focus(window, cx);
-                    }
-                    _ => {}
+                // If not, a notice says why.
+                if accepted == Some(true) {
+                    root.open_tab(Tab::Home, window, cx);
                 }
                 cx.notify();
             });
@@ -373,18 +400,9 @@ impl Root {
         cx: &mut Context<Root>,
     ) -> impl IntoElement + use<> {
         let c = self.look.page;
-        let text = self.dock.field.read(cx).text().to_owned();
-        let problem = problem_with(&text);
-        if problem.is_none() {
-            // The next wrong text has to wait for a pause again.
-            self.dock.explains = false;
-        }
         let lock = self.store.state().map(|state| state.lock);
-        let busy = match lock {
-            Some(LockState::Busy) => Some(CLOSE_ROBLOX_ONCE),
-            _ => problem.filter(|_| self.dock.explains),
-        };
-        let now = self.chosen(cx);
+        let busy = (lock == Some(LockState::Busy)).then_some(CLOSE_ROBLOX_ONCE);
+        let now = self.chosen();
         if self
             .dock
             .crowd
@@ -397,7 +415,8 @@ impl Root {
 
         let head = self.draw_head(window, cx);
         let fold = self.draw_fold(window, cx);
-        let game = self.draw_picker(cx);
+        let game = self.draw_picker(Which::Game, cx);
+        let server = self.draw_picker(Which::Server, cx);
         let play = self.draw_play(cx);
         div()
             .mx(px(12.))
@@ -445,13 +464,7 @@ impl Root {
                     .gap(px(8.))
                     .mt(px(10.))
                     .child(game)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(label("Place ID", &c))
-                            .child(digits(div()).child(self.dock.field.clone())),
-                    )
+                    .child(server)
                     .child(play),
             )
     }
@@ -727,35 +740,34 @@ impl Root {
             })
     }
 
-    fn draw_picker(&mut self, cx: &mut Context<Root>) -> Div {
+    fn draw_picker(&mut self, which: Which, cx: &mut Context<Root>) -> Div {
         let c = self.look.page;
-        let place = self.place(cx);
-        let games = self.saved_games();
-        let chosen = games.iter().find(|game| Some(game.place_id) == place);
-        let has_games = !games.is_empty();
-        let text = match (chosen, has_games, place) {
-            (Some(game), ..) => game.name.clone(),
-            (None, false, _) => "No saved games".to_owned(),
-            (None, true, None) => "Select a game".to_owned(),
-            (None, true, Some(_)) => "Other game".to_owned(),
+        let has_games = !self.saved_games().is_empty();
+        let chosen = self.chosen_in(which);
+        let text = match (which, chosen) {
+            (_, Some(at)) => self.options(which)[at].clone(),
+            (Which::Game, None) if has_games => "Select a game".into(),
+            (Which::Game, None) => "Add a game first".into(),
+            (Which::Server, None) => RANDOM.into(),
         };
-        let is_chosen = chosen.is_some();
-        let is_open = self.dock.list.is_open;
-        let focus = self.handle("picker", 0, cx);
+        // Without a game there are no servers, but a game can still be added.
+        let is_off = which == Which::Server && chosen.is_none();
+        let is_open = self.dock.list(which).is_open;
+        let focus = self.handle(which.id(), 0, cx);
         let edge = c.edge;
-        let spot = self.dock.list.spot.clone();
+        let spot = self.dock.list(which).spot.clone();
         div()
             .flex_1()
             .min_w_0()
-            .child(label("Game", &c).when(is_open, |label| label.opacity(0.)))
+            .child(label(which.label(), &c).when(is_open, |label| label.opacity(0.)))
             .child(
-                press("picker", &c)
+                press(which.id(), &c)
                     .focus(&focus)
                     .round(10.)
                     .stays()
-                    .off(!has_games)
+                    .off(is_off)
                     .role(Role::ComboBox)
-                    .aria_label(format!("Game: {text}"))
+                    .aria_label(format!("{}: {text}", which.label()))
                     .aria_expanded(is_open)
                     .w_full()
                     .h(px(38.))
@@ -766,18 +778,23 @@ impl Root {
                     .border_color(if is_open { c.lit } else { c.line })
                     .bg(c.glass)
                     .text_size(px(13.5))
-                    .text_color(if is_chosen { c.fg } else { c.mute })
+                    .text_color(if chosen.is_some() { c.fg } else { c.mute })
                     .when(is_open, |field| field.shadow(shine(&c)))
-                    .when(!is_open && has_games, |field| {
+                    .when(!is_open && !is_off, |field| {
                         field.hover(move |style| style.border_color(edge))
                     })
-                    .on_key_down(cx.listener(Root::list_key))
-                    .on_press(cx.listener(|root, pressed: &Pressed, window, cx| {
-                        match root.dock.list.is_open {
+                    .on_key_down(cx.listener(move |root, event, window, cx| {
+                        root.list_key(which, event, window, cx);
+                    }))
+                    .on_press(cx.listener(move |root, pressed: &Pressed, window, cx| {
+                        if which == Which::Game && root.saved_games().is_empty() {
+                            return root.open_tab(Tab::Games, window, cx);
+                        }
+                        match root.dock.list(which).is_open {
                             // Enter chooses what is lit, see `list_key`.
                             true if pressed.with_keys => {}
                             true => drop(root.close_list(window, cx)),
-                            false => root.open_list(pressed.with_keys, cx),
+                            false => root.open_list(which, pressed.with_keys, cx),
                         }
                     }))
                     .child(name(text).flex_1())
@@ -786,48 +803,96 @@ impl Root {
             )
     }
 
-    fn open_list(&mut self, with_keys: bool, cx: &mut Context<Root>) {
-        let place = self.place(cx);
-        let games = self.saved_games();
-        let chosen = games.iter().position(|game| Some(game.place_id) == place);
-        self.dock.list.is_open = true;
-        self.dock.list.lit = chosen.or(with_keys.then_some(0));
-        if let Some(lit) = self.dock.list.lit {
-            self.dock.list.scroll.scroll_to_item(lit);
+    /// What there is to choose from, in the order of the list.
+    fn options(&self, which: Which) -> Vec<SharedString> {
+        match which {
+            Which::Game => {
+                let games = self.saved_games().iter();
+                games.map(|game| game.name.clone().into()).collect()
+            }
+            Which::Server => match self.game() {
+                Some(game) => {
+                    let servers = game.servers.iter();
+                    let servers = servers.map(|server| server.name.clone().into());
+                    std::iter::once(RANDOM.into()).chain(servers).collect()
+                }
+                None => Vec::new(),
+            },
+        }
+    }
+
+    /// Which of the options is chosen.
+    fn chosen_in(&self, which: Which) -> Option<usize> {
+        let game = self.game()?;
+        match which {
+            Which::Game => {
+                let mut games = self.saved_games().iter();
+                games.position(|one| one.place_id == game.place_id)
+            }
+            Which::Server => {
+                let at = |id| game.servers.iter().position(|server| server.id == id);
+                Some(self.server().and_then(at).map_or(0, |at| at + 1))
+            }
+        }
+    }
+
+    fn open_list(&mut self, which: Which, with_keys: bool, cx: &mut Context<Root>) {
+        let chosen = self.chosen_in(which);
+        self.dock.close_lists();
+        let list = self.dock.list_mut(which);
+        list.is_open = true;
+        list.lit = chosen.or(with_keys.then_some(0));
+        if let Some(lit) = list.lit {
+            list.scroll.scroll_to_item(lit);
         }
         cx.notify();
     }
 
-    /// False if it wasn't open.
+    /// False if none was open.
     pub fn close_list(&mut self, _: &mut Window, cx: &mut Context<Root>) -> bool {
         cx.notify();
-        std::mem::take(&mut self.dock.list.is_open)
+        self.dock.close_lists()
     }
 
-    fn choose_game(&mut self, at: usize, window: &mut Window, cx: &mut Context<Root>) {
-        if let Some(game) = self.saved_games().get(at) {
-            let place_id = game.place_id;
-            self.choose_place(place_id, cx);
+    fn choose(&mut self, which: Which, at: usize, window: &mut Window, cx: &mut Context<Root>) {
+        match which {
+            Which::Game => {
+                if let Some(game) = self.saved_games().get(at) {
+                    let place_id = game.place_id;
+                    self.choose_place(place_id, cx);
+                }
+            }
+            Which::Server => {
+                let servers = self.game().map_or(&[][..], |game| &game.servers);
+                let server = at.checked_sub(1).and_then(|at| servers.get(at));
+                self.dock.server = server.map(|server| server.id);
+            }
         }
         self.close_list(window, cx);
     }
 
-    /// The field keeps the focus while the list is open.
-    fn list_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Root>) {
-        let count = self.saved_games().len();
+    /// The field keeps the focus while its list is open.
+    fn list_key(
+        &mut self,
+        which: Which,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        let options = self.options(which);
         let key = event.keystroke.key.as_str();
-        if count == 0 {
+        if options.is_empty() {
             return;
         }
-        if !self.dock.list.is_open {
+        if !self.dock.list(which).is_open {
             if matches!(key, "down" | "up") {
-                self.open_list(true, cx);
+                self.open_list(which, true, cx);
                 cx.stop_propagation();
             }
             return;
         }
-        let last = count - 1;
-        let lit = self.dock.list.lit;
+        let last = options.len() - 1;
+        let lit = self.dock.list(which).lit;
         let next = match key {
             "down" => lit.map_or(0, |lit| (lit + 1).min(last)),
             "up" => lit.map_or(last, |lit| lit.saturating_sub(1)),
@@ -835,7 +900,7 @@ impl Root {
             "end" | "pagedown" => last,
             "enter" | "space" => {
                 if let Some(lit) = lit {
-                    self.choose_game(lit, window, cx);
+                    self.choose(which, lit, window, cx);
                     // Letting go of the key would press the field and open the list
                     // again.
                     window.prevent_default();
@@ -847,33 +912,59 @@ impl Root {
                 return cx.stop_propagation();
             }
             _ => {
-                let names = self.saved_games().iter().map(|game| game.name.to_string());
-                let names: Vec<_> = names.collect();
-                match self.dock.list.typed.find(event, &names, lit) {
+                let names: Vec<_> = options.iter().map(|name| name.to_string()).collect();
+                match self.dock.list_mut(which).typed.find(event, &names, lit) {
                     Some(at) => at,
                     None => return,
                 }
             }
         };
-        self.dock.list.lit = Some(next);
-        self.dock.list.scroll.scroll_to_item(next);
+        let list = self.dock.list_mut(which);
+        list.lit = Some(next);
+        list.scroll.scroll_to_item(next);
         cx.stop_propagation();
         cx.notify();
     }
 
-    pub fn draw_list(&mut self, window: &mut Window, cx: &mut Context<Root>) -> Option<AnyElement> {
-        let is_open = self.dock.list.is_open;
+    pub fn draw_games_to_choose(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) -> Option<AnyElement> {
+        self.draw_list(Which::Game, window, cx)
+    }
+
+    pub fn draw_servers_to_choose(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) -> Option<AnyElement> {
+        self.draw_list(Which::Server, window, cx)
+    }
+
+    fn draw_list(
+        &mut self,
+        which: Which,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) -> Option<AnyElement> {
+        let is_open = self.dock.list(which).is_open;
         let (goal, ms) = if is_open { (1., 180) } else { (0., 130) };
-        let there = self.motion.from(("list", 0), 0., goal, out(ms));
+        let there = self.motion.from(("list", which as u64), 0., goal, out(ms));
         if there == 0. && !is_open {
             return None;
         }
         let c = self.look.solid;
-        let place = self.place(cx);
-        let games = self.saved_games().to_vec();
-        let lit = self.dock.list.lit;
+        let games = match which {
+            Which::Game => self.saved_games().to_vec(),
+            Which::Server => Vec::new(),
+        };
+        let options = self.options(which);
+        let count = options.len();
+        let chosen = self.chosen_in(which);
+        let lit = self.dock.list(which).lit;
         let mut rows = Vec::new();
-        for (i, game) in games.iter().enumerate() {
+        for (i, text) in options.into_iter().enumerate() {
             let shape = Shape {
                 size: 22.,
                 radius: 6.,
@@ -882,14 +973,16 @@ impl Root {
                 ground: super::theme::mix(c.fg.into(), 0.16, c.over.into()).into(),
                 bite: None,
             };
-            let picture = self.game_picture(game, shape, window, cx);
-            let is_chosen = Some(game.place_id) == place;
+            let picture = games
+                .get(i)
+                .map(|game| self.game_picture(game, shape, window, cx));
+            let is_chosen = Some(i) == chosen;
             rows.push(
                 div()
-                    .id(("game-choice", game.place_id))
-                    .tooltip(tip(game.name.clone()))
+                    .id((which.choice(), i))
+                    .tooltip(tip(text.clone()))
                     .role(Role::ListBoxOption)
-                    .aria_label(game.name.clone())
+                    .aria_label(text.clone())
                     .aria_selected(is_chosen)
                     .flex()
                     .flex_none()
@@ -901,25 +994,29 @@ impl Root {
                     .cursor_pointer()
                     .when(lit == Some(i), |row| row.bg(c.fg.opacity(0.1)))
                     .on_mouse_move(cx.listener(move |root, _, _, cx| {
-                        if root.dock.list.lit != Some(i) {
-                            root.dock.list.lit = Some(i);
+                        let list = root.dock.list_mut(which);
+                        if list.lit != Some(i) {
+                            list.lit = Some(i);
                             cx.notify();
                         }
                     }))
                     .on_click(cx.listener(move |root, _, window, cx| {
                         root.ignores_double = true;
-                        root.choose_game(i, window, cx);
+                        root.choose(which, i, window, cx);
                     }))
-                    .child(picture)
-                    .child(name(game.name.clone()).flex_1())
+                    .children(picture)
+                    .child(name(text).flex_1())
                     .when(is_chosen, |row| row.child(icon(Icon::Check).color(c.mute))),
             );
         }
-        let spot = self.dock.list.spot.get();
-        let scrolls = games.len() > LIST_ROWS;
-        let high = games.len().min(LIST_ROWS) as f32 * LIST_ROW + 12.;
+        let (spot, scroll) = {
+            let list = self.dock.list(which);
+            (list.spot.clone(), list.scroll.clone())
+        };
+        let scrolls = count > LIST_ROWS;
+        let high = count.min(LIST_ROWS) as f32 * LIST_ROW + 12.;
         let view = div()
-            .id("games")
+            .id(which.rows())
             .role(Role::ListBox)
             .flex()
             .flex_col()
@@ -928,13 +1025,14 @@ impl Root {
             .pl(px(5.))
             .pr(px(if scrolls { 10. } else { 5. }))
             .overflow_y_scroll()
-            .track_scroll(&self.dock.list.scroll)
+            .track_scroll(&scroll)
             .children(rows);
+        let field = spot.clone();
+        let spot = spot.get();
         let list = div()
-            .id("list")
+            .id(("list", which as u64))
             .occlude()
             .when(is_open, |list| {
-                let field = self.dock.list.spot.clone();
                 list.on_mouse_down_out(cx.listener(
                     move |root, event: &MouseDownEvent, window, cx| {
                         // The field itself closes it.
@@ -952,16 +1050,7 @@ impl Root {
             .bg(c.float)
             .shadow(shadow(4., 24., 0.27))
             .font_weight(MEDIUM)
-            .child(
-                bar(
-                    "games",
-                    &self.dock.list.scroll,
-                    &c,
-                    !self.motion.reduced,
-                    view,
-                )
-                .size_full(),
-            );
+            .child(bar(which.rows(), &scroll, &c, !self.motion.reduced, view).size_full());
         let scale = if self.motion.reduced {
             1.
         } else {
@@ -983,7 +1072,7 @@ impl Root {
 
     fn draw_play(&mut self, cx: &mut Context<Root>) -> Press {
         let c = self.look.page;
-        let can_play = self.can_play(cx);
+        let can_play = self.can_play();
         let is_busy = self.dock.is_starting || still_starting(self.running()) > 0;
         let there = self.motion.to(
             ("play-busy", 0),
@@ -1381,15 +1470,6 @@ pub fn text_button(id: impl Into<gpui::ElementId>, c: &Colors, text: &'static st
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn it_says_why_a_text_cant_be_played() {
-        assert_eq!(problem_with(""), None);
-        assert_eq!(problem_with("4820173365"), None);
-        assert_eq!(problem_with("harbor"), Some(NOT_A_PLACE));
-        let link = "https://www.roblox.com/games/4820173365/a?privateServerLinkCode=1";
-        assert_eq!(problem_with(link), Some(PRIVATE_SERVER));
-    }
 
     #[test]
     fn it_warns_only_if_they_may_not_fit() {

@@ -12,7 +12,7 @@ use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 
 use super::draw::moved;
 use super::face::Shape;
-use super::groups::{is_coming, reason_of, status_of};
+use super::groups::{is_coming, is_warning, reason_of, status_of};
 use super::icons::Icon;
 use super::menu::{Act, Entry};
 use super::motion::{fade, out};
@@ -318,7 +318,7 @@ impl Root {
         let account = self.store.account(one.user_id);
         let face = self.face(&account, Shape::face(28., &c), window, cx);
         let line = line_of(&one);
-        let is_warning = one.phase == Phase::Kicked;
+        let is_warning = is_warning(&one);
         let content = match self.side.what {
             What::Details => self.draw_details(&one, &c, cx),
             What::Logs => self.draw_logs(&c, cx),

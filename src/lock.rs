@@ -28,15 +28,23 @@ pub struct Lock {
 
 impl Lock {
     /// Starts the thread that takes the lock and returns after its first try.
+    /// `make_room` is called whenever someone else has it, and may make them give it
+    /// back.
     ///
     /// A mutex is owned by a thread, so that thread lives as long as the process.
-    pub fn spawn(name: &str) -> Lock {
+    pub fn spawn(name: &str, make_room: impl Fn() + Send + 'static) -> Lock {
         let name = HSTRING::from(name);
         let (sender, state) = watch::channel(LockState::Busy);
         let (tried_tx, tried_rx) = mpsc::channel();
 
         thread::spawn(move || {
-            let mut held = try_take(&name);
+            let take = || {
+                try_take(&name) || {
+                    make_room();
+                    try_take(&name)
+                }
+            };
+            let mut held = take();
             if held {
                 sender.send_replace(LockState::Held);
             }
@@ -44,7 +52,7 @@ impl Lock {
 
             while !held {
                 thread::sleep(RETRY_EVERY);
-                held = try_take(&name);
+                held = take();
                 if held {
                     sender.send_replace(LockState::Held);
                 }
@@ -131,7 +139,7 @@ mod tests {
     #[test]
     fn holds_a_free_lock() {
         let name = random_name("free");
-        let lock = Lock::spawn(&name);
+        let lock = Lock::spawn(&name, || {});
         assert!(wait_for(&lock, LockState::Held, Duration::from_secs(1)));
 
         // Someone else sees the mutex, and it stays owned.
@@ -146,7 +154,7 @@ mod tests {
         let name = random_name("busy");
         let (close, owner) = own_elsewhere(&name);
 
-        let lock = Lock::spawn(&name);
+        let lock = Lock::spawn(&name, || {});
         assert_eq!(*lock.state.borrow(), LockState::Busy);
 
         close.send(()).unwrap();
@@ -154,10 +162,26 @@ mod tests {
     }
 
     #[test]
+    fn has_it_at_once_if_there_can_be_made_room() {
+        let name = random_name("room");
+        let (close, owner) = own_elsewhere(&name);
+        let owner = std::sync::Mutex::new(Some(owner));
+
+        let lock = Lock::spawn(&name, move || {
+            let _ = close.send(());
+            if let Some(owner) = owner.lock().unwrap().take() {
+                owner.join().unwrap();
+            }
+        });
+
+        assert_eq!(*lock.state.borrow(), LockState::Held);
+    }
+
+    #[test]
     fn takes_over_when_it_gets_free() {
         let name = random_name("takeover");
         let (close, owner) = own_elsewhere(&name);
-        let lock = Lock::spawn(&name);
+        let lock = Lock::spawn(&name, || {});
         let changes = lock.changes();
         assert_eq!(*lock.state.borrow(), LockState::Busy);
 

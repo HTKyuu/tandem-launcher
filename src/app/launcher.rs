@@ -17,7 +17,7 @@ use super::notices;
 use super::snapshot::{Names, RunningAccount, SavedSettings, Snapshot};
 use crate::avatars::Avatars;
 use crate::friends::Friends;
-use crate::link::parse_place;
+use crate::link::{Goal, parse_place};
 use crate::lock::LockState;
 use crate::log_view::{self, Hide, LogPart, Progress};
 use crate::login::LoginError;
@@ -422,12 +422,18 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
     }
 
     pub async fn remove_game(&self, place_id: u64) {
-        let remove = move |saved: &mut Saved| saved.games.retain(|g| g.place_id != place_id);
+        let remove = move |saved: &mut Saved| {
+            saved.games.retain(|game| game.place_id != place_id);
+            // Its servers are gone too.
+            if saved.settings.last_place == Some(place_id) {
+                saved.settings.last_server = None;
+            }
+        };
         self.save(move |store| store.update(remove)).await;
     }
 
-    /// Saves all but `last_place`: that is what `play` was last asked for, and
-    /// the window may not know it yet. Returns what is saved then: the old ones if
+    /// Saves all but `last_place` and `last_server`: they are what `play` was last
+    /// asked for, and the window may not know them yet. Returns what is saved then: the old ones if
     /// that failed.
     pub async fn save_settings(&self, settings: Settings) -> SavedSettings {
         let _in_order = self.saving_settings.lock().await;
@@ -441,6 +447,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
                     selected: known(saved, &settings.selected),
                     automations: settings.automations.iter().map(with_known).collect(),
                     last_place: saved.settings.last_place,
+                    last_server: saved.settings.last_server,
                     ..settings
                 };
             })
@@ -514,10 +521,15 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
     }
 
     /// Starts the accounts. Returns once they are listed as running; the rest
-    /// goes on by itself. False if the text wasn't accepted or Roblox was open
+    /// goes on by itself. False if the private server is gone or Roblox was open
     /// before. The notice says why. Also false, without one, if the app is
     /// quitting.
-    pub async fn play(self: &Arc<Self>, users: &[u64], place_text: &str) -> bool {
+    pub async fn play(
+        self: &Arc<Self>,
+        users: &[u64],
+        place_id: u64,
+        server_id: Option<u64>,
+    ) -> bool {
         if self.requests.is_closed() {
             return false;
         }
@@ -525,20 +537,13 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
             self.tell(notices::CLOSE_ROBLOX_FIRST);
             return false;
         }
-        let place_id = match parse_place(place_text) {
-            Ok(Some(place_id)) => place_id,
-            Ok(None) => {
-                self.tell(notices::NO_PLACE);
-                return false;
-            }
-            Err(error) => {
-                self.tell(notices::of_place(error));
-                return false;
-            }
-        };
 
         let _one_at_a_time = self.one_at_a_time.lock().await;
         let saved = self.on_store(Store::saved).await;
+        let Some(goal) = goal_of(&saved, place_id, server_id) else {
+            self.tell(notices::SERVER_GONE);
+            return false;
+        };
         let selected = known(&saved, users);
         if selected.is_empty() {
             return true;
@@ -548,6 +553,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
             store.update(|saved| {
                 saved.settings.selected = selected;
                 saved.settings.last_place = Some(place_id);
+                saved.settings.last_server = server_id;
             })
         })
         .await;
@@ -559,7 +565,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         let mut play = Box::pin(async move {
             let sessions = &this.sessions;
             sessions
-                .play(&users, Some(place_id), same_server, &shown, sender)
+                .play(&users, goal, same_server, &shown, sender)
                 .await;
         });
         // The first step lists the accounts. The rest is a task of its own, so
@@ -633,7 +639,10 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
     }
 
     /// Saves what the person changed. If that fails it says so and is false.
-    async fn save(&self, f: impl FnOnce(&Store) -> io::Result<()> + Send + 'static) -> bool {
+    pub(super) async fn save(
+        &self,
+        f: impl FnOnce(&Store) -> io::Result<()> + Send + 'static,
+    ) -> bool {
         let saved = self.on_store(f).await.is_ok();
         if !saved {
             self.tell(notices::NOT_SAVED);
@@ -701,6 +710,7 @@ fn user_of(notice: Notice) -> Option<u64> {
         | Notice::CloseFirst(user_id)
         | Notice::Failed(user_id, _)
         | Notice::LoginNotSaved(user_id)
+        | Notice::Verify { user_id, .. }
         | Notice::RejoinFailed(user_id)
         | Notice::NotClosed(user_id) => Some(user_id),
         Notice::MaybeDifferentServers | Notice::Limited(_) => None,
@@ -723,6 +733,7 @@ fn once_per_play(notice: Notice) -> Option<Notice> {
         | Notice::AlreadyRunning(_)
         | Notice::CloseFirst(_)
         | Notice::Limited(_)
+        | Notice::Verify { .. }
         | Notice::RejoinFailed(_)
         | Notice::NotClosed(_) => None,
     }
@@ -734,13 +745,28 @@ fn update_game(saved: &mut Saved, found: &Game) -> bool {
     let Some(game) = games.find(|game| game.place_id == found.place_id) else {
         return false;
     };
+    let servers = std::mem::take(&mut game.servers);
     // Roblox doesn't always have the picture ready.
     let icon_url = found.icon_url.clone().or(game.icon_url.take());
     *game = Game {
         icon_url,
+        servers,
         ..found.clone()
     };
     true
+}
+
+/// Where to go for this game and private server. None if that isn't saved.
+fn goal_of(saved: &Saved, place_id: u64, server_id: Option<u64>) -> Option<Goal> {
+    let Some(server_id) = server_id else {
+        return Some(Some(place_id).into());
+    };
+    let game = saved.games.iter().find(|game| game.place_id == place_id)?;
+    let server = game.servers.iter().find(|server| server.id == server_id)?;
+    Some(Goal {
+        place_id: Some(server.place_id),
+        link_code: Some(Secret::new(&server.link_code)),
+    })
 }
 
 /// Spares the disk a write that changes nothing.
@@ -773,6 +799,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use crate::log_reader::LogEvent;
+    use crate::model::Server;
     use crate::sessions::{Action, Phase, Route, Started};
     use crate::visit::Press;
 
@@ -1021,7 +1048,7 @@ mod tests {
         /// Starts the accounts, and gives those whose windows were hidden.
         async fn hidden_after_play(&self, users: &[u64]) -> Vec<u64> {
             self.set(|settings| settings.same_server = false).await;
-            assert!(self.launcher.play(users, "1818").await);
+            assert!(self.launcher.play(users, 1818, None).await);
             sleep((users.len() as u32 + 1) * OPENING).await;
             let running = self.launcher.sessions.running().into_iter();
             let hidden = running.filter(|r| r.hidden && users.contains(&r.user_id));
@@ -1059,6 +1086,7 @@ mod tests {
             universe_id: 20,
             name: name.into(),
             icon_url: icon.map(|icon| format!("https://tr.rbxcdn.com/{icon}")),
+            servers: Vec::new(),
         }
     }
 
@@ -1112,7 +1140,7 @@ mod tests {
     async fn snapshot_has_no_secrets() {
         let test = Test::new();
         test.log_in(1, COOKIE);
-        test.launcher.play(&[1], "1818").await;
+        test.launcher.play(&[1], 1818, None).await;
 
         let snapshot = test.launcher.snapshot().await.unwrap();
 
@@ -1144,7 +1172,7 @@ mod tests {
         let mut test = Test::new();
         test.log_in(1, COOKIE);
         // It counts from the moment `play` returns, before Roblox is open.
-        test.launcher.play(&[1], "1818").await;
+        test.launcher.play(&[1], 1818, None).await;
 
         test.launcher.remove_account(1).await;
 
@@ -1160,7 +1188,7 @@ mod tests {
         test.set(|settings| settings.same_server = true).await;
         let began = tokio::time::Instant::now();
 
-        assert!(test.launcher.play(&[2, 1, 99, 2], " 1818 ").await);
+        assert!(test.launcher.play(&[2, 1, 99, 2], 1818, None).await);
 
         assert_eq!(began.elapsed(), Duration::ZERO);
         assert_eq!(test.listed(), [2, 1]);
@@ -1174,24 +1202,6 @@ mod tests {
         // The fake never says a game id.
         assert_eq!(test.told(), ["The accounts may be in different servers."]);
         assert!(test.saved().games.is_empty());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn play_without_a_place_starts_nothing() {
-        let mut test = Test::new();
-        let place = |saved: &mut Saved| saved.settings.last_place = Some(1818);
-        test.launcher.store.update(place).unwrap();
-        let before = test.saved();
-
-        for text in ["", "  "] {
-            assert!(!test.launcher.play(&[1], text).await);
-            assert_eq!(test.told(), ["Pick a game or paste a place ID first."]);
-        }
-
-        sleep(2 * OPENING).await;
-        assert!(test.starts().is_empty());
-        assert!(test.listed().is_empty());
-        assert_eq!(test.saved(), before);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1291,7 +1301,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_idle_kick_rejoins_only_if_the_person_wants_that() {
         let mut test = Test::any_server();
-        test.launcher.play(&[1, 2, 3], "1818").await;
+        test.launcher.play(&[1, 2, 3], 1818, None).await;
         sleep(4 * OPENING).await;
         idle_kick(&test, 1).await;
         assert_eq!(test.starts().len(), 3);
@@ -1331,7 +1341,7 @@ mod tests {
             test.launcher.notices.clone(),
         );
         test.launcher = test_again;
-        test.launcher.play(&[1], "1818").await;
+        test.launcher.play(&[1], 1818, None).await;
         sleep(2 * OPENING).await;
         locked(&test.roblox.0)
             .errors
@@ -1357,7 +1367,7 @@ mod tests {
             });
             limits.collect::<Vec<_>>()
         };
-        assert!(test.launcher.play(&[1], "1818").await);
+        assert!(test.launcher.play(&[1], 1818, None).await);
         sleep(Duration::from_secs(120)).await;
         assert_eq!(limits(), [Some(150 << 20)]);
 
@@ -1372,7 +1382,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_person_rejoins_but_not_while_quitting() {
         let mut test = Test::any_server();
-        test.launcher.play(&[1, 2], "1818").await;
+        test.launcher.play(&[1, 2], 1818, None).await;
         sleep(3 * OPENING).await;
         for user_id in [1, 2] {
             test.roblox.say(user_id, LogEvent::Joined).await;
@@ -1396,7 +1406,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_waiting_rejoin_closes_nothing_once_the_app_quits() {
         let test = Test::any_server();
-        test.launcher.play(&[1, 2], "1818").await;
+        test.launcher.play(&[1, 2], 1818, None).await;
         sleep(3 * OPENING).await;
         for user_id in [1, 2] {
             test.roblox.say(user_id, LogEvent::Joined).await;
@@ -1418,7 +1428,7 @@ mod tests {
     async fn a_kicked_row_without_roblox_does_not_count_as_running() {
         let test = Test::any_server();
         test.set(|settings| settings.rejoin = true).await;
-        test.launcher.play(&[1], "1818").await;
+        test.launcher.play(&[1], 1818, None).await;
         assert_eq!(test.launcher.running(), 1);
         sleep(2 * OPENING).await;
         locked(&test.roblox.0)
@@ -1460,21 +1470,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_refused_play_starts_and_saves_nothing() {
         let mut test = Test::new();
-        for (text, notice) in [
-            ("hello", "That's not a place ID or game link."),
-            (
-                "https://www.roblox.com/games/1818?privateServerLinkCode=1",
-                "Private server links don't work here yet.",
-            ),
-        ] {
-            assert!(!test.launcher.play(&[1], text).await);
-            assert_eq!(test.told(), [notice]);
-        }
-        assert!(test.launcher.play(&[99], "1818").await);
+        assert!(!test.launcher.play(&[1], 1818, Some(1)).await);
+        assert_eq!(test.told(), ["This private server isn't saved any more."]);
+        assert!(test.launcher.play(&[99], 1818, None).await);
         assert!(test.told().is_empty());
 
         test.launcher.computer.lock.send_replace(LockState::Busy);
-        assert!(!test.launcher.play(&[1], "1818").await);
+        assert!(!test.launcher.play(&[1], 1818, None).await);
         assert_eq!(
             test.told(),
             ["Close Roblox first, then start your accounts here."]
@@ -1521,9 +1523,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_running_account_is_told_at_once() {
         let mut test = Test::any_server();
-        test.launcher.play(&[1], "1818").await;
+        test.launcher.play(&[1], 1818, None).await;
 
-        test.launcher.play(&[1, 2], "1818").await;
+        test.launcher.play(&[1, 2], 1818, None).await;
         sleep(Duration::from_millis(1)).await;
 
         assert_eq!(test.told(), ["User 1 is already running."]);
@@ -1538,7 +1540,7 @@ mod tests {
         let mut test = Test::new();
         test.block_writes();
 
-        test.launcher.play(&[1], "1818").await;
+        test.launcher.play(&[1], 1818, None).await;
 
         assert_eq!(test.told(), ["Couldn't save your changes."]);
         assert_eq!(test.listed(), [1]);
@@ -1568,7 +1570,7 @@ mod tests {
             let mut test = Test::any_server();
             locked(&test.roblox.0).errors = HashMap::from([(1, error), (2, error)]);
             for _ in 0..2 {
-                test.launcher.play(&[1, 2], "1818").await;
+                test.launcher.play(&[1, 2], 1818, None).await;
                 sleep(3 * OPENING).await;
                 assert_eq!(test.told(), notices);
             }
@@ -1580,7 +1582,7 @@ mod tests {
         let mut test = Test::any_server();
         locked(&test.roblox.0).errors = HashMap::from([(1, PlayError::LoginExpired)]);
 
-        test.launcher.play(&[1, 2], "1818").await;
+        test.launcher.play(&[1, 2], 1818, None).await;
         sleep(OPENING + Duration::from_secs(1)).await;
 
         assert_eq!(test.told(), ["User 1 has to log in again."]);
@@ -1600,7 +1602,7 @@ mod tests {
         });
 
         for _ in 0..2 {
-            test.launcher.play(&[1, 2], "1818").await;
+            test.launcher.play(&[1, 2], 1818, None).await;
             sleep(3 * OPENING).await;
             assert_eq!(test.told(), texts);
             for user_id in [1, 2] {
@@ -1615,8 +1617,8 @@ mod tests {
         locked(&test.roblox.0).errors =
             HashMap::from([1, 2, 3].map(|id| (id, PlayError::NoConnection)));
 
-        test.launcher.play(&[1, 2], "1818").await;
-        test.launcher.play(&[3], "1818").await;
+        test.launcher.play(&[1, 2], 1818, None).await;
+        test.launcher.play(&[3], 1818, None).await;
         sleep(4 * OPENING).await;
 
         assert_eq!(test.told(), ["No internet connection."; 2]);
@@ -1626,7 +1628,7 @@ mod tests {
     async fn late_notices_belong_to_their_play() {
         let mut test = Test::any_server();
         locked(&test.roblox.0).errors = HashMap::from([(3, PlayError::NoConnection)]);
-        test.launcher.play(&[1, 2, 3], "1818").await;
+        test.launcher.play(&[1, 2, 3], 1818, None).await;
         sleep(4 * OPENING).await;
         assert_eq!(test.told(), ["No internet connection."]);
 
@@ -1635,7 +1637,7 @@ mod tests {
         test.roblox.end(2, Err(PlayError::TimedOut)).await;
         assert_eq!(test.told(), ["Roblox didn't open for User 2."]);
 
-        test.launcher.play(&[1], "1818").await;
+        test.launcher.play(&[1], 1818, None).await;
         sleep(2 * OPENING).await;
         test.roblox.end(1, Err(PlayError::NoConnection)).await;
         assert_eq!(test.told(), ["No internet connection."]);
@@ -1644,7 +1646,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn closing_cancels_a_start() {
         let mut test = Test::new();
-        test.launcher.play(&[1], "1818").await;
+        test.launcher.play(&[1], 1818, None).await;
 
         test.launcher.close_running(1).await;
         sleep(2 * OPENING).await;
@@ -1730,6 +1732,148 @@ mod tests {
         assert!(test.saved().games.is_empty());
     }
 
+    const FARM: &str = "https://www.roblox.com/games/1818/x?privateServerLinkCode=0912";
+    const SHARED: &str = "https://www.roblox.com/share?code=0a1b&type=Server";
+    const LOOK_UP: &str = "/sharelinks/v1/resolve-link";
+
+    fn invite(place_id: u64, link_code: &str) -> ResponseTemplate {
+        let invite = json!({"placeId": place_id, "linkCode": link_code});
+        ok(json!({"privateServerInviteData": invite}))
+    }
+
+    fn servers(test: &Test) -> Vec<(u64, String, u64, String)> {
+        let games = test.saved().games;
+        let servers = games.into_iter().flat_map(|game| game.servers);
+        let all = |one: Server| (one.id, one.name, one.place_id, one.link_code);
+        servers.map(all).collect()
+    }
+
+    #[tokio::test]
+    async fn a_private_server_belongs_to_its_game() {
+        let server = MockServer::start().await;
+        mount_game(&server, 1818, "Game", None).await;
+        // Another place of the same game, and another game.
+        mount_game(&server, 1819, "Game", None).await;
+        let other = ok(json!({"universeId": 21}));
+        mount(&server, "/universes/v1/places/7/universe", other).await;
+        let mut test = Test::with_web(&server.uri());
+        assert!(test.launcher.add_game("1818").await);
+
+        assert!(test.launcher.add_server(1818, " Farm ", FARM).await);
+        let second = "roblox.com/games/1819?privateServerLinkCode=33";
+        assert!(test.launcher.add_server(1818, "", second).await);
+        let farm = (1, "Farm".to_owned(), 1818, "0912".to_owned());
+        let place = (2, "Server 2".to_owned(), 1819, "33".to_owned());
+        assert_eq!(servers(&test), [farm.clone(), place.clone()]);
+        assert!(test.told().is_empty());
+
+        let other = "roblox.com/games/7?privateServerLinkCode=1";
+        for (link, notice) in [
+            (other, "This private server belongs to another game."),
+            ("1818", "That's not a private server link."),
+            ("", "That's not a private server link."),
+        ] {
+            assert!(!test.launcher.add_server(1818, "x", link).await);
+            assert_eq!(test.told(), [notice]);
+        }
+
+        // The same one again only gets the name, and the game keeps its servers.
+        assert!(test.launcher.add_server(1818, "", FARM).await);
+        assert_eq!(servers(&test), [farm, place.clone()]);
+        assert!(test.launcher.add_server(1818, "Trading", FARM).await);
+        assert!(test.launcher.add_game("1818").await);
+        let trading = (1, "Trading".to_owned(), 1818, "0912".to_owned());
+        assert_eq!(servers(&test), [trading, place.clone()]);
+
+        let last = |saved: &mut Saved| {
+            saved.settings.last_place = Some(1818);
+            saved.settings.last_server = Some(1);
+        };
+        test.launcher.store.update(last).unwrap();
+        test.launcher.remove_server(1818, 1).await;
+        assert_eq!(servers(&test), [place]);
+        assert_eq!(test.saved().settings.last_place, Some(1818));
+        assert_eq!(test.saved().settings.last_server, None);
+    }
+
+    #[tokio::test]
+    async fn a_shared_link_is_looked_up_by_who_is_logged_in() {
+        let server = MockServer::start().await;
+        mount_game(&server, 1818, "Game", None).await;
+        let mut test = Test::with_web(&server.uri());
+        assert!(test.launcher.add_game("1818").await);
+        assert!(!test.launcher.add_server(1818, "", SHARED).await);
+        assert_eq!(
+            test.told(),
+            ["This link needs an account that is logged in."]
+        );
+
+        for user_id in [1, 2] {
+            let back = |saved: &mut Saved| {
+                saved
+                    .accounts
+                    .iter_mut()
+                    .for_each(|a| a.needs_login = false);
+            };
+            test.launcher.store.update(back).unwrap();
+            test.log_in(user_id, if user_id == 1 { "one" } else { "two" });
+        }
+        for (session, answer) in [
+            ("one", ResponseTemplate::new(401)),
+            ("two", renews(invite(1818, "0912"), "renewed")),
+        ] {
+            Mock::given(path(LOOK_UP))
+                .and(header("cookie", format!(".ROBLOSECURITY={session}")))
+                .respond_with(answer)
+                .mount(&server)
+                .await;
+        }
+        assert!(test.launcher.add_server(1818, "", SHARED).await);
+        let found = (1, "Server 1".to_owned(), 1818, "0912".to_owned());
+        assert_eq!(servers(&test), [found]);
+        assert!(test.told().is_empty());
+        assert_eq!(test.session(2), Some(Secret::new("renewed")));
+        assert!(test.saved().accounts[0].needs_login);
+
+        server.reset().await;
+        let nothing = ok(json!({"privateServerInviteData": null}));
+        mount(&server, LOOK_UP, nothing).await;
+        assert!(!test.launcher.add_server(1818, "", SHARED).await);
+        let notice = "Roblox doesn't accept this private server link.";
+        assert_eq!(test.told(), [notice]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn play_goes_to_the_private_server() {
+        let mut test = Test::new();
+        let add = |saved: &mut Saved| {
+            let mut game = game(1818, "Game", None);
+            game.servers.push(Server {
+                id: 4,
+                name: "Farm".into(),
+                place_id: 1819,
+                link_code: "0912".into(),
+            });
+            saved.games = vec![game];
+        };
+        test.launcher.store.update(add).unwrap();
+
+        assert!(test.launcher.play(&[1], 1818, Some(4)).await);
+        sleep(2 * OPENING).await;
+
+        let goal = goal_of(&test.saved(), 1818, Some(4)).unwrap();
+        assert_eq!(goal.link_code, Some(Secret::new("0912")));
+        assert_eq!(test.starts(), [(1, Some(1819))]);
+        assert_eq!(test.saved().settings.last_place, Some(1818));
+        assert_eq!(test.saved().settings.last_server, Some(4));
+        let text = format!("{:?}", test.launcher.snapshot().await.unwrap());
+        assert!(!text.contains("0912"), "{text}");
+        // Any server again.
+        assert!(test.launcher.play(&[2], 1818, None).await);
+        assert_eq!(test.saved().settings.last_server, None);
+        assert!(test.told().is_empty());
+    }
+
     #[tokio::test]
     async fn a_game_that_cannot_be_added_is_told() {
         let server = MockServer::start().await;
@@ -1746,7 +1890,7 @@ mod tests {
             ("1 8", "That's not a place ID or game link."),
             (
                 "roblox.com/share?code=1&type=Server",
-                "Private server links don't work here yet.",
+                "That's a private server link. Use Add server under its game.",
             ),
             ("5", "This game doesn't exist."),
             ("6", "Something went wrong at Roblox. Try again later."),
@@ -1890,7 +2034,7 @@ mod tests {
         sleep(Duration::from_millis(500)).await;
         assert_eq!(locked(&sent).last().unwrap().1.lock, LockState::Busy);
         test.launcher.computer.lock.send_replace(LockState::Held);
-        test.launcher.play(&[1], "1818").await;
+        test.launcher.play(&[1], 1818, None).await;
         sleep(OPENING + SEND_EVERY).await;
         let newest = locked(&sent).last().unwrap().1.clone();
         assert_eq!(newest.lock, LockState::Held);
@@ -1963,7 +2107,7 @@ mod tests {
             }
         };
         tokio::spawn(test.launcher.send_states(send));
-        test.launcher.play(&[1], "4242").await;
+        test.launcher.play(&[1], 4242, None).await;
 
         until(|| count.load(Ordering::SeqCst) == 2).await;
         let server = MockServer::builder().listener(listener).start().await;
@@ -1977,7 +2121,7 @@ mod tests {
         let (url, count, _listener) = broken_server();
         let test = Test::with_web(&url);
         tokio::spawn(test.launcher.send_states(|_| {}));
-        test.launcher.play(&[1], "4242").await;
+        test.launcher.play(&[1], 4242, None).await;
         until(|| count.load(Ordering::SeqCst) == 1).await;
 
         test.launcher.close_running(1).await;
@@ -2000,7 +2144,7 @@ mod tests {
             }
         };
         tokio::spawn(test.launcher.send_states(send));
-        test.launcher.play(&[1], "1818").await;
+        test.launcher.play(&[1], 1818, None).await;
         until(|| !test.starts().is_empty()).await;
         sleep(Duration::from_millis(50)).await;
 
@@ -2117,12 +2261,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn nothing_is_started_while_quitting() {
         let test = Test::new();
-        test.launcher.play(&[1], "1818").await;
+        test.launcher.play(&[1], 1818, None).await;
         assert_eq!(test.launcher.running(), 1);
 
         test.launcher.requests.close();
 
-        assert!(!test.launcher.play(&[2], "1818").await);
+        assert!(!test.launcher.play(&[2], 1818, None).await);
         assert_eq!(test.listed(), [1]);
         assert_eq!(test.saved().settings.selected, [1]);
     }

@@ -10,7 +10,8 @@ use crate::model::preset::Preset;
 use crate::model::{Account, Closing, FpsCap, MemoryWarning, Settings, StartCooldown};
 use crate::model::{Style, Theme, Windows};
 
-/// `last_place` is what was last played, so only the backend changes it.
+/// `last_place` and `last_server` are what was last played, so only the backend
+/// changes them.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Change {
     Theme(Theme),

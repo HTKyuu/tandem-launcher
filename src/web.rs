@@ -17,7 +17,9 @@ use reqwest::header::{
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, redirect};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::json;
 
+use crate::link::is_code;
 use crate::model::{Account, Game, Secret};
 use crate::requests::Requests;
 
@@ -396,6 +398,45 @@ impl Web {
         }
     }
 
+    /// The place and the link code that a shared link to a private server leads
+    /// to. None if it leads nowhere any more.
+    pub async fn shared_server(
+        &self,
+        s: &Secret,
+        code: &Secret,
+    ) -> Reply<Option<(u64, Secret)>, AccountError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Answer {
+            private_server_invite_data: Option<Invite>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Invite {
+            place_id: Option<u64>,
+            link_code: Option<String>,
+        }
+
+        let body = json!({"linkId": code.expose(), "linkType": "Server"});
+        let request = self
+            .client
+            .post(self.url("apis", "/sharelinks/v1/resolve-link"))
+            .header(REFERER, "https://www.roblox.com/")
+            .header(CONTENT_TYPE, "application/json")
+            .body(body.to_string());
+        let mut session = Session::new(s);
+        let answer = self.account_answer(request, &mut session).await;
+        session.reply(answer.and_then(|body| {
+            let answer: Answer =
+                serde_json::from_slice(&body).map_err(|_| AccountError::Refused)?;
+            Ok(answer.private_server_invite_data.and_then(|invite| {
+                let link_code = invite.link_code.filter(|code| is_code(code))?;
+                let place_id = invite.place_id.filter(|id| *id > 0)?;
+                Some((place_id, Secret::new(link_code)))
+            }))
+        }))
+    }
+
     pub async fn game(&self, place_id: u64) -> Result<Game, WebError> {
         #[derive(Deserialize)]
         struct Universe {
@@ -431,6 +472,7 @@ impl Web {
             universe_id,
             name: details.name,
             icon_url: icons.into_values().next(),
+            servers: Vec::new(),
         })
     }
 
@@ -803,6 +845,35 @@ mod tests {
 
         let web = Web::with_base(&server.uri());
         assert_eq!(web.accept_friendship(&secret(), 9).await.value, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_shared_server_is_looked_up() {
+        const AT: &str = "/sharelinks/v1/resolve-link";
+        let invite = |data| ok(json!({"privateServerInviteData": data}));
+        let good = json!({"status": "Valid", "placeId": 1818, "linkCode": "0912"});
+        let found = Some((1818, Secret::new("0912")));
+        for (response, expected) in [
+            (invite(good), Ok(found)),
+            (invite(json!(null)), Ok(None)),
+            (invite(json!({"placeId": 1818, "linkCode": null})), Ok(None)),
+            (
+                invite(json!({"placeId": 1818, "linkCode": "a&b"})),
+                Ok(None),
+            ),
+            (ok(json!({})), Ok(None)),
+            (answer(401), Err(AccountError::LoginExpired)),
+            (answer(400), Err(AccountError::Refused)),
+        ] {
+            let server = server("POST", AT, vec![refused("token-1"), response]).await;
+            let web = Web::with_base(&server.uri());
+            let reply = web.shared_server(&secret(), &Secret::new("0a1b")).await;
+            assert_eq!(reply.value, expected);
+            let requests = requests(&server).await;
+            assert_eq!(sent(&requests[1], "x-csrf-token"), Some("token-1"));
+            let body: Value = serde_json::from_slice(&requests[1].body).unwrap();
+            assert_eq!(body, json!({"linkId": "0a1b", "linkType": "Server"}));
+        }
     }
 
     #[tokio::test]
@@ -1271,6 +1342,7 @@ mod tests {
             universe_id: 13058,
             name: "Crossroads".into(),
             icon_url: Some(url.into()),
+            servers: Vec::new(),
         };
         assert_eq!(game, expected);
         let requests = requests(&server).await;

@@ -8,10 +8,14 @@ use crate::link::PlaceError;
 use crate::login::LoginError;
 use crate::model::Saved;
 use crate::sessions::{Notice, PlayError};
-use crate::web::WebError;
+use crate::web::{AccountError, WebError};
 
 pub const NOT_A_PLACE: &str = "That's not a place ID or game link.";
-pub const NO_PLACE: &str = "Pick a game or paste a place ID first.";
+pub const NOT_A_SERVER: &str = "That's not a private server link.";
+pub const OTHER_GAME: &str = "This private server belongs to another game.";
+pub const NEEDS_ACCOUNT: &str = "This link needs an account that is logged in.";
+pub const DEAD_LINK: &str = "Roblox doesn't accept this private server link.";
+pub const SERVER_GONE: &str = "This private server isn't saved any more.";
 const NO_CONNECTION: &str = "No internet connection.";
 pub const NOTHING_FREE: &str = "These items aren't free any more.";
 const ROBLOX_FAILED: &str = "Something went wrong at Roblox. Try again later.";
@@ -68,6 +72,14 @@ pub fn of_play(notice: Notice, name: &str) -> String {
         Notice::NotClosed(_) => format!("Couldn't close Roblox for {name}."),
         Notice::MaybeDifferentServers => "The accounts may be in different servers.".into(),
         Notice::LoginNotSaved(_) => login_not_saved(name),
+        Notice::Verify { hidden, .. } => {
+            let how = if hidden {
+                "Use Show window in its menu to do it."
+            } else {
+                "Do it in its Roblox window."
+            };
+            format!("Roblox wants a verification from {name}. {how}")
+        }
         Notice::RejoinFailed(_) => {
             format!("{name} couldn't rejoin. Use Rejoin server in its menu.")
         }
@@ -157,7 +169,19 @@ pub fn of_items(error: WebError) -> &'static str {
 pub fn of_place(error: PlaceError) -> &'static str {
     match error {
         PlaceError::NotAPlace => NOT_A_PLACE,
-        PlaceError::PrivateServer => "Private server links don't work here yet.",
+        PlaceError::PrivateServer => "That's a private server link. Use Add server under its game.",
+    }
+}
+
+/// Why a shared link to a private server couldn't be looked up.
+pub fn of_shared_link(error: AccountError) -> &'static str {
+    match error {
+        AccountError::NoConnection => NO_CONNECTION,
+        AccountError::Limited(_) => "Roblox got too many requests. Try again in a minute.",
+        AccountError::Refused => DEAD_LINK,
+        AccountError::LoginExpired | AccountError::HumanCheck | AccountError::Quitting => {
+            ROBLOX_FAILED
+        }
     }
 }
 
@@ -245,7 +269,7 @@ mod tests {
             ),
             (
                 of_place(PlaceError::PrivateServer).into(),
-                "Private server links don't work here yet.",
+                "That's a private server link. Use Add server under its game.",
             ),
             (
                 of_game(WebError::NotFound).into(),

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::{Entry, Phase, now_ms};
+use super::{Entry, GAME_ID_WITHIN, Phase, now_ms};
 use crate::log_reader::LogEvent;
 
 /// How long an account has to begin to join once its Roblox is open, and then
@@ -39,6 +39,16 @@ pub(super) struct Heard {
     /// When a join has failed.
     join_until: Option<Instant>,
     lost: Option<Lost>,
+    check: Check,
+}
+
+/// Whether the person was told about a check. Once is enough for a client.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Check {
+    #[default]
+    None,
+    New,
+    Told,
 }
 
 /// A connection that ended. That happens at every teleport too, so it counts only
@@ -105,6 +115,21 @@ impl Heard {
         let could_not_join = !closing && entry.did_not_get_in() && !person_has_it;
         let running = entry.if_it_stays.as_mut().unwrap_or(&mut entry.running);
         match event {
+            // Anywhere else a person is at it already.
+            LogEvent::CheckShown if running.phase.is_before_join() => {
+                self.join_until = None;
+                running.phase = Phase::Verifying;
+                if self.check == Check::None && !closing {
+                    self.check = Check::New;
+                }
+            }
+            LogEvent::CheckSolved if running.phase == Phase::Verifying => {
+                self.on_the_way();
+                running.phase = Phase::Starting;
+                // It joins only now, and others may wait for its server.
+                entry.wait_until = Instant::now() + GAME_ID_WITHIN;
+            }
+            LogEvent::CheckShown | LogEvent::CheckSolved => {}
             LogEvent::Joining { game_id, place_id } => {
                 self.on_the_way();
                 running.phase = Phase::Joining;
@@ -192,6 +217,15 @@ impl Heard {
                 }
             }
         }
+    }
+
+    /// True once, if there is a check the person has to be told about.
+    pub fn takes_check(&mut self) -> bool {
+        let is_new = self.check == Check::New;
+        if is_new {
+            self.check = Check::Told;
+        }
+        is_new
     }
 
     fn on_the_way(&mut self) {

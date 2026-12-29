@@ -28,6 +28,8 @@
 //!   busy, busy=ms  Roblox was open before, with a number only that long
 //!   long           the first account and the first game have a long name
 //!   games=…        number of saved games, 3 without it
+//!   servers=…      number of private servers of the first game, 2 without it
+//!   server=…       the last private server
 //!   noblur         "Transparency effects" is off in Windows
 //!   nostart        Start with Windows can't be switched
 //!   fixed          another order of the accounts can't be saved
@@ -66,12 +68,12 @@ use crate::app::{Answer, Backend, Event};
 use crate::avatars::{Dressing, Item, Progress as Dressed};
 use crate::camera::Picture;
 use crate::friends::{Friending, Progress as Befriended};
-use crate::link::parse_place;
+use crate::link::{ServerLink, parse_place, parse_server};
 use crate::lock::LockState;
 use crate::log_view::{Kind, LogLine, LogPart, Progress};
 use crate::model::automation::{Automation, Every, INSIDE, Key, Spot, Step};
 use crate::model::preset::{ItemId, Preset};
-use crate::model::{Account, Game, Settings, Style, Theme, Windows};
+use crate::model::{Account, Game, Server, Settings, Style, Theme, Windows};
 use crate::pace::Problem;
 use crate::sessions::Phase;
 use crate::sessions::automations;
@@ -236,6 +238,16 @@ fn game(place_id: u64, name: impl Into<String>) -> Game {
         universe_id: place_id,
         name: name.into(),
         icon_url: None,
+        servers: Vec::new(),
+    }
+}
+
+fn private_server(id: u64, name: impl Into<String>, place_id: u64) -> Server {
+    Server {
+        id,
+        name: name.into(),
+        place_id,
+        link_code: id.to_string(),
     }
 }
 
@@ -276,6 +288,7 @@ impl Fake {
                 Some(place) => place.parse().ok(),
                 None => Some(HARBOR),
             },
+            last_server: query.number("server"),
             windows: match query.get("windows") {
                 Some("onlyMain") => Windows::OnlyMain,
                 Some("showAll") => Windows::ShowAll,
@@ -310,10 +323,22 @@ impl Fake {
             running: Vec::new(),
             automations: Vec::new(),
         };
-        if query.has("long")
-            && let Some(first) = state.games.first_mut()
-        {
-            first.name = LONG.to_owned();
+        if let Some(first) = state.games.first_mut() {
+            let names = ["Farming", "Trading with friends"];
+            let servers = (0..query.number("servers").unwrap_or(2)).map(|i| {
+                let name = match names.get(i as usize) {
+                    Some(name) => (*name).to_owned(),
+                    None => format!("Server {}", i + 1),
+                };
+                private_server(i + 1, name, first.place_id)
+            });
+            first.servers = servers.collect();
+            if query.has("long") {
+                first.name = LONG.to_owned();
+                if let Some(server) = first.servers.first_mut() {
+                    server.name = LONG.to_owned();
+                }
+            }
         }
         let started = query.ids("running", "").into_iter();
         let started: Vec<_> = started
@@ -338,7 +363,7 @@ impl Fake {
 
     fn send(&self) {
         let state = self.state().clone();
-        let _ = self.events.send(Event::State(state));
+        let _ = self.events.send(Event::State(Box::new(state)));
     }
 
     fn change(&self, change: impl FnOnce(&mut Snapshot)) {
@@ -453,6 +478,7 @@ fn scene(state: &Snapshot, name: &str) -> Vec<RunningAccount> {
             since(1, 724, harbor, InGame, server(1)),
             since(2, 90, harbor, Failed, None),
             since(3, 95, sky, Failed, server(2)),
+            since(4, 130, harbor, Verifying, None),
         ],
         "out" => vec![
             since(1, 1450, harbor, InGame, server(1)),
@@ -759,11 +785,52 @@ impl Backend for Demo {
             .change(|state| state.games.retain(|game| game.place_id != place_id));
     }
 
+    /// Every shared link leads to this game.
+    fn add_server(&self, place_id: u64, name: String, link: String) -> Answer<bool> {
+        self.answer(|fake| async move {
+            let its_place = match parse_server(&link) {
+                Some(ServerLink::Known { place_id, .. }) => place_id,
+                Some(ServerLink::Shared(_)) => place_id,
+                None => {
+                    fake.notice("That's not a private server link.");
+                    return false;
+                }
+            };
+            sleep(Duration::from_millis(900)).await;
+            if its_place != place_id {
+                fake.notice("This private server belongs to another game.");
+                return false;
+            }
+            fake.change(|state| {
+                let mut games = state.games.iter_mut();
+                if let Some(game) = games.find(|game| game.place_id == place_id) {
+                    let id = game.servers.last().map_or(1, |last| last.id + 1);
+                    let name = match name.trim() {
+                        "" => format!("Server {id}"),
+                        name => name.to_owned(),
+                    };
+                    game.servers.push(private_server(id, name, place_id));
+                }
+            });
+            true
+        })
+    }
+
+    fn remove_server(&self, place_id: u64, server_id: u64) {
+        self.fake.change(|state| {
+            let mut games = state.games.iter_mut();
+            if let Some(game) = games.find(|game| game.place_id == place_id) {
+                game.servers.retain(|server| server.id != server_id);
+            }
+        });
+    }
+
     fn save_settings(&self, settings: Settings) -> Answer<SavedSettings> {
         self.answer(|fake| async move {
             fake.change(|state| {
                 state.settings = Settings {
                     last_place: state.settings.last_place,
+                    last_server: state.settings.last_server,
                     ..settings
                 };
             });
@@ -785,12 +852,8 @@ impl Backend for Demo {
         })
     }
 
-    fn play(&self, user_ids: Vec<u64>, place_text: String) -> Answer<bool> {
+    fn play(&self, user_ids: Vec<u64>, place_id: u64, server_id: Option<u64>) -> Answer<bool> {
         self.answer(|fake| async move {
-            let Ok(Some(place_id)) = parse_place(&place_text) else {
-                fake.notice("That's not a place ID or game link.");
-                return false;
-            };
             let mut started = Vec::new();
             for user_id in user_ids {
                 let is_open = fake
@@ -805,6 +868,7 @@ impl Backend for Demo {
             }
             fake.change(|state| {
                 state.settings.last_place = Some(place_id);
+                state.settings.last_server = server_id;
                 let new = started.iter().map(|id| running(state, *id, Some(place_id)));
                 let new: Vec<_> = new.collect();
                 state.running.extend(new);

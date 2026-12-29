@@ -23,7 +23,7 @@ use crate::IS_REAL;
 use crate::drawing::Drawing;
 use crate::light::{Light, Start};
 use crate::link::launch_link;
-use crate::log_reader::{LogEvent, find_log, find_log_of, follow};
+use crate::log_reader::{LogEvent, Owner, find_log, find_log_of, find_older_log_of, follow};
 use crate::model::Secret;
 use crate::processes::{self, StartError};
 use crate::quiet;
@@ -40,6 +40,11 @@ const LOG_WITHIN: Duration = Duration::from_secs(15);
 /// yet. An outdated one ends 2 to 3 seconds after it was found. If two did that at
 /// once, nobody could tell whose client the update opens again.
 const SETTLES_WITHIN: Duration = Duration::from_secs(5);
+/// The same while another client waits in the tray, which may take over the start.
+/// Measured by others: the one that was started ends after 4 to 5 seconds then.
+const TAKEN_OVER_WITHIN: Duration = Duration::from_secs(15);
+/// How long after that the other one has to show a window.
+const SHOWS_WITHIN: Duration = Duration::from_secs(30);
 /// How long after it was opened a client has read the files that `Light` changes.
 /// Measured: 4 seconds were enough.
 const FILES_READ_WITHIN: Duration = Duration::from_secs(5);
@@ -48,8 +53,11 @@ const FILES_READ_WITHIN: Duration = Duration::from_secs(5);
 const FILES_READ_QUICKLY_WITHIN: Duration = Duration::from_secs(10);
 /// How long after the last client the next one may start quickly.
 const QUICK_FOR: Duration = Duration::from_secs(60);
-/// How long one that started quickly has to name its account in its log.
-const ACCOUNT_WITHIN: Duration = Duration::from_secs(60);
+/// How long the log of one that started quickly is looked for as often as anything.
+/// It usually says whose it is within two seconds.
+const LOG_SOON_WITHIN: Duration = Duration::from_secs(60);
+/// And from then on, as long as the client is open. It may be waiting for a person.
+const LOOK_LATER_EVERY: Duration = Duration::from_secs(5);
 /// After the first "too many requests". Then twice as long each time.
 const FIRST_WAIT: Duration = Duration::from_secs(15);
 const LONGEST_WAIT: Duration = Duration::from_secs(300);
@@ -109,8 +117,11 @@ pub trait System: Send + Sync {
     /// Returns when this client is gone.
     fn ended(&self, pid: u32) -> impl Future<Output = ()> + Send;
     fn close(&self, pid: u32) -> impl Future<Output = ()> + Send;
-    /// All clients, oldest first. None if Windows can't tell.
+    /// All clients, oldest first, without those that Roblox started for the tray. None
+    /// if Windows can't tell.
     fn clients(&self) -> impl Future<Output = Option<Vec<u32>>> + Send;
+    /// See `processes::end_waiting`.
+    fn end_waiting(&self) -> impl Future<Output = Vec<u32>> + Send;
     fn installer_runs(&self) -> impl Future<Output = Option<bool>> + Send;
     fn act(&self, pid: u32, action: Action) -> impl Future<Output = ()> + Send;
     /// See `Starter::visit`.
@@ -207,6 +218,14 @@ impl System for Windows {
 
     async fn clients(&self) -> Option<Vec<u32>> {
         processes::clients().await
+    }
+
+    async fn end_waiting(&self) -> Vec<u32> {
+        let end = move || match IS_REAL {
+            true => processes::end_waiting(),
+            false => processes::waiting(),
+        };
+        spawn_blocking(end).await.unwrap_or_default()
     }
 
     async fn installer_runs(&self) -> Option<bool> {
@@ -438,6 +457,13 @@ struct Found {
     is_direct: bool,
     /// It doesn't hold up the next one. Then this has the logs that aren't its own.
     quickly: Option<HashSet<PathBuf>>,
+    /// The clients that waited in the tray when it was opened. One of them may take
+    /// over.
+    waiting: Vec<u32>,
+    /// It did that, so its log is older than `since`.
+    took_over: bool,
+    /// See `Owner`. Only those that start quickly need it.
+    tracker: u64,
     /// See `System::open`.
     light: bool,
     began: Instant,
@@ -724,7 +750,25 @@ impl<W: System + 'static> Inner<W> {
             };
             let ended_at = SystemTime::now();
             if !self.was_update(handle, end, client.since).await {
-                break Ok(());
+                let Some(pid) = self.taken_over(end, &client.waiting, &updating).await else {
+                    break Ok(());
+                };
+                client = Found {
+                    pid,
+                    is_direct: false,
+                    quickly: Some(HashSet::new()),
+                    waiting: Vec::new(),
+                    took_over: true,
+                    light: false,
+                    ..client
+                };
+                again = true;
+                turn = None;
+                updating.send_replace(false);
+                if self.set_client(handle, Some(&client)) {
+                    self.system.close(client.pid).await;
+                }
+                continue;
             }
             updating.send_replace(true);
             // Also if it is being closed: the update may still open a client.
@@ -747,6 +791,9 @@ impl<W: System + 'static> Inner<W> {
                     by_update: true,
                     is_direct: false,
                     quickly: None,
+                    waiting: Vec::new(),
+                    took_over: false,
+                    tracker: 0,
                     light: false,
                     began: Instant::now(),
                     since: ended_at,
@@ -845,15 +892,18 @@ impl<W: System + 'static> Inner<W> {
         let folder = self.folder.join("logs");
         let logs = spawn_blocking(move || files_in(&folder)).await;
         turn.logs.extend(logs.unwrap_or_default());
-        let (target, quickly, mut reading) = loop {
+        let (target, waiting, quickly, mut reading) = loop {
             if cancelled() {
                 return Ok(None);
             }
             let Some(target) = route() else {
                 return Ok(None);
             };
-            // Its log only names the account if it goes to a place.
+            let waiting = self.system.end_waiting().await;
+            // Its log only names the account if it goes to a place. And two could be
+            // taken over by the same client, which would only open the last game.
             let quickly = target.place_id.is_some()
+                && waiting.is_empty()
                 && turn.quick_until.is_some_and(|until| Instant::now() < until);
             let reading = self.reading.lock().await;
             // Without the account's name in it, its log could be taken for that of
@@ -863,14 +913,15 @@ impl<W: System + 'static> Inner<W> {
                 (has_to_wait && Instant::now() < last.until).then_some(last.until)
             });
             match until {
-                None => break (target, quickly, reading),
+                None => break (target, waiting, quickly, reading),
                 Some(until) => {
                     drop(reading);
                     sleep_until(until.min(Instant::now() + LOOK_EVERY)).await;
                 }
             }
         };
-        let link = launch_link(&ticket, &target, tracker(), now_ms());
+        let tracker = tracker();
+        let link = launch_link(&ticket, &target, tracker, now_ms());
         let (since, began) = (SystemTime::now(), Instant::now());
         // As late as possible. Quitting waits for it, so that it can be closed too.
         let Some(under_way) = self.requests.begin() else {
@@ -898,6 +949,9 @@ impl<W: System + 'static> Inner<W> {
             by_update: false,
             is_direct: opened.is_direct,
             quickly: quickly.then(|| turn.logs.clone()),
+            waiting,
+            took_over: false,
+            tracker,
             light: target.light,
             began,
             since,
@@ -977,10 +1031,13 @@ impl<W: System + 'static> Inner<W> {
         let joined = Notify::new();
         let settle = async {
             if let Some(others) = &client.quickly {
-                if let Some(path) = self.log_of(user_id, client.since, others).await {
-                    self.logs().insert(user_id, path.clone());
-                    tokio::spawn(follow(path, sender));
-                }
+                let owner = Owner {
+                    user_id,
+                    tracker: client.tracker,
+                };
+                let path = self.log_of(owner, client, others).await;
+                self.logs().insert(user_id, path.clone());
+                tokio::spawn(follow(path, sender));
                 return;
             }
             if let Some(taken) = turn
@@ -991,7 +1048,11 @@ impl<W: System + 'static> Inner<W> {
             }
             if !client.by_update {
                 // One that joined isn't outdated.
-                let _ = timeout_at(client.at + SETTLES_WITHIN, joined.notified()).await;
+                let within = match client.waiting.is_empty() {
+                    true => SETTLES_WITHIN,
+                    false => TAKEN_OVER_WITHIN,
+                };
+                let _ = timeout_at(client.at + within, joined.notified()).await;
             }
             if self.system.files_are_changed() {
                 sleep_until(client.at + FILES_READ_WITHIN).await;
@@ -1024,25 +1085,31 @@ impl<W: System + 'static> Inner<W> {
         }
     }
 
-    /// The log of a client that started quickly, as soon as one names its account.
-    async fn log_of(
-        &self,
-        user_id: u64,
-        since: SystemTime,
-        others: &HashSet<PathBuf>,
-    ) -> Option<PathBuf> {
-        let until = Instant::now() + ACCOUNT_WITHIN;
-        while Instant::now() < until {
+    /// The log of a client that started quickly or took over a start, as soon as one
+    /// says it is.
+    async fn log_of(&self, owner: Owner, client: &Found, others: &HashSet<PathBuf>) -> PathBuf {
+        let since = client.since;
+        let find = match client.took_over {
+            true => find_older_log_of,
+            false => find_log_of,
+        };
+        let began = Instant::now();
+        loop {
             let folder = self.folder.join("logs");
             let mut others = others.clone();
             others.extend(self.logs().values().cloned());
-            let search = spawn_blocking(move || find_log_of(&folder, user_id, since, &others));
+            let search = spawn_blocking(move || find(&folder, owner, since, &others));
             if let Some(log) = search.await.ok().flatten() {
-                return Some(log);
+                return log;
             }
-            sleep(LOOK_EVERY).await;
+            let is_soon = began.elapsed() < LOG_SOON_WITHIN;
+            sleep(if is_soon {
+                LOOK_EVERY
+            } else {
+                LOOK_LATER_EVERY
+            })
+            .await;
         }
-        None
     }
 
     /// The log of a client that was just opened, as soon as there is one.
@@ -1078,6 +1145,29 @@ impl<W: System + 'static> Inner<W> {
             sleep(LOOK_EVERY).await;
         }
         false
+    }
+
+    /// The client that took over the start of the ended one, once it has a window. It is
+    /// waited for also if the account is being closed, because it opens the game anyway.
+    async fn taken_over(
+        &self,
+        end: End,
+        waiting: &[u32],
+        updating: &watch::Sender<bool>,
+    ) -> Option<u32> {
+        if waiting.is_empty() || end.joined || end.lived > TAKEN_OVER_WITHIN {
+            return None;
+        }
+        updating.send_replace(true);
+        let until = Instant::now() + SHOWS_WITHIN;
+        loop {
+            let visible = self.system.visible(waiting.to_vec()).await;
+            let taken = visible.into_iter().find(|&pid| !self.is_ours(pid));
+            if taken.is_some() || Instant::now() >= until {
+                return taken;
+            }
+            sleep(LOOK_EVERY).await;
+        }
     }
 
     /// Waits until Roblox has updated itself. `known` are the clients there were
@@ -1237,6 +1327,8 @@ mod tests {
         opened: Vec<u64>,
         /// The game id each of them was sent to.
         sent_to: Vec<Option<String>>,
+        /// The number in the link of each.
+        trackers: Vec<String>,
         opening: bool,
         closed: Vec<u32>,
         /// What each client was told.
@@ -1254,6 +1346,18 @@ mod tests {
         cooldown: Duration,
         kept_drawing: Vec<u32>,
         looks_after: bool,
+        /// Those that Roblox left in the tray.
+        in_tray: Vec<u32>,
+        /// Those of them that took over a start and have a window now.
+        took_over: Vec<u32>,
+    }
+
+    impl World {
+        fn waiting(&self) -> Vec<u32> {
+            let mut waiting = self.in_tray.clone();
+            waiting.retain(|pid| self.clients.contains(pid) && !self.took_over.contains(pid));
+            waiting
+        }
     }
 
     impl Fake {
@@ -1274,6 +1378,22 @@ mod tests {
             world.clients.push(pid);
             fs::write(self.log(pid), "").unwrap();
             pid
+        }
+
+        /// A client without a window that takes over the next start.
+        fn wait_in_tray(&self) -> u32 {
+            let pid = self.appear();
+            self.world().in_tray.push(pid);
+            pid
+        }
+
+        /// What Roblox does with a new client while one waits. Measured by others:
+        /// the new one ends after 4 to 5 seconds.
+        async fn hand_over(self, from: u32, to: u32) {
+            sleep(2 * SECOND).await;
+            self.world().took_over.push(to);
+            sleep(2 * SECOND).await;
+            self.end(from);
         }
 
         fn end(&self, pid: u32) {
@@ -1332,6 +1452,8 @@ mod tests {
                 world
                     .sent_to
                     .push(game_id.map(|(_, id)| id[..36].to_string()));
+                let (_, tracker) = link.expose().split_once("+browsertrackerid:").unwrap();
+                world.trackers.push(tracker[..12].to_string());
             }
             if self.world().times_out {
                 sleep(120 * SECOND).await;
@@ -1339,6 +1461,10 @@ mod tests {
                 return Err(StartError::TimedOut);
             }
             let pid = self.appear();
+            let waiting = self.world().waiting();
+            if let Some(&to) = waiting.first() {
+                tokio::spawn(self.clone().hand_over(pid, to));
+            }
             if !quickly {
                 sleep(2 * SECOND).await;
             }
@@ -1367,7 +1493,19 @@ mod tests {
 
         async fn clients(&self) -> Option<Vec<u32>> {
             let world = self.world();
-            (!world.list_fails).then(|| world.clients.clone())
+            let mut clients = world.clients.clone();
+            clients.retain(|pid| !world.in_tray.contains(pid));
+            (!world.list_fails).then_some(clients)
+        }
+
+        async fn end_waiting(&self) -> Vec<u32> {
+            let mut world = self.world();
+            let waiting = world.waiting();
+            if waiting.len() < world.clients.len() {
+                return waiting;
+            }
+            world.clients.clear();
+            Vec::new()
         }
 
         async fn installer_runs(&self) -> Option<bool> {
@@ -1382,10 +1520,16 @@ mod tests {
             true
         }
 
-        /// All of them.
-        async fn visible(&self, pids: Vec<u32>) -> Vec<u32> {
+        /// All but those in the tray.
+        async fn visible(&self, mut pids: Vec<u32>) -> Vec<u32> {
             let world = self.world();
-            assert!(pids.iter().all(|pid| world.clients.contains(pid)));
+            let is_open = |pid: &u32| world.clients.contains(pid);
+            assert!(
+                pids.iter()
+                    .all(|pid| is_open(pid) || world.in_tray.contains(pid))
+            );
+            let waiting = world.waiting();
+            pids.retain(|pid| is_open(pid) && !waiting.contains(pid));
             pids
         }
 
@@ -1445,6 +1589,7 @@ mod tests {
             loses_logins: false,
             opened: Vec::new(),
             sent_to: Vec::new(),
+            trackers: Vec::new(),
             opening: false,
             closed: Vec::new(),
             acts: Vec::new(),
@@ -1457,6 +1602,8 @@ mod tests {
             cooldown: SECOND,
             kept_drawing: Vec::new(),
             looks_after: false,
+            in_tray: Vec::new(),
+            took_over: Vec::new(),
         };
         let fake = Fake(Arc::new((Mutex::new(world), dir)));
         (
@@ -1575,6 +1722,122 @@ mod tests {
         fake.world().began = Instant::now();
         start_all(&starter, &[(5, place()), (6, place())]).await;
         assert_eq!(fake.world().opened, [0, 7]);
+    }
+
+    /// What the log says right after its Roblox was opened, long before it names the
+    /// account.
+    fn tracked(tracker: &str) -> String {
+        format!(
+            "2026-12-28T17:27:40.210Z,1.210958,6074,6,Warning [FLog::Warning] Set-Cookie \
+             RBXEventTrackerV2 detected from https://apis.roblox.com/browser-tracker-api/\
+             device/initialize?suggestedBrowserTrackerId={tracker}"
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quick_one_has_its_log_before_it_joins() {
+        let (starter, fake) = direct_starter();
+        let users = [1, 2, 3].map(|user_id| (user_id, place()));
+        let _started = start_all(&starter, &users).await;
+        let trackers = fake.world().trackers.clone();
+        // The later one loads faster.
+        fake.write(4, &tracked(&trackers[2]));
+        fake.write(3, &tracked(&trackers[1]));
+        sleep(SECOND).await;
+        assert_eq!(starter.log(2), Some(fake.log(3)));
+        assert_eq!(starter.log(3), Some(fake.log(4)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quick_one_can_name_its_account_as_late_as_it_wants() {
+        let (starter, fake) = direct_starter();
+        let users = [1, 2].map(|user_id| (user_id, place()));
+        let _started = start_all(&starter, &users).await;
+        sleep(600 * SECOND).await;
+        fake.write(3, &names(2));
+        sleep(10 * SECOND).await;
+        assert_eq!(starter.log(2), Some(fake.log(3)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_that_only_waits_in_the_tray_is_ended_before_a_start() {
+        let (starter, fake) = direct_starter();
+        fake.end(1);
+        let waiting = fake.wait_in_tray();
+
+        let mut started = start(&starter, USER).await.unwrap();
+        sleep(20 * SECOND).await;
+
+        assert!(!fake.world().clients.contains(&waiting));
+        assert!(!is_over(&mut started));
+        assert_eq!(starter.pid(USER), Some(waiting + 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_goes_on_in_the_client_that_took_it_over() {
+        let (starter, fake) = direct_starter();
+        // The person's own game is open too, so nothing may be ended.
+        let waiting = fake.wait_in_tray();
+        fake.write(waiting, "it waits");
+
+        let mut started = start(&starter, USER).await.unwrap();
+        sleep(10 * SECOND).await;
+
+        assert!(!is_over(&mut started));
+        assert_eq!(starter.pid(USER), Some(waiting));
+        assert!(!*started.updating.borrow());
+        fake.write(waiting, &names(USER));
+        fake.write(waiting, JOINING);
+        let joining = tokio::time::timeout(10 * SECOND, started.events.recv()).await;
+        assert!(matches!(joining, Ok(Some(LogEvent::Joining { .. }))));
+        assert_eq!(starter.log(USER), Some(fake.log(waiting)));
+
+        starter.close(started.handle).await;
+        started.ended.await.unwrap().unwrap();
+        assert_eq!(fake.world().clients, [1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_next_one_waits_until_a_start_is_taken_over() {
+        let (starter, fake) = direct_starter();
+        // From here on they start quickly.
+        let mut all = start_all(&starter, &[(1, place())]).await;
+        sleep(8 * SECOND).await;
+        let waiting = fake.wait_in_tray();
+
+        all.extend(start_all(&starter, &[(2, place()), (3, place())]).await);
+        sleep(20 * SECOND).await;
+
+        assert!(!all.iter_mut().any(is_over));
+        assert_eq!(starter.pid(2), Some(waiting));
+        assert_eq!(starter.pid(3), Some(waiting + 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_that_is_closed_while_it_is_taken_over_is_closed() {
+        let (starter, fake) = direct_starter();
+        let waiting = fake.wait_in_tray();
+        let started = start(&starter, USER).await.unwrap();
+        // Its own one is gone, and nobody knows yet where it goes on.
+        fake.world().took_over.clear();
+        fake.end(waiting + 1);
+        sleep(5 * SECOND).await;
+        starter.close(started.handle).await;
+        fake.world().took_over.push(waiting);
+
+        started.ended.await.unwrap().unwrap();
+        assert_eq!(fake.world().clients, [1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_that_nobody_took_over_has_ended() {
+        let (starter, fake) = direct_starter();
+        let waiting = fake.wait_in_tray();
+        let started = start(&starter, USER).await.unwrap();
+        fake.end(waiting);
+
+        started.ended.await.unwrap().unwrap();
+        assert_eq!(starter.pid(USER), None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2709,6 +2972,10 @@ mod tests {
 
         async fn clients(&self) -> Option<Vec<u32>> {
             None
+        }
+
+        async fn end_waiting(&self) -> Vec<u32> {
+            Vec::new()
         }
 
         async fn installer_runs(&self) -> Option<bool> {

@@ -54,7 +54,11 @@ pub fn run() {
     };
     login::delete_leftovers();
     // Taken before the window opens, so Roblox can't get there first.
-    let lock = Lock::spawn(if IS_REAL { ROBLOX_LOCK } else { IDENTIFIER });
+    let lock = match IS_REAL {
+        // Roblox may only wait in the tray, where nobody sees that it has the lock.
+        true => Lock::spawn(ROBLOX_LOCK, || drop(processes::end_waiting())),
+        false => Lock::spawn(IDENTIFIER, || {}),
+    };
     let (sender, events) = mpsc::unbounded_channel();
     let app = App::start(&folder(), lock, sender.clone());
 

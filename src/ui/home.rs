@@ -9,7 +9,7 @@ use gpui::{Context, Div, MouseButton, MouseDownEvent, Role, Window, div, prelude
 use super::dock::small_button;
 use super::draw::moved;
 use super::face::Shape;
-use super::groups::{Group, can, groups, has_time, is_coming, reason_of, status_of};
+use super::groups::{Group, can, groups, has_time, is_coming, is_warning, reason_of, status_of};
 use super::heavy::Heavy;
 use super::icons::{Icon, icon};
 use super::menu::{Act, Entry, Owner};
@@ -20,7 +20,6 @@ use super::words::{accounts, bytes};
 use super::{Root, Tab, heading, nothing, now_ms, tip};
 use crate::app::snapshot::RunningAccount;
 use crate::app::usage::Load;
-use crate::sessions::Phase;
 
 #[derive(Default)]
 pub struct Home {
@@ -310,7 +309,7 @@ impl Root {
         for row in rows.all() {
             let shown = row.shown(&mut self.motion);
             let is_heavy = self.home.heavy.of(row.id).is_some();
-            let is_warning = (is_heavy || row.item.phase == Phase::Kicked) && c.clear > 0.;
+            let is_warning = (is_heavy || is_warning(&row.item)) && c.clear > 0.;
             let content = self.draw_row(&row.item, window, cx);
             drawn.push(
                 moved(content)
@@ -407,9 +406,9 @@ impl Root {
         cx: &mut Context<Root>,
     ) -> Div {
         let page = self.look.page;
-        let is_kicked = one.phase == Phase::Kicked;
+        let needs_person = is_warning(one);
         let heavy = self.home.heavy.of(one.user_id);
-        let is_warning = is_kicked || heavy.is_some();
+        let is_warning = needs_person || heavy.is_some();
         let is_glass = page.clear > 0.;
         // Yellow can't be read over everything, so over glass it takes its ground
         // along.
@@ -439,7 +438,7 @@ impl Root {
             format!("Actions for {}", account.display_name),
             cx,
         );
-        let reason_color = if is_kicked { c.warn } else { c.mute };
+        let reason_color = if needs_person { c.warn } else { c.mute };
         let heavy = heavy.map(|reserved| {
             let there = self.motion.from(("row-heavy", id), 0., 1., fade(200));
             let text = digits(div())

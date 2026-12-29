@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
-use crate::link::Target;
+use crate::link::{Goal, Target};
 use crate::log_reader::LogEvent;
 use crate::visit::Press;
 use automations::Automations;
@@ -54,6 +54,9 @@ const PUT_BACK_WITHIN: Duration = Duration::from_secs(5);
 pub enum Phase {
     /// Accepted, or its Roblox is open but hasn't said yet where it goes.
     Starting,
+    /// Roblox is open and shows a check that only a person can solve. It waits for
+    /// that as long as it takes.
+    Verifying,
     Joining,
     InGame,
     /// Roblox is open, but in no game.
@@ -68,6 +71,13 @@ pub enum Phase {
     Kicked,
     /// It lost its server in another way. Keeps the place and game id.
     Disconnected,
+}
+
+impl Phase {
+    /// It wants to join and hasn't begun to, as far as its log says.
+    fn is_before_join(self) -> bool {
+        matches!(self, Phase::Starting | Phase::Verifying | Phase::Failed)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,6 +120,11 @@ pub enum Notice {
     Limited(u64),
     /// Roblox renewed the account's login, but it couldn't be saved.
     LoginNotSaved(u64),
+    /// Roblox wants a person to solve a check in the account's window.
+    Verify {
+        user_id: u64,
+        hidden: bool,
+    },
     /// It fell out of its game, and joining again by itself didn't work.
     RejoinFailed(u64),
     /// Its Roblox didn't close, so it didn't start again.
@@ -239,6 +254,8 @@ struct Entry {
     closing: bool,
     /// An update ended its client, and the next one isn't open yet.
     updating: bool,
+    /// Where the person wants it.
+    goal: Goal,
     /// The game id its client was opened with.
     sent_to: Option<String>,
     /// How long others wait for its game id.
@@ -362,10 +379,16 @@ impl Entry {
         limit.filter(|_| window.hidden && has_loaded && !is_on_the_way)
     }
 
-    /// The game id if it is in this place or on its way there.
+    /// The game id if it is in this place or on its way there. None for a private
+    /// server: nobody can join that by its game id.
     fn server_in(&self, place_id: u64) -> Option<&String> {
+        if self.goal.link_code.is_some() {
+            return None;
+        }
         match self.running.phase {
-            Phase::Starting | Phase::Failed if self.running.game_id.is_none() => {
+            Phase::Starting | Phase::Verifying | Phase::Failed
+                if self.running.game_id.is_none() =>
+            {
                 self.sent_to.as_ref()
             }
             Phase::Joining | Phase::InGame => self
@@ -374,6 +397,7 @@ impl Entry {
                 .as_ref()
                 .filter(|_| self.running.place_id == Some(place_id)),
             Phase::Starting
+            | Phase::Verifying
             | Phase::InApp
             | Phase::Failed
             | Phase::Kicked
@@ -407,7 +431,7 @@ impl Entry {
 
 /// The accounts of one `play`, and where they go.
 struct Group {
-    place_id: Option<u64>,
+    goal: Goal,
     same_server: bool,
     /// The server to go to, if that is known from the beginning.
     game_id: Option<String>,
@@ -422,6 +446,8 @@ struct Members {
     runs: Vec<u64>,
     /// No game id got known in time, so the rest joins any server.
     gave_up: bool,
+    /// Nobody waited any longer for one that needs its person. It joins any server.
+    left_one: bool,
 }
 
 /// Removes the accounts of a `play` that weren't started when it ends, also if
@@ -469,13 +495,14 @@ impl<S: Starter + 'static> Sessions<S> {
     pub async fn play(
         &self,
         users: &[u64],
-        place_id: Option<u64>,
+        goal: impl Into<Goal>,
         same_server: bool,
         shown: &[u64],
         notices: Notices,
     ) {
         let inner = &self.inner;
-        let (accepted, refused) = inner.accept(users, place_id, shown);
+        let goal = goal.into();
+        let (accepted, refused) = inner.accept(users, &goal, shown);
         // Sending fails only if nobody listens, here and below.
         let tell = |notice| {
             let _ = notices.send(notice);
@@ -487,7 +514,7 @@ impl<S: Starter + 'static> Sessions<S> {
         };
         let _one_group = inner.one_group.lock().await;
         let group = Arc::new(Group {
-            place_id,
+            goal,
             same_server,
             game_id: None,
             notices: notices.clone(),
@@ -518,7 +545,7 @@ impl<S: Starter + 'static> Sessions<S> {
                         unstarted.runs.retain(|&other| other != run);
                         let mut members = locked(&group.members);
                         members.runs.push(run);
-                        if members.gave_up && !maybe_different {
+                        if (members.gave_up || members.left_one) && !maybe_different {
                             maybe_different = true;
                             tell(Notice::MaybeDifferentServers);
                         }
@@ -677,12 +704,7 @@ impl<S> Inner<S> {
 
     /// Lists the accounts as starting. Returns their runs and user ids, and
     /// notices for those that are listed already.
-    fn accept(
-        &self,
-        users: &[u64],
-        place_id: Option<u64>,
-        shown: &[u64],
-    ) -> (Vec<(u64, u64)>, Vec<Notice>) {
+    fn accept(&self, users: &[u64], goal: &Goal, shown: &[u64]) -> (Vec<(u64, u64)>, Vec<Notice>) {
         let (mut accepted, mut notices) = (Vec::new(), Vec::new());
         self.change(|entries| {
             for &user_id in users {
@@ -701,7 +723,7 @@ impl<S> Inner<S> {
                     run,
                     running: Running {
                         user_id,
-                        place_id,
+                        place_id: goal.place_id,
                         game_id: None,
                         phase: Phase::Starting,
                         since_ms: now_ms(),
@@ -711,6 +733,7 @@ impl<S> Inner<S> {
                     handle: None,
                     closing: false,
                     updating: false,
+                    goal: goal.clone(),
                     sent_to: None,
                     wait_until: Instant::now(),
                     window: Window::default(),
@@ -850,7 +873,10 @@ impl<S> Inner<S> {
         let me = entries.iter().find(|entry| entry.run == run).ok_or(None)?;
         // An update ended its client, and now it is opened once more.
         let again = me.handle.is_some();
-        let game_id = match group.place_id {
+        let link_code = group.goal.link_code.clone();
+        let game_id = match group.goal.place_id {
+            // All go to the same one anyway.
+            _ if link_code.is_some() => None,
             Some(place_id) if group.same_server && !members.gave_up => {
                 let game_id = server_for(&entries, &mut members, place_id, run, again)?;
                 if members.gave_up && again {
@@ -867,8 +893,9 @@ impl<S> Inner<S> {
             light = me.running.hidden;
         }
         Ok(Target {
-            place_id: group.place_id,
+            place_id: group.goal.place_id,
             game_id,
+            link_code,
             light,
         })
     }
@@ -883,10 +910,15 @@ fn server_for(
     run: u64,
     again: bool,
 ) -> Result<Option<String>, Option<Instant>> {
-    let others: Vec<&Entry> = entries
+    let all = entries
         .iter()
-        .filter(|entry| entry.run != run && !entry.closing && members.runs.contains(&entry.run))
-        .collect();
+        .filter(|entry| entry.run != run && !entry.closing && members.runs.contains(&entry.run));
+    // Nobody knows when its person comes, so another one leads.
+    let (left, others): (Vec<&Entry>, Vec<&Entry>) = all.partition(|entry| {
+        let knows = entry.server_in(place_id).is_some() || entry.may_tell(place_id);
+        entry.running.phase == Phase::Verifying && !knows
+    });
+    members.left_one |= !left.is_empty();
     if let Some(game_id) = others.iter().find_map(|entry| entry.server_in(place_id)) {
         return Ok(Some(game_id.clone()));
     }
@@ -1058,7 +1090,7 @@ impl<S: Starter + 'static> Inner<S> {
             true
         });
         if listed {
-            tokio::spawn(self.follow(run, group.place_id, started, group.notices.clone()));
+            tokio::spawn(self.follow(run, group.goal.place_id, started, group.notices.clone()));
         } else {
             self.starter.close(handle).await;
         }
@@ -1087,7 +1119,18 @@ impl<S: Starter + 'static> Inner<S> {
                 biased;
                 ended = &mut ended => break ended,
                 Some(event) = events.recv() => {
-                    self.update(run, |entry| heard.hear(entry, event));
+                    let to_verify = self.change(|entries| {
+                        let entry = entries.iter_mut().find(|entry| entry.run == run)?;
+                        heard.hear(entry, event);
+                        heard.takes_check().then_some(Notice::Verify {
+                            user_id: entry.running.user_id,
+                            hidden: entry.running.hidden,
+                        })
+                    });
+                    if let Some(notice) = to_verify {
+                        // Fails only if nobody listens.
+                        let _ = notices.send(notice);
+                    }
                 }
                 // After the events, which are still about the ended client.
                 Ok(()) = updating.changed() => {
@@ -1152,6 +1195,7 @@ mod tests {
     mod rejoin;
 
     use super::*;
+    use crate::model::Secret;
     use std::collections::{HashMap, HashSet};
 
     use tokio::task::JoinHandle;
@@ -1850,6 +1894,123 @@ mod tests {
         assert_eq!(one(&sessions).game_id, Some(server_of(1)));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn it_waits_for_its_person_as_long_as_it_takes() {
+        for hidden in [true, false] {
+            let (sessions, fake) = sessions(None);
+            let (sender, mut notices) = mpsc::unbounded_channel();
+            let shown = if hidden { &[][..] } else { &[1] };
+            sessions.play(&[1], Some(PLACE), true, shown, sender).await;
+            fake.say(1, LogEvent::CheckShown).await;
+            assert_eq!(one(&sessions).phase, Phase::Verifying);
+            let told = Notice::Verify { user_id: 1, hidden };
+            assert_eq!(all(&mut notices), [told]);
+
+            sleep(20 * JOIN_WITHIN).await;
+            assert_eq!(one(&sessions).phase, Phase::Verifying);
+            // A new puzzle after a wrong answer is no news.
+            fake.say(1, LogEvent::CheckShown).await;
+            fake.say(1, LogEvent::CheckSolved).await;
+            assert_eq!(one(&sessions).phase, Phase::Starting);
+            fake.say(1, LogEvent::CheckShown).await;
+            fake.say(1, LogEvent::CheckSolved).await;
+            assert_eq!(all(&mut notices), []);
+
+            // From then on it has to join as always.
+            sleep(JOIN_WITHIN + SECOND).await;
+            assert_eq!(one(&sessions).phase, Phase::Failed);
+            rejoin::join(&fake, 1, &server_of(1)).await;
+            assert_eq!(one(&sessions).phase, Phase::InGame);
+            // What a game shows there is something else.
+            fake.say(1, LogEvent::CheckShown).await;
+            assert_eq!(one(&sessions).phase, Phase::InGame);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_window_can_be_shown_while_its_account_starts() {
+        let (sessions, fake) = sessions(None);
+        tokio::spawn(sessions.watch_windows());
+        let (sender, _notices) = mpsc::unbounded_channel();
+        sessions.play(&[1], Some(PLACE), true, &[], sender).await;
+        fake.open_window(1);
+        sleep(SECOND).await;
+        assert_eq!(fake.told(), [(1, Action::Hide)]);
+        assert_eq!(one(&sessions).phase, Phase::Starting);
+
+        sessions.set_hidden(&[1], false);
+        sleep(SECOND).await;
+        assert_eq!(fake.told(), [(1, Action::Show)]);
+        sleep(5 * SECOND).await;
+        assert_eq!(fake.told(), []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_solves_it_late_still_leads() {
+        let (sessions, fake) = sessions(None);
+        let playing = play(&sessions, &[1, 2]);
+        sleep(OPENING + SECOND).await;
+        fake.say(1, LogEvent::CheckShown).await;
+        sleep(55 * SECOND).await;
+        fake.say(1, LogEvent::CheckSolved).await;
+        // It has the usual time to join again.
+        sleep(20 * SECOND).await;
+        assert_eq!(fake.targets().len(), 1);
+        fake.say(1, joining(&server_of(1), PLACE)).await;
+        let told = Notice::Verify {
+            user_id: 1,
+            hidden: false,
+        };
+        assert_eq!(playing.await.unwrap(), [told]);
+        assert_eq!(fake.targets()[1], (2, Some(server_of(1))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn if_the_first_waits_for_its_person_the_next_one_leads() {
+        let (sessions, fake) = sessions(None);
+        let playing = play(&sessions, &[1, 2, 3]);
+        sleep(OPENING + SECOND).await;
+        fake.say(1, LogEvent::CheckShown).await;
+        // It has the usual time to do it.
+        sleep(50 * SECOND).await;
+        assert_eq!(fake.targets().len(), 1);
+        sleep(10 * SECOND + OPENING).await;
+        fake.say(2, joining(&server_of(2), PLACE)).await;
+        // The first one will join any server.
+        let told = Notice::Verify {
+            user_id: 1,
+            hidden: false,
+        };
+        let told = [told, Notice::MaybeDifferentServers];
+        assert_eq!(playing.await.unwrap(), told);
+        let second = Some(server_of(2));
+        assert_eq!(fake.targets(), [(1, None), (2, None), (3, second)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn all_go_to_a_private_server_without_waiting() {
+        let (sessions, fake) = sessions(None);
+        let goal = Goal {
+            place_id: Some(PLACE),
+            link_code: Some(Secret::new("0912")),
+        };
+        let (sender, mut notices) = mpsc::unbounded_channel();
+        let both = sessions.play(&[1, 2], goal.clone(), true, &[1, 2], sender);
+        both.await;
+        assert_eq!(all(&mut notices), []);
+        assert_eq!(fake.times(), [0, 3]);
+        for start in &fake.state().starts {
+            assert_eq!(start.1.link_code, goal.link_code);
+            assert_eq!(start.1.place_id, Some(PLACE));
+        }
+        rejoin::join(&fake, 1, &server_of(1)).await;
+
+        // Another play doesn't follow them there: that needs the code.
+        sessions.play_through(&[3], Some(PLACE), true).await;
+        assert_eq!(fake.targets()[2], (3, None));
+        assert_eq!(fake.state().starts[2].1.link_code, None);
+    }
+
     /// Without a log nothing at all comes, so this is that case too.
     #[tokio::test(start_paused = true)]
     async fn an_account_that_never_joins_fails_until_it_does() {
@@ -2030,7 +2191,7 @@ mod tests {
     async fn a_client_that_opens_just_after_closing_is_closed() {
         let (sessions, fake) = sessions(None);
         let group = Group {
-            place_id: None,
+            goal: Goal::default(),
             same_server: false,
             game_id: None,
             notices: mpsc::unbounded_channel().0,

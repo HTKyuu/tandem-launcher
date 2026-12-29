@@ -928,6 +928,60 @@ async fn what_trying_cannot_help_is_told_at_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn nobody_is_closed_while_its_person_solves_a_check() {
+    let (sessions, fake, _notices) = in_game(&[1], true).await;
+    sessions.set_rejoin(true);
+    idle_kick(&fake, 1).await;
+    while one(&sessions).phase != Phase::Failed {
+        sleep(SECOND).await;
+    }
+    // Just before the next try.
+    fake.say(1, LogEvent::CheckShown).await;
+    let closed = fake.state().closed.len();
+    sleep(5 * MINUTE).await;
+    assert_eq!(one(&sessions).phase, Phase::Verifying);
+    assert_eq!(fake.state().closed.len(), closed);
+
+    fake.say(1, LogEvent::CheckSolved).await;
+    join(&fake, 1, &server_of(1)).await;
+    sleep(5 * MINUTE).await;
+    assert_eq!(one(&sessions).phase, Phase::InGame);
+    assert_eq!(starts_again(&fake, 1).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn everybody_goes_back_to_the_private_server() {
+    let (sessions, fake) = sessions(None);
+    sessions.set_rejoin(true);
+    let goal = Goal {
+        place_id: Some(PLACE),
+        link_code: Some(Secret::new("0912")),
+    };
+    let (sender, _notices) = mpsc::unbounded_channel();
+    sessions.play(&[1], goal.clone(), true, &[], sender).await;
+    join(&fake, 1, &server_of(1)).await;
+    // The game takes it to another of its places.
+    fake.say(1, joining(&server_of(2), OTHER_PLACE)).await;
+    fake.say(1, LogEvent::Joined).await;
+
+    for same_server in [true, false] {
+        let _notices = rejoin(&sessions, &[1], same_server);
+        sleep(MINUTE).await;
+        join(&fake, 1, &server_of(1)).await;
+    }
+    idle_kick(&fake, 1).await;
+    sleep(MINUTE).await;
+
+    let state = fake.state();
+    assert_eq!(state.starts.len(), 4);
+    for start in &state.starts {
+        assert_eq!(start.1.place_id, Some(PLACE));
+        assert_eq!(start.1.link_code, goal.link_code);
+        assert_eq!(start.1.game_id, None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_update_during_a_rejoin_keeps_its_server() {
     for works in [true, false] {
         let (sessions, fake, mut notices) = in_game(&[1], true).await;
@@ -942,6 +996,7 @@ async fn an_update_during_a_rejoin_keeps_its_server() {
             place_id: Some(PLACE),
             game_id: Some(server_of(1)),
             light: true,
+            link_code: None,
         };
         assert_eq!(route(), Some(target));
         if works {

@@ -17,7 +17,7 @@ It is free, for Windows only, and needs no administrator rights.
 
 1. Close all Roblox windows, then start Tandem Launcher.
 2. Click the icon at the top right and choose **Add account**. **Show all** opens a list of all of them, with a search. You log in on Roblox's own page. The launcher doesn't read your password, only the login that Roblox gives out afterwards.
-3. Choose accounts at the bottom, choose a saved game or paste a place ID or game link, and press **Play**.
+3. Add a game in **Games** with its place ID or link. Then choose accounts, the game and a server at the bottom, and press **Play**. *Random* lets Roblox choose the server. For a private server, press **Add server** under its game and paste the link, then all accounts can go there.
 4. **Home** shows what is running. You can copy the place ID and game ID there. The **three dots** at an account show or hide its window, let it rejoin or restart, close it, and open **Details** with its processor, memory and graphics use.
 5. **Performance** shows what all accounts use together, and each of them in a table.
 6. **Friends** makes accounts friends with each other: select them and press **Make friends**. Friends that are there already are skipped.
@@ -71,6 +71,8 @@ If you show such an account, it keeps Vulkan and the cap. Choose **Rejoin server
 - If Roblox was open before the launcher, close Roblox once. Until then the launcher can't start accounts.
 - Don't open Roblox yourself while an account is starting: the launcher could take that window for the account's.
 - Roblox is always started directly, not through Fishstrap or others like it.
+- An account has to be allowed into a private server. If it isn't, Roblox says so in its window. *Rejoin server*, *Restart* and *Auto rejoin* go back to the private server.
+- If Roblox wants a verification before an account can join, **Home** says **Needs verification**. Choose **Show window** in the account's menu and do it there.
 - With *Same server* on, if Roblox doesn't tell within a minute which server the first account is in, the others join any server. The launcher says so.
 - The first account starts alone for a few seconds, until it is clear that Roblox isn't outdated. The others follow every second, or every 5 or 10 seconds with *Start cooldown* in **Settings**. If Roblox says that's too many, all that are left wait, 15 seconds at first and then longer and longer, and then go on by themselves.
 - As many accounts at once as your PC has room for. **Performance** says about how many more fit, and Play asks before it starts too many.
@@ -86,7 +88,7 @@ If you show such an account, it keeps Vulkan and the cap. Choose **Rejoin server
 
 Everything is saved only on this PC, in `%APPDATA%\com.tandemlauncher.app`:
 
-- `state.json`: account names, games and settings.
+- `state.json`: account names, games, links of private servers and settings.
 - `sessions.json`: your logins, encrypted by Windows so that only your Windows user can read them. This doesn't protect them from malware that runs as you.
 - `roblox-is-muted`: empty, and only there while hidden accounts are muted. If the PC is switched off meanwhile, the next start sees that Roblox needs its sound back.
 - `roblox-files-changed`: only there while accounts with an FPS cap run, with what Roblox's two files had before.

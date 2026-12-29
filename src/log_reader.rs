@@ -1,7 +1,7 @@
 //! Reads what a Roblox client is doing from the log file it writes.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs::{self, DirEntry, File};
 use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -19,6 +19,9 @@ pub enum LogEvent {
         place_id: u64,
     },
     Joined,
+    /// Roblox shows a check that only a person can solve, and doesn't join before.
+    CheckShown,
+    CheckSolved,
     /// The person left the game or closes the window.
     Left,
     /// The game sends the account to another server.
@@ -49,9 +52,18 @@ const LONGEST_WORD: usize = 30;
 const DIGITS_OF_AN_ID: usize = 6;
 
 /// So many bytes of a log name its account, if it is on its way to a game. Usually
-/// the first 25 KB do.
+/// the first 25 KB do, and the tracker is in there even earlier.
 const BEGINNING: u64 = 512 * 1024;
+/// The same for a client that may have waited for long before.
+const LONG_BEGINNING: u64 = 8 * 1024 * 1024;
 const JOIN_REPORT: &str = "FLog::GameJoinLoadTime";
+const TRACKER_COOKIE: &str = "Set-Cookie RBXEventTrackerV2 detected from ";
+const TRACKER: &str = "?suggestedBrowserTrackerId=";
+
+/// What the page with a check tells the client.
+const CHECK_EVENT: &str = "Webview handles hybrid javascript event ";
+const CHECK_SHOWN: &str = r#""feature":"challengeDisplayed""#;
+const CHECK_SOLVED: &str = r#""feature":"challengeCompleted""#;
 
 /// How much earlier than the start a log may have been created.
 const TOLERANCE: Duration = Duration::from_secs(2);
@@ -84,8 +96,21 @@ pub fn read_line(line: &str) -> Option<LogEvent> {
         "FLog::SessionTransitionFSM" if message.starts_with("Teleported") => {
             Some(LogEvent::Teleported)
         }
+        "FLog::NewWebView2Browser" => read_check(message),
         _ if is_network(tag) => read_end(message),
         _ => None,
+    }
+}
+
+/// Quotes inside of a value have a backslash, so a value can't look like a feature.
+fn read_check(message: &str) -> Option<LogEvent> {
+    let event = message.strip_prefix(CHECK_EVENT)?;
+    if event.contains(CHECK_SHOWN) {
+        Some(LogEvent::CheckShown)
+    } else {
+        event
+            .contains(CHECK_SOLVED)
+            .then_some(LogEvent::CheckSolved)
     }
 }
 
@@ -203,36 +228,81 @@ pub fn find_log(dir: &Path, started: SystemTime, taken: &HashSet<PathBuf>) -> Op
         .map(|(_, path)| path)
 }
 
-/// The one of the player logs created since `started` that says it is the account's.
-/// It does once the account is on its way to a game. Reads only the beginning of
-/// each, and none that is `taken`.
+/// What tells a client's log from the others.
+#[derive(Clone, Copy, Debug)]
+pub struct Owner {
+    pub user_id: u64,
+    /// The number in the link that opened it. No other client has it.
+    pub tracker: u64,
+}
+
+/// The one of the player logs created since `started` that says it is the owner's:
+/// by its tracker right after it was opened, or by its account once that is on its
+/// way to a game. Reads only the beginning of each, and none that is `taken`.
 pub fn find_log_of(
     dir: &Path,
-    user_id: u64,
+    owner: Owner,
     started: SystemTime,
     taken: &HashSet<PathBuf>,
 ) -> Option<PathBuf> {
+    let is_new = |entry: &DirEntry| {
+        let created = entry.metadata().and_then(|entry| entry.created());
+        created.is_ok_and(|created| created >= started - TOLERANCE)
+    };
+    find_log_with(dir, taken, |entry| {
+        is_new(entry) && is_log_of(&entry.path(), owner, BEGINNING)
+    })
+}
+
+/// The same for a client that waited in the tray before it took over the owner's
+/// start: its log is older than that, but was `written` to since.
+pub fn find_older_log_of(
+    dir: &Path,
+    owner: Owner,
+    written: SystemTime,
+    taken: &HashSet<PathBuf>,
+) -> Option<PathBuf> {
+    let is_in_use = |entry: &DirEntry| {
+        // The folder itself only learns the time once the file is closed.
+        let modified = File::open(entry.path()).and_then(|log| log.metadata()?.modified());
+        modified.is_ok_and(|modified| modified >= written - TOLERANCE)
+    };
+    find_log_with(dir, taken, |entry| {
+        is_in_use(entry) && is_log_of(&entry.path(), owner, LONG_BEGINNING)
+    })
+}
+
+fn find_log_with(
+    dir: &Path,
+    taken: &HashSet<PathBuf>,
+    is_it: impl Fn(&DirEntry) -> bool,
+) -> Option<PathBuf> {
     let mut logs = fs::read_dir(dir).ok()?.flatten();
     let log = logs.find(|entry| {
-        let created = entry.metadata().and_then(|entry| entry.created());
         is_player_log(&entry.file_name().to_string_lossy())
-            && created.is_ok_and(|created| created >= started - TOLERANCE)
             && !taken.contains(&entry.path())
-            && account_in(&entry.path()) == Some(user_id)
+            && is_it(entry)
     })?;
     Some(log.path())
 }
 
-/// The account the log is about.
-fn account_in(log: &Path) -> Option<u64> {
+fn is_log_of(log: &Path, owner: Owner, most: u64) -> bool {
     let mut beginning = Vec::new();
-    let file = File::open(log).ok()?;
-    file.take(BEGINNING).read_to_end(&mut beginning).ok()?;
-    let mut account = None;
+    let read = File::open(log).and_then(|log| log.take(most).read_to_end(&mut beginning));
+    let (mut tracker, mut account) = (None, None);
     Lines::default().add(&beginning, &mut |line| {
+        tracker = tracker.or_else(|| read_tracker(line));
         account = account.or_else(|| read_account(line));
     });
-    account
+    let is_it = tracker == Some(owner.tracker) || account == Some(owner.user_id);
+    read.is_ok() && is_it
+}
+
+fn read_tracker(line: &str) -> Option<u64> {
+    let (tag, message) = split_line(line)?;
+    let address = message.strip_prefix(TRACKER_COOKIE)?;
+    let (_, digits) = address.split_once(TRACKER)?;
+    digits.parse().ok().filter(|_| tag == "FLog::Warning")
 }
 
 fn read_account(line: &str) -> Option<u64> {
@@ -672,13 +742,66 @@ mod tests {
         add("0.751_5_Player_E_last.log", report("FLog::Output", 1000003));
 
         let taken = HashSet::from([old]);
-        let find = |user_id| find_log_of(dir.path(), user_id, started, &taken);
+        let owner = |user_id| Owner {
+            user_id,
+            tracker: 100000000007,
+        };
+        let find = |user_id| find_log_of(dir.path(), owner(user_id), started, &taken);
         assert_eq!(find(1000001), Some(first));
-        assert_eq!(find(1000002), Some(second));
+        assert_eq!(find(1000002), Some(second.clone()));
         assert_eq!(find(1000003), None);
         assert_eq!(find(100000), None);
         let later = started + 10 * TOLERANCE;
-        assert_eq!(find_log_of(dir.path(), 1000002, later, &taken), None);
+        let find_later = |user_id| find_log_of(dir.path(), owner(user_id), later, &taken);
+        assert_eq!(find_later(1000002), None);
+        // One that is older, but only now got its account.
+        let find_older = || find_older_log_of(dir.path(), owner(1000002), later, &taken);
+        assert_eq!(find_older(), None);
+        let log = File::options().append(true).open(&second).unwrap();
+        log.set_modified(later).unwrap();
+        assert_eq!(find_older(), Some(second));
+        assert_eq!(find_later(1000002), None);
+
+        // Before it names an account.
+        let tracked = |tag: &str, tracker: u64| {
+            format!(
+                "2026-12-28T17:27:40.210Z,1.210958,6074,6,Warning [{tag}] Set-Cookie \
+                 RBXEventTrackerV2 detected from https://apis.roblox.com/browser-tracker-api/\
+                 device/initialize?suggestedBrowserTrackerId={tracker}\r\n"
+            )
+        };
+        let its = tracked("FLog::Output", 100000000007) + &tracked("FLog::Warning", 100000000008);
+        add("0.751_6_Player_F_last.log", its);
+        assert_eq!(find(1000004), None);
+        let its = add(
+            "0.751_7_Player_G_last.log",
+            tracked("FLog::Warning", 100000000007),
+        );
+        assert_eq!(find(1000004), Some(its));
+    }
+
+    #[test]
+    fn tells_when_roblox_wants_a_person() {
+        let line = |tag: &str, feature: &str, data: &str| {
+            format!(
+                "2026-12-28T17:27:31.713Z,3.713804,7f54,6,Warning [{tag}] Webview handles hybrid \
+                 javascript event {{\"moduleID\":\"Navigation\",\"functionName\":\
+                 \"navigateToFeature\",\"params\":{{\"params\":{{\"feature\":\"{feature}\",\
+                 \"data\":{{{data}}}}}}},\"callbackID\":\"0a1b\"}}"
+            )
+        };
+        let web = "FLog::NewWebView2Browser";
+        for (feature, event) in [
+            ("challengePageLoaded", None),
+            ("challengeDisplayed", Some(LogEvent::CheckShown)),
+            ("challengeInvalidated", None),
+            ("challengeCompleted", Some(LogEvent::CheckSolved)),
+        ] {
+            assert_eq!(read_line(&line(web, feature, "")), event, "{feature}");
+            assert_eq!(read_line(&line("FLog::Output", feature, "")), None);
+        }
+        let faked = r#""text":"\"feature\":\"challengeDisplayed\" "#;
+        assert_eq!(read_line(&line(web, "other", faked)), None);
     }
 
     fn follow_fast(path: &Path) -> (mpsc::Receiver<LogEvent>, JoinHandle<()>) {

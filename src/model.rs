@@ -49,6 +49,30 @@ pub struct Game {
     pub universe_id: u64,
     pub name: String,
     pub icon_url: Option<String>,
+    #[serde(deserialize_with = "those_that_fit")]
+    pub servers: Vec<Server>,
+}
+
+/// A private server of a game.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Server {
+    /// Only this game has no other one with it.
+    pub id: u64,
+    pub name: String,
+    /// The game can have several places.
+    pub place_id: u64,
+    /// Whoever has it can join, so it isn't printed.
+    pub link_code: String,
+}
+
+impl fmt::Debug for Server {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut server = f.debug_struct("Server");
+        server.field("id", &self.id).field("name", &self.name);
+        server.field("place_id", &self.place_id);
+        server.finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +123,8 @@ pub struct Settings {
     /// User ids of the accounts ticked for the next start.
     pub selected: Vec<u64>,
     pub last_place: Option<u64>,
+    /// The private server in that place. None is any server.
+    pub last_server: Option<u64>,
     pub windows: Windows,
     /// Between the starts of two accounts.
     pub start_cooldown: StartCooldown,
@@ -242,6 +268,7 @@ impl Default for Settings {
             players_open: true,
             selected: Vec::new(),
             last_place: None,
+            last_server: None,
             windows: Windows::default(),
             start_cooldown: StartCooldown::default(),
             transparency: 0,

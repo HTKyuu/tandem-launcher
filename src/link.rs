@@ -11,8 +11,38 @@ pub struct Target {
     pub place_id: Option<u64>,
     /// One server of the place, as read from a log file.
     pub game_id: Option<String>,
+    /// A private server of the place. It goes before `game_id`.
+    pub link_code: Option<Secret>,
     /// It starts hidden, so it should need little of the computer.
     pub light: bool,
+}
+
+/// Where a person wants accounts to go. Without a place Roblox just opens.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Goal {
+    pub place_id: Option<u64>,
+    /// Of a private server.
+    pub link_code: Option<Secret>,
+}
+
+impl From<Option<u64>> for Goal {
+    fn from(place_id: Option<u64>) -> Goal {
+        Goal {
+            place_id,
+            link_code: None,
+        }
+    }
+}
+
+/// What a link to a private server tells.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServerLink {
+    Known {
+        place_id: u64,
+        link_code: Secret,
+    },
+    /// Only Roblox knows where this code leads.
+    Shared(Secret),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,29 +80,72 @@ pub(crate) fn place_id(digits: &str) -> Result<u64, PlaceError> {
 }
 
 fn place_in_link(text: &str) -> Result<u64, PlaceError> {
+    let link = roblox_link(text).ok_or(PlaceError::NotAPlace)?;
+    if shares_a_server(&link) || value_of(&link, LINK_CODE).is_some() {
+        return Err(PlaceError::PrivateServer);
+    }
+    place_of(&link)
+}
+
+const LINK_CODE: &str = "privateServerLinkCode";
+
+/// The private server in what a person typed. None if it is something else.
+pub fn parse_server(text: &str) -> Option<ServerLink> {
+    let link = roblox_link(text.trim())?;
+    let code = |key| {
+        let code = value_of(&link, key).filter(|code| is_code(code));
+        code.map(Secret::new)
+    };
+    if shares_a_server(&link) {
+        return code("code").map(ServerLink::Shared);
+    }
+    Some(ServerLink::Known {
+        place_id: place_of(&link).ok()?,
+        link_code: code(LINK_CODE)?,
+    })
+}
+
+/// Roblox's codes are far shorter.
+pub(crate) fn is_code(code: &str) -> bool {
+    let fits = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    (1..=200).contains(&code.len()) && code.bytes().all(fits)
+}
+
+fn roblox_link(text: &str) -> Option<Url> {
     let lower = text.to_ascii_lowercase();
     let link = if lower.starts_with("https://") || lower.starts_with("http://") {
         Url::parse(text)
     } else {
         Url::parse(&format!("https://{text}"))
     };
-    let link = link.ok().filter(is_roblox).ok_or(PlaceError::NotAPlace)?;
+    link.ok().filter(is_roblox)
+}
 
+fn path_of(link: &Url) -> Vec<&str> {
     let mut path: Vec<&str> = link.path_segments().into_iter().flatten().collect();
     if path.first().is_some_and(|first| is_language(first)) {
         path.remove(0);
     }
-    let shares_a_server = matches!(path[..], ["share"] | ["share", ""])
-        && link
-            .query_pairs()
-            .any(|(key, value)| key == "type" && value.eq_ignore_ascii_case("server"));
-    let has_a_code = link
-        .query_pairs()
-        .any(|(key, value)| key == "privateServerLinkCode" && !value.is_empty());
-    if shares_a_server || has_a_code {
-        return Err(PlaceError::PrivateServer);
-    }
-    match path[..] {
+    path
+}
+
+/// What the link says for this key, if that isn't empty.
+fn value_of(link: &Url, key: &str) -> Option<String> {
+    let mut pairs = link.query_pairs();
+    let value = pairs.find(|(name, value)| name == key && !value.is_empty());
+    value.map(|(_, value)| value.into_owned())
+}
+
+fn shares_a_server(link: &Url) -> bool {
+    let is_shared = matches!(
+        path_of(link)[..],
+        ["share" | "share-links"] | ["share" | "share-links", ""]
+    );
+    is_shared && value_of(link, "type").is_some_and(|kind| kind.eq_ignore_ascii_case("server"))
+}
+
+fn place_of(link: &Url) -> Result<u64, PlaceError> {
+    match path_of(link)[..] {
         ["games", id, ..] => place_id(id),
         _ => Err(PlaceError::NotAPlace),
     }
@@ -99,8 +172,7 @@ pub fn launch_link(ticket: &Secret, target: &Target, tracker: u64, now_ms: u64) 
     let (mode, place_launcher) = match target.place_id {
         None => ("app", String::new()),
         Some(place_id) => {
-            let game_id = target.game_id.as_deref().filter(|id| is_game_id(id));
-            let address = place_launcher(place_id, game_id, tracker);
+            let address = place_launcher(place_id, target, tracker);
             ("play", format!("+placelauncherurl:{}", encode(&address)))
         }
     };
@@ -112,10 +184,15 @@ pub fn launch_link(ticket: &Secret, target: &Target, tracker: u64, now_ms: u64) 
 }
 
 /// The address Roblox asks for the server to join.
-fn place_launcher(place_id: u64, game_id: Option<&str>, tracker: u64) -> String {
-    let (request, game) = match game_id {
-        None => ("RequestGame", String::new()),
-        Some(id) => ("RequestGameJob", format!("&gameId={id}")),
+fn place_launcher(place_id: u64, target: &Target, tracker: u64) -> String {
+    let game_id = target.game_id.as_deref().filter(|id| is_game_id(id));
+    let (request, game) = match (&target.link_code, game_id) {
+        (Some(code), _) => {
+            let code = encode(code.expose());
+            ("RequestPrivateGame", format!("&linkCode={code}"))
+        }
+        (None, None) => ("RequestGame", String::new()),
+        (None, Some(id)) => ("RequestGameJob", format!("&gameId={id}")),
     };
     format!(
         "https://assetgame.roblox.com/game/PlaceLauncher.ashx?request={request}\
@@ -157,7 +234,7 @@ mod tests {
         let target = Target {
             place_id,
             game_id: game_id.map(str::to_string),
-            light: false,
+            ..Target::default()
         };
         launch_link(&Secret::new("T"), &target, 7, 9)
             .expose()
@@ -171,6 +248,73 @@ mod tests {
              +placelauncherurl:{place_launcher}+browsertrackerid:7\
              +robloxLocale:en_us+gameLocale:en_us+channel:+LaunchExp:InApp"
         )
+    }
+
+    #[test]
+    fn a_private_server_is_known_or_shared() {
+        let known = |place_id, code| {
+            let link_code = Secret::new(code);
+            Some(ServerLink::Known {
+                place_id,
+                link_code,
+            })
+        };
+        let shared = |code| Some(ServerLink::Shared(Secret::new(code)));
+        for (text, expected) in [
+            (
+                " https://www.roblox.com/games/1818/x?privateServerLinkCode=0912 ",
+                known(1818, "0912"),
+            ),
+            (
+                "roblox.com/de/games/1818?a=b&privateServerLinkCode=a-B_9",
+                known(1818, "a-B_9"),
+            ),
+            (
+                "https://www.roblox.com/share?code=0a1b&type=Server",
+                shared("0a1b"),
+            ),
+            (
+                "roblox.com/share-links?type=server&code=0a1b",
+                shared("0a1b"),
+            ),
+            ("https://www.roblox.com/share?code=0a1b&type=Profile", None),
+            ("https://www.roblox.com/share?type=Server", None),
+            ("https://www.roblox.com/games/1818", None),
+            (
+                "https://www.roblox.com/games/x?privateServerLinkCode=1",
+                None,
+            ),
+            ("roblox.com/games/1818?privateServerLinkCode=1%262", None),
+            ("https://evil.example/games/1?privateServerLinkCode=9", None),
+            ("https://evil.example/share?code=1&type=Server", None),
+            ("1818", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_server(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_private_server_has_a_link_of_its_own() {
+        let target = |code: &str| Target {
+            place_id: Some(1818),
+            // The code counts.
+            game_id: Some(GAME_ID.into()),
+            link_code: Some(Secret::new(code)),
+            light: false,
+        };
+        let link = |code| launch_link(&Secret::new("T"), &target(code), 7, 9);
+        let address = "https%3A%2F%2Fassetgame.roblox.com%2Fgame%2FPlaceLauncher.ashx\
+             %3Frequest%3DRequestPrivateGame%26browserTrackerId%3D7%26placeId%3D1818\
+             %26linkCode%3D0912%26isPlayTogetherGame%3Dfalse";
+        assert_eq!(link("0912").expose(), play(address));
+        // Nothing in the code can be taken for something else.
+        assert!(
+            link("1&a=b+c")
+                .expose()
+                .contains("linkCode%3D1%2526a%253Db%252Bc%26")
+        );
+        assert!(!format!("{:?}", target("0912")).contains("0912"));
     }
 
     #[test]

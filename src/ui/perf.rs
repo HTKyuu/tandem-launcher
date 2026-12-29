@@ -7,7 +7,7 @@ use gpui::{Context, Div, Role, Window, div, prelude::*, px, relative};
 
 use super::draw::moved;
 use super::face::Shape;
-use super::groups::still_starting;
+use super::groups::need_room;
 use super::parts::{MEDIUM, Press, Pressed, digits, name, press};
 use super::stat::Stats;
 use super::words::{KINDS, Kind, accounts};
@@ -121,7 +121,7 @@ impl Root {
             .map(|usage| (usage.user_id, usage.clone()));
         self.perf.usages = Some(by_id.collect());
         self.perf.stats.add(|kind| total(&load.accounts, kind));
-        let starting = still_starting(self.running());
+        let starting = need_room(self.running());
         let more = (load.room_for as usize).saturating_sub(starting);
         let room = match more {
             0 => "no more fit".to_owned(),

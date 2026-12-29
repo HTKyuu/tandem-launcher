@@ -303,6 +303,8 @@ fn say(
             progress.in_game = false;
             "Left the game".into()
         }
+        LogEvent::CheckShown => "Roblox asks for a verification".into(),
+        LogEvent::CheckSolved => "Verified".into(),
         LogEvent::Teleported => "Teleported".into(),
         LogEvent::Disconnected {
             code,

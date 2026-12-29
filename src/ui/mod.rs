@@ -194,7 +194,7 @@ impl Root {
             menu: Menu::new(cx),
             notices: notices::Notices::default(),
             home: home::Home::default(),
-            dock: dock::Dock::new(c, window, cx),
+            dock: dock::Dock::new(),
             games: games::Games::new(c, window, cx),
             friends: friends::Friends::default(),
             wardrobe: wardrobe::Wardrobe::new(c, window, cx),
@@ -221,7 +221,7 @@ impl Root {
     /// the caller.
     pub fn hear(&mut self, event: Event, window: &mut Window, cx: &mut Context<Root>) {
         match event {
-            Event::State(state) => self.take(state, window, cx),
+            Event::State(state) => self.take(*state, window, cx),
             Event::Notice(text) => self.notice(text, cx),
             Event::Open | Event::Quit | Event::End => {}
         }
@@ -232,7 +232,7 @@ impl Root {
         self.store.take(state);
         self.settings_changed(&before, window, cx);
         self.take_home(window, cx);
-        self.take_dock(cx);
+        self.take_dock();
         self.take_games(cx);
         self.take_friends();
         self.take_wardrobe();
@@ -317,8 +317,9 @@ impl Root {
             cx.set_global(look);
             self.forget_faces(cx);
             for (field, colors) in [
-                (&self.dock.field, look.page),
                 (&self.games.field, look.page),
+                (&self.games.server_name, look.page),
+                (&self.games.server_link, look.page),
                 (&self.automations.name, look.page),
                 (&self.wardrobe.name, look.page),
                 (&self.wardrobe.search, look.page),
@@ -657,6 +658,9 @@ impl Root {
         if self.side.is_open() {
             return self.close_side(window, cx);
         }
+        if self.tab == Tab::Games && self.close_server_form(window, cx) {
+            return;
+        }
         if self.escape_automation(window, cx) {
             return;
         }
@@ -898,7 +902,8 @@ impl Render for Root {
             self.draw_side(window, cx),
             self.draw_popover(window, cx),
             self.draw_all_accounts(window, cx),
-            self.draw_list(window, cx),
+            self.draw_games_to_choose(window, cx),
+            self.draw_servers_to_choose(window, cx),
             self.draw_dragged(window, cx),
             self.draw_menu(window, cx)
                 .map(IntoElement::into_any_element),
