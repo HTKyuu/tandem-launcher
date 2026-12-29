@@ -113,6 +113,11 @@ impl Drop for Window {
     }
 }
 
+/// Whether this process is only there for the login window. Then that is over now.
+pub fn ran_alone() -> bool {
+    false
+}
+
 /// Whether WebView2 is there. Windows 11 always has it.
 pub fn has_webview() -> bool {
     let mut version = PWSTR::null();

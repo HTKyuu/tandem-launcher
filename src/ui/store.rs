@@ -8,7 +8,7 @@ use crate::app::snapshot::{SavedSettings, Snapshot};
 use crate::model::automation::Automation;
 use crate::model::preset::Preset;
 use crate::model::{Account, Closing, FpsCap, MemoryWarning, Settings, StartCooldown};
-use crate::model::{Style, Theme, Windows};
+use crate::model::{Runtime, Style, Theme, Windows};
 
 /// `last_place` and `last_server` are what was last played, so only the backend
 /// changes them.
@@ -20,6 +20,7 @@ pub enum Change {
     PlayersOpen(bool),
     Selected(Vec<u64>),
     Windows(Windows),
+    Muted(bool),
     StartCooldown(StartCooldown),
     Closing(Closing),
     Transparency(u8),
@@ -29,9 +30,11 @@ pub enum Change {
     Presets(Vec<Preset>),
     FpsCap(FpsCap),
     RamLimit(Option<u16>),
+    SaveRam(bool),
     MemoryWarning(MemoryWarning),
     StreamerMode(bool),
     DeveloperMode(bool),
+    Runtime(Runtime),
 }
 
 impl Change {
@@ -43,6 +46,7 @@ impl Change {
             Change::PlayersOpen(on) => settings.players_open = on,
             Change::Selected(selected) => settings.selected = selected,
             Change::Windows(windows) => settings.windows = windows,
+            Change::Muted(on) => settings.muted = on,
             Change::StartCooldown(cooldown) => settings.start_cooldown = cooldown,
             Change::Closing(closing) => settings.closing = closing,
             Change::Transparency(percent) => settings.transparency = percent,
@@ -52,7 +56,9 @@ impl Change {
             Change::Presets(all) => settings.presets = all,
             Change::FpsCap(cap) => settings.fps_cap = cap,
             Change::RamLimit(limit) => settings.ram_limit = limit,
+            Change::SaveRam(on) => settings.save_ram = on,
             Change::MemoryWarning(warning) => settings.memory_warning = warning,
+            Change::Runtime(runtime) => settings.runtime = runtime,
             Change::StreamerMode(on) => settings.streamer_mode = on,
             Change::DeveloperMode(on) => settings.developer_mode = on,
         }
@@ -200,6 +206,7 @@ mod tests {
             autostart: false,
             windows_transparency: true,
             missing: Vec::new(),
+            runtime: None,
             lock: LockState::Held,
             running: Vec::new(),
             automations: Vec::new(),

@@ -212,7 +212,7 @@ pub(crate) fn is_game_id(id: &str) -> bool {
 
 /// Percent-encodes all but letters, digits, `-`, `_` and `.`, so that nothing
 /// in it can be taken for a part of the link around it.
-fn encode(text: &str) -> String {
+pub(crate) fn encode(text: &str) -> String {
     let mut encoded = String::new();
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || b"-_.".contains(&byte) {

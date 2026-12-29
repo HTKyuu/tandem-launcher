@@ -101,30 +101,6 @@ pub fn without_title_bar(
     })
 }
 
-/// A client whose windows are hidden. Known by its start too, see `Process`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Hidden {
-    pub pid: u32,
-    /// Seconds and microseconds.
-    pub started: (u64, u64),
-}
-
-/// One in every line. Leaves out what it doesn't understand.
-pub fn read_hidden(text: &str) -> Vec<Hidden> {
-    let read = |line: &str| {
-        let mut parts = line.split(' ');
-        let pid = parts.next()?.parse().ok()?;
-        let started = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
-        parts.next().is_none().then_some(Hidden { pid, started })
-    };
-    text.lines().filter_map(read).collect()
-}
-
-pub fn write_hidden(all: &[Hidden]) -> String {
-    let line = |one: &Hidden| format!("{} {} {}\n", one.pid, one.started.0, one.started.1);
-    all.iter().map(line).collect()
-}
-
 /// How the memory of the computer is used, in pages.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Pages {
@@ -153,6 +129,21 @@ pub fn cpu_percent(ticks: u64, (numer, denom): (u32, u32), passed: f64, cores: u
     }
     let nanoseconds = ticks as f64 * f64::from(numer) / f64::from(denom);
     (nanoseconds / 1e9 / passed / cores as f64 * 100.).clamp(0., 100.)
+}
+
+/// Whose entry it is, from `pid 123, RobloxPlayer`.
+pub fn pid_of(creator: &str) -> Option<u32> {
+    let (number, _) = creator.strip_prefix("pid ")?.split_once(',')?;
+    number.trim().parse().ok()
+}
+
+/// How much of the time that passed the graphics chip has worked for a program. The
+/// numbers are in nanoseconds and get smaller when it stops to draw something.
+pub fn gpu_percent(before: u64, now: u64, passed: f64) -> f64 {
+    if passed <= 0. {
+        return 0.;
+    }
+    (now.saturating_sub(before) as f64 / 1e9 / passed * 100.).clamp(0., 100.)
 }
 
 #[cfg(test)]
@@ -269,20 +260,6 @@ mod tests {
     }
 
     #[test]
-    fn hidden_clients_are_read_as_they_were_written() {
-        let hidden = |pid, second| Hidden {
-            pid,
-            started: (second, 5),
-        };
-        let all = [hidden(10, 1_766_000_000), hidden(11, 1_766_000_001)];
-        let text = write_hidden(&all);
-        assert_eq!(read_hidden(&text), all);
-        // Half a line after a crash, and nonsense.
-        assert_eq!(read_hidden(&text[..text.len() - 6]), all[..1]);
-        assert_eq!(read_hidden("10 1\n10 1 2 3\nx 1 2\n\n-1 1 2"), []);
-    }
-
-    #[test]
     fn memory_of_files_is_free() {
         let pages = Pages {
             internal: 100,
@@ -307,5 +284,23 @@ mod tests {
         assert_eq!(cpu_percent(500_000_000, (1, 1), 1., 4), 12.5);
         assert_eq!(cpu_percent(u64::MAX, (1, 1), 1., 4), 100.);
         assert_eq!(cpu_percent(1, (1, 1), 0., 4), 0.);
+    }
+
+    #[test]
+    fn graphics_belong_to_who_draws() {
+        assert_eq!(pid_of("pid 4711, RobloxPlayer"), Some(4711));
+        assert_eq!(pid_of("pid 1, a, b"), Some(1));
+        for other in ["", "pid", "pid x, y", "4711, RobloxPlayer", "pid 4711"] {
+            assert_eq!(pid_of(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn graphics_are_part_of_the_time_that_passed() {
+        assert_eq!(gpu_percent(1_000_000_000, 1_500_000_000, 2.), 25.);
+        assert_eq!(gpu_percent(5, 5, 1.), 0.);
+        assert_eq!(gpu_percent(5, 1, 1.), 0.);
+        assert_eq!(gpu_percent(0, u64::MAX, 1.), 100.);
+        assert_eq!(gpu_percent(0, 5, 0.), 0.);
     }
 }

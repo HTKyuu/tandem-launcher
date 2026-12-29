@@ -560,8 +560,15 @@ impl TextSystem {
         params: &RenderGlyphParams,
         raster_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        self.platform_text_system
-            .rasterize_glyph(params, raster_bounds)
+        let (size, bytes) = self
+            .platform_text_system
+            .rasterize_glyph(params, raster_bounds)?;
+        // Changed for Tandem Launcher: the one of Linux returns the glyph as large as it
+        // is, whatever the bounds are, so it doesn't have the border of `raster_bounds`.
+        match cfg!(target_os = "linux") {
+            true => Ok((size, crate::drawn::with_border(size, bytes))),
+            false => Ok((size, bytes)),
+        }
     }
 
     /// Returns the dilation level to use for a glyph painted in the given color.

@@ -1,6 +1,6 @@
 [package]
 name = "tandem-launcher"
-version = "0.12.0"
+version = "0.13.0"
 description = "Starts several Roblox accounts side by side"
 license = "PolyForm-Noncommercial-1.0.0"
 edition = "2024"
@@ -9,6 +9,10 @@ publish = false
 [features]
 # Runs the window with made-up accounts and without touching Roblox, see src/demo.rs.
 demo = ["gpui/test-support", "gpui_platform/test-support"]
+# Linux only: keys and clicks in Sober. Without this in `default` there are none. See
+# src/platform/linux/sober.rs.
+default = ["sober-automations"]
+sober-automations = []
 
 [build-dependencies]
 embed-resource = "3"
@@ -102,6 +106,18 @@ objc2-service-management = "0.3"
 objc2-web-kit = "0.3"
 raw-window-handle = "0.6"
 security-framework = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+chacha20poly1305 = "0.10"
+futures-lite = "2"
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+ksni = { version = "0.4", default-features = false, features = ["blocking", "zruntime"] }
+libc = "0.2"
+libloading = "0.8"
+# With the same features as in GPUI: another runtime would change zbus for it too.
+oo7 = { version = "0.7", default-features = false, features = ["async-std", "native_crypto"] }
+raw-window-handle = "0.6"
+x11rb = { version = "0.13", features = ["composite", "res", "xtest"] }
 
 [dev-dependencies]
 chacha20poly1305 = "0.10"

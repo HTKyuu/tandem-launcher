@@ -2,9 +2,27 @@
 //! made smaller and moved as a whole, and text and icons can have a glow.
 
 use crate::{
-    Bounds, ContentMask, Hsla, Pixels, Point, Primitive, Scene, ScaledPixels, SpriteAnimation,
-    TransformationMatrix, Window, point, px,
+    Bounds, ContentMask, DevicePixels, Hsla, Pixels, Point, Primitive, Scene, ScaledPixels, Size,
+    SpriteAnimation, TransformationMatrix, Window, point, px,
 };
+
+/// Puts one empty pixel around a glyph. `size` is the one with it.
+pub(crate) fn with_border(size: Size<DevicePixels>, glyph: Vec<u8>) -> Vec<u8> {
+    let (wide, high) = (size.width.0.max(0) as usize, size.height.0.max(0) as usize);
+    let (inner_wide, inner_high) = (wide.saturating_sub(2), high.saturating_sub(2));
+    let inside = inner_wide * inner_high;
+    // One byte for each pixel or four.
+    if inside == 0 || glyph.len() % inside != 0 {
+        return glyph;
+    }
+    let depth = glyph.len() / inside;
+    let mut all = vec![0; wide * high * depth];
+    for (row, line) in glyph.chunks_exact(inner_wide * depth).enumerate() {
+        let start = ((row + 1) * wide + 1) * depth;
+        all[start..start + line.len()].copy_from_slice(line);
+    }
+    all
+}
 
 /// How everything painted inside [`Window::with_drawn`] is changed.
 #[derive(Clone, Copy, Debug)]
@@ -238,5 +256,22 @@ impl Window {
 impl Scene {
     pub(crate) fn drawn(&self) -> Option<Drawn> {
         self.drawn
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::size;
+
+    #[test]
+    fn a_glyph_gets_an_empty_border() {
+        let around = |wide: i32, high: i32| size(DevicePixels(wide), DevicePixels(high));
+        let glyph = with_border(around(4, 3), vec![1, 2]);
+        assert_eq!(glyph, [0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0]);
+        let colored = with_border(around(3, 3), vec![1, 2, 3, 4]);
+        assert_eq!(colored.len(), 36);
+        assert_eq!(colored[16..20], [1, 2, 3, 4]);
+        assert_eq!(colored.iter().filter(|&&byte| byte != 0).count(), 4);
     }
 }

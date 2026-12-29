@@ -7,7 +7,7 @@ use super::notices;
 use crate::log_reader::{LONGEST_REASON, shortened};
 use crate::log_view::Hide;
 use crate::model::{Account, Game, Saved, Settings};
-use crate::platform::{LockState, Permission};
+use crate::platform::{LockState, Permission, RuntimeState};
 use crate::sessions::automations::Progress;
 use crate::sessions::{Phase, Running};
 
@@ -22,6 +22,8 @@ pub struct Snapshot {
     pub windows_transparency: bool,
     /// What the person still has to allow, see `Permission`.
     pub missing: Vec<Permission>,
+    /// None where Roblox runs by itself.
+    pub runtime: Option<RuntimeState>,
     pub lock: LockState,
     pub running: Vec<RunningAccount>,
     /// Those that are on.

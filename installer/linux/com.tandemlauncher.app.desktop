@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Tandem Launcher
+GenericName=Roblox launcher
+Comment=Play Roblox with several accounts
+Exec=tandem-launcher
+Icon=com.tandemlauncher.app
+Terminal=false
+Categories=Game;
+Keywords=roblox;accounts;sober;cordial;
+StartupNotify=true
+StartupWMClass=com.tandemlauncher.app

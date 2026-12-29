@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 
 const run = (program, ...args) =>
   execFileSync(program, args, { encoding: "utf8", maxBuffer: 1e9 });
-const TARGETS = ["x86_64-pc-windows-msvc", "aarch64-apple-darwin", "x86_64-apple-darwin"];
+const TARGETS = ["x86_64-pc-windows-msvc", "aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu"];
 const OWN = "tandem-launcher";
 
 /** The license texts in a folder, each trimmed so that equal ones can be found. */
@@ -23,11 +23,12 @@ function missingTexts() {
   const own = (file) => readFileSync(`scripts/licenses/${file}`, "utf8").trim();
   return {
     ...Object.fromEntries(
-      ["accesskit", "accesskit_consumer", "accesskit_macos", "accesskit_windows"].map((name) => [
+      ["accesskit", "accesskit_atspi_common", "accesskit_consumer", "accesskit_macos", "accesskit_unix", "accesskit_windows"].map((name) => [
         name,
         [own("accesskit.txt"), own("accesskit-chromium.txt")],
       ]),
     ),
+    harfrust: [own("harfrust.txt")],
     pathfinder_geometry: [own("pathfinder.txt")],
     pathfinder_simd: [own("pathfinder.txt")],
     lyon_geom: [own("lyon.txt")],
@@ -36,7 +37,10 @@ function missingTexts() {
     profiling: [own("profiling.txt")],
     "profiling-procmacros": [own("profiling.txt")],
     seahash: [own("seahash.txt")],
+    spirv: [own("rspirv.txt")],
     taffy: [own("taffy.txt")],
+    "zed-xim-ctext": [own("xim.txt")],
+    "zed-xim-parser": [own("xim.txt")],
     "webview2-com": [own("webview2-rs.txt")],
     "webview2-com-macros": [own("webview2-rs.txt")],
     // Also has Microsoft's own code in it.
@@ -78,6 +82,15 @@ parts.push({
   license: "OFL-1.1",
   url: "https://github.com/simpals/onest",
   texts: texts("assets/fonts"),
+});
+
+// Only the AppImage has it, as its first part. See scripts/linux/package.sh.
+parts.push({
+  name: "AppImage runtime",
+  version: "20251108",
+  license: "MIT, with parts under others",
+  url: "https://github.com/AppImage/type2-runtime/tree/20251108",
+  texts: ["appimage-runtime.txt", "libfuse.txt"].map((file) => readFileSync(`scripts/licenses/${file}`, "utf8").replace(/\r\n/g, "\n").trim()),
 });
 
 const others = missingTexts();

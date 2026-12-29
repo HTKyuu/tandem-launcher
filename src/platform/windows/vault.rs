@@ -9,7 +9,7 @@ use windows::Win32::Security::Cryptography::{
 use windows::core::PCWSTR;
 
 /// Windows never asks the person, so there is nothing to do first.
-pub fn unlock(_make: bool) {}
+pub fn unlock(_make: bool, _has_logins: bool) {}
 
 /// Whether the logins are there but can't be read now.
 pub fn is_locked() -> bool {

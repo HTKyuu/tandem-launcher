@@ -2,6 +2,11 @@
 
 use crate::platform::Permission;
 
+/// Why nobody can allow it, if that is so.
+pub fn why_not(_: Permission) -> Option<&'static str> {
+    None
+}
+
 pub fn has(_: Permission) -> bool {
     true
 }

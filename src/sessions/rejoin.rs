@@ -279,7 +279,10 @@ impl<S: Starter + 'static> Inner<S> {
         error: Option<PlayError>,
         notices: &Notices,
     ) {
-        let Some(error @ (PlayError::LoginExpired | PlayError::NotInstalled)) = error else {
+        let Some(
+            error @ (PlayError::LoginExpired | PlayError::NotInstalled | PlayError::Because(_)),
+        ) = error
+        else {
             return self.try_next(run, error == Some(PlayError::NoConnection), notices);
         };
         let user_id = self.change(|entries| {

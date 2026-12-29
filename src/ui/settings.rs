@@ -9,11 +9,12 @@ use super::dock::small_button;
 use super::parts::{BOLD, MEDIUM, Pressed, Scale, Slide, Slider, choice, on_off};
 use super::store::Change;
 use super::{Listener, Root};
-use crate::model::{Closing, FpsCap, MemoryWarning, Settings, StartCooldown};
+use crate::model::{Closing, FpsCap, MemoryWarning, Runtime, Settings, StartCooldown};
 use crate::model::{Style, Theme, Windows};
+use crate::platform::quiet::ram_limit_hint;
 use crate::platform::shell::glass;
 use crate::platform::{ABILITIES, AUTOSTART, Abilities, Behind, IS_EXPERIMENTAL};
-use crate::platform::{NAME, NO_GLASS, TRAY};
+use crate::platform::{Installed, NAME, NO_GLASS, Permission, TRAY};
 
 /// The state with the new autostart comes within this time after the answer.
 const REPORTED: Duration = Duration::from_millis(500);
@@ -169,6 +170,15 @@ impl Root {
             |at| Change::Windows([Windows::HideAll, Windows::OnlyMain, Windows::ShowAll][at]),
             cx,
         );
+        let sound = pick(
+            "sound",
+            "Roblox sound",
+            None,
+            vec!["Unmuted", "Muted"],
+            now.muted.into(),
+            |at| Change::Muted(at == 1),
+            cx,
+        );
         let cooldown = pick(
             "cooldown",
             "Start cooldown",
@@ -227,6 +237,20 @@ impl Root {
             cx,
         );
 
+        // Only where Roblox doesn't run by itself.
+        let runtime = self.store.state().and_then(|state| state.runtime);
+        let runtime = runtime.map(|state| {
+            const NAME_OF_IT: &str = "Open Roblox with";
+            let (choices, texts) = runtimes(state.installed, now.runtime);
+            let at = choices.iter().position(|one| *one == now.runtime);
+            let at = at.unwrap_or_default();
+            let choose = cx.listener(move |root, at: &usize, window, cx| {
+                root.change(Change::Runtime(choices[*at]), window, cx);
+            });
+            self.row(NAME_OF_IT, state.hint)
+                .child(choice("runtime", NAME_OF_IT, &c, texts, at, choose))
+        });
+
         let start = cx.listener(|root, on: &bool, _, cx| root.switch_autostart(*on, cx));
         let start =
             self.row(AUTOSTART, None)
@@ -283,12 +307,25 @@ impl Root {
             Change::PotatoGraphics,
             cx,
         );
+        let save_ram = switch(
+            "save-ram",
+            "Save RAM on macOS",
+            Some("Hidden only"),
+            now.save_ram,
+            Change::SaveRam,
+            cx,
+        );
+        let refused = now.potato_graphics.then_some(Permission::Flags);
+        let refused = refused.and_then(|flags| self.ask_row(flags, &c, cx));
+        let potato = potato.children(refused.map(|row| row.w_full()));
         let transparency = self.transparency_row(&now, cx);
         let ram = self.ram_row(&now, cx);
         // Not what the system can't do anyway.
         let potato = ABILITIES.graphics_flags.then_some(potato);
         let ram = ABILITIES.ram_limit.then_some(ram);
-        let performance = potato.into_iter().chain([fps]).chain(ram).chain([memory]);
+        let save_ram = ABILITIES.save_ram.then_some(save_ram);
+        let performance = potato.into_iter().chain([fps]);
+        let performance = performance.chain(ram).chain(save_ram).chain([memory]);
         let differences: Vec<Div> = differences(ABILITIES, IS_EXPERIMENTAL)
             .into_iter()
             .map(|line| div().py(px(4.)).text_color(c.mute).child(line))
@@ -305,7 +342,10 @@ impl Root {
             .child(part(
                 "Roblox",
                 false,
-                vec![windows, cooldown, same_server, rejoin],
+                runtime
+                    .into_iter()
+                    .chain([windows, sound, cooldown, same_server, rejoin])
+                    .collect(),
                 &c,
             ))
             .child(part("Performance", false, performance.collect(), &c))
@@ -378,7 +418,7 @@ impl Root {
             Some(mb) => format!("{mb} MB"),
             None => "Off".to_owned(),
         };
-        self.row("RAM limit", Some("Hidden only")).child(Slider {
+        self.row("RAM limit", Some(ram_limit_hint())).child(Slider {
             id: "ram",
             label: "RAM limit".into(),
             colors: self.look.page,
@@ -395,6 +435,27 @@ impl Root {
     }
 }
 
+/// What a person can choose, with the texts for it: only what is installed, and what
+/// they have chosen, or nobody could see what is wrong with it.
+fn runtimes(installed: Installed, chosen: Runtime) -> (Vec<Runtime>, Vec<&'static str>) {
+    let is_there = |one: Runtime| installed[one as usize];
+    let mut choices = Runtime::ALL.to_vec();
+    choices.retain(|&one| one == Runtime::Auto || one == chosen || is_there(one));
+    let automatic = match Runtime::ALL.into_iter().find(|&one| is_there(one)) {
+        Some(Runtime::Sober) => "Automatic (Sober)",
+        Some(Runtime::Cordial) => "Automatic (Cordial)",
+        Some(Runtime::Nightcap) => "Automatic (Nightcap)",
+        Some(Runtime::Mocktail) => "Automatic (Mocktail)",
+        Some(Runtime::Auto) | None => Runtime::Auto.name(),
+    };
+    let text = |one: &Runtime| match one {
+        Runtime::Auto => automatic,
+        one => one.name(),
+    };
+    let texts = choices.iter().map(text).collect();
+    (choices, texts)
+}
+
 /// What is not as on Windows, for the person to read. Nothing on Windows.
 fn differences(abilities: Abilities, is_experimental: bool) -> Vec<String> {
     let mut lines = Vec::new();
@@ -404,7 +465,6 @@ fn differences(abilities: Abilities, is_experimental: bool) -> Vec<String> {
     let missing: Vec<&str> = [
         (abilities.graphics_flags, "potato graphics"),
         (abilities.ram_limit, "a RAM limit"),
-        (abilities.mute, "muting hidden accounts"),
     ]
     .into_iter()
     .filter_map(|(is_there, name)| (!is_there).then_some(name))
@@ -445,22 +505,41 @@ mod tests {
     fn the_settings_say_what_a_system_cant_do() {
         let all = Abilities {
             graphics_flags: true,
+            vulkan: true,
             ram_limit: true,
-            mute: true,
+            save_ram: false,
             unseen_visits: true,
         };
         assert!(differences(all, false).is_empty());
-        let some = Abilities { mute: false, ..all };
+        let some = Abilities {
+            graphics_flags: false,
+            ..all
+        };
         assert_eq!(
             differences(some, false),
-            ["Not possible here: muting hidden accounts."]
+            ["Not possible here: potato graphics."]
         );
         let none = Abilities {
             graphics_flags: false,
+            vulkan: false,
             ram_limit: false,
-            mute: false,
+            save_ram: false,
             unseen_visits: false,
         };
         assert_eq!(differences(none, true).len(), 3);
+    }
+
+    #[test]
+    fn only_what_is_installed_can_be_chosen() {
+        let texts = |installed, chosen| runtimes(installed, chosen).1;
+        let [nothing, both] = [[false; 5], [false, false, true, true, false]];
+        assert_eq!(texts(nothing, Runtime::Auto), ["Automatic"]);
+        let expected = ["Automatic (Cordial)", "Cordial", "Nightcap"];
+        assert_eq!(texts(both, Runtime::Auto), expected);
+        assert_eq!(texts(both, Runtime::Nightcap), expected);
+        // It was removed after the person had chosen it.
+        let expected = ["Automatic (Cordial)", "Sober", "Cordial", "Nightcap"];
+        assert_eq!(texts(both, Runtime::Sober), expected);
+        assert_eq!(runtimes(both, Runtime::Sober).0[1], Runtime::Sober);
     }
 }

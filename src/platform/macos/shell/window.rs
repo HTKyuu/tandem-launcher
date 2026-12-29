@@ -3,9 +3,11 @@
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use block2::RcBlock;
 use gpui::Window;
+use image::RgbaImage;
 use objc2::MainThreadOnly;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
@@ -19,6 +21,16 @@ thread_local! {
     /// Whether the window is on its way out of full screen, to be hidden then. Only on
     /// the main thread.
     static HIDES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The app brings its own.
+pub fn icon() -> Option<Arc<RgbaImage>> {
+    None
+}
+
+/// Whether `show` and activating are enough to see it again.
+pub fn can_come_back(_: &Window) -> bool {
+    true
 }
 
 pub fn hide(window: &Window) {

@@ -1,14 +1,18 @@
 //! What means the same on every system.
 
+use crate::model::Runtime;
+
 /// What a system lets the launcher do. See `ABILITIES` in the folder of each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Abilities {
-    /// Roblox reads the graphics flags of a file that isn't part of its program.
+    /// Roblox reads its graphics flags from a file that may be written.
     pub graphics_flags: bool,
+    /// Roblox can draw with Vulkan instead, and needs less memory with it.
+    pub vulkan: bool,
     /// The RAM of a program can be limited.
     pub ram_limit: bool,
-    /// A single program can be muted.
-    pub mute: bool,
+    /// A Roblox that starts can be told to need less RAM. Only where it can't be limited.
+    pub save_ram: bool,
     /// Keys and clicks reach a hidden window without anybody seeing it. Otherwise it
     /// shows up for a moment.
     pub unseen_visits: bool,
@@ -21,7 +25,25 @@ pub enum Permission {
     Input,
     /// To show a picture of a Roblox window.
     Pictures,
+    /// To write the file with the flags, which is in Roblox's app. Nobody can ask
+    /// whether that is allowed, so it counts as missing once it was refused.
+    Flags,
 }
+
+/// The program that Roblox runs in, where there is no Roblox for the system itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuntimeState {
+    /// Of the one that is used. None if there is none.
+    pub name: Option<&'static str>,
+    /// What the person should know about it.
+    pub hint: Option<&'static str>,
+    /// Why no second account can be open. None if there can be several.
+    pub only_one: Option<&'static str>,
+    pub installed: Installed,
+}
+
+/// Which programs of `Runtime` are there, in its order.
+pub type Installed = [bool; Runtime::ALL.len()];
 
 /// Whether several Roblox windows can be open side by side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

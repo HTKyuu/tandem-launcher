@@ -6,13 +6,14 @@
 //! back what they had. What was changed is noted in a file of the launcher
 //! first, so that the next launcher can undo it if this one can't.
 //!
-//! A client also saves the cap it started with whenever somebody uses it. So the
-//! person's own is looked after as long as such a client runs.
+//! A client also saves the cap, the volume and the window it started with whenever
+//! somebody uses it. So the person's own are looked after as long as such a client runs.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::{fs, io};
+use std::{fs, io, iter};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -30,7 +31,7 @@ const OTHERS: [&str; 2] = [
 /// Potato graphics: the lowest that the flags of Roblox's official list allow. It
 /// ignores those that aren't on the list, see
 /// https://devforum.roblox.com/t/allowlist-for-local-client-configuration-via-fast-flags/3966569
-const POTATO: [(&str, &str); 13] = [
+pub(crate) const POTATO: [(&str, &str); 13] = [
     ("DFIntDebugFRMQualityLevelOverride", "1"),
     ("DFFlagTextureQualityOverrideEnabled", "True"),
     ("DFIntTextureQualityOverride", "0"),
@@ -48,13 +49,64 @@ const POTATO: [(&str, &str); 13] = [
     ("DFIntCSGLevelOfDetailSwitchingDistanceL23", "0"),
     ("DFIntCSGLevelOfDetailSwitchingDistanceL34", "0"),
 ];
-const FPS_CAP: (&str, &str) = (r#"<int name="FramerateCap">"#, "</int>");
+
+/// A setting in Roblox's own file: what is in front of its value and behind it.
+type Setting = (&'static str, &'static str);
+const FPS_CAP: Setting = (r#"<int name="FramerateCap">"#, "</int>");
+/// All that a client plays. No flag of Roblox's official list is about sound.
+const VOLUMES: [Setting; 3] = [
+    (r#"<float name="MasterVolume">"#, "</float>"),
+    (r#"<float name="VoiceChatVolume">"#, "</float>"),
+    (r#"<float name="PartyVoiceVolume">"#, "</float>"),
+];
+const SILENT: &str = "0";
+const SIZE: Setting = (r#"<Vector2 name="StartScreenSize">"#, "</Vector2>");
+/// The window a client opens. The smaller it is, the less memory its pictures need. The
+/// size is first, because it tells whose window it is.
+const WINDOW: [Setting; 3] = [
+    SIZE,
+    (r#"<bool name="StartMaximized">"#, "</bool>"),
+    (r#"<bool name="Fullscreen">"#, "</bool>"),
+];
+/// Roblox's window can't be smaller on a Mac. Written as Roblox does it.
+const SMALLEST: &str = "\n\t\t\t\t<X>800</X>\n\t\t\t\t<Y>600</Y>\n\t\t\t";
+/// With its edges a client saves a little more than it got.
+const STILL_SMALL: (f64, f64) = (900., 700.);
 
 /// What was changed in Roblox's files, to undo it.
 #[derive(Default, Serialize, Deserialize)]
 struct Changes {
     flags: Option<Flags>,
-    cap: Option<Cap>,
+    #[serde(flatten)]
+    own: Own,
+}
+
+/// What the person has in Roblox's own settings, as far as it was changed.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Own {
+    cap: Option<Kept>,
+    /// As in `VOLUMES`. A note of an earlier version has none.
+    #[serde(default)]
+    volumes: [Option<Kept>; VOLUMES.len()],
+    /// As in `WINDOW`.
+    #[serde(default)]
+    window: [Option<Kept>; WINDOW.len()],
+}
+
+impl Own {
+    fn has(&self, setting: Setting) -> bool {
+        let mut each = self.clone();
+        each.each()
+            .any(|(one, kept)| one == setting && kept.is_some())
+    }
+
+    fn each(&mut self) -> impl Iterator<Item = (Setting, &mut Option<Kept>)> {
+        let volumes = VOLUMES.into_iter().zip(&mut self.volumes);
+        let window = WINDOW.into_iter().zip(&mut self.window);
+        iter::once((FPS_CAP, &mut self.cap))
+            .chain(volumes)
+            .chain(window)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,8 +117,9 @@ struct Flags {
     now: String,
 }
 
+/// One setting of the person.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
-struct Cap {
+struct Kept {
     /// This is the oldest settings file it is about.
     number: u32,
     /// The person's own.
@@ -83,6 +136,38 @@ pub struct Start {
     pub potato: bool,
     /// At most so many frames per second.
     pub fps: Option<u32>,
+    /// Without any sound.
+    pub muted: bool,
+    /// With all that makes a client need less memory on a Mac, see `processes` there.
+    /// Here it is a small window.
+    pub save_ram: bool,
+}
+
+impl Start {
+    /// Whether it needs anything in one of the files.
+    pub fn changes_files(&self) -> bool {
+        *self != Start::default()
+    }
+
+    /// What a setting has to be. None if it is up to the person.
+    fn value_of(&self, setting: Setting) -> Option<String> {
+        if setting == FPS_CAP {
+            return self.fps.map(|fps| fps.to_string());
+        }
+        if VOLUMES.contains(&setting) {
+            return self.muted.then(|| SILENT.to_owned());
+        }
+        let value = if setting == SIZE { SMALLEST } else { "false" };
+        self.save_ram.then(|| value.to_owned())
+    }
+}
+
+/// Whether the system didn't let the launcher write the flags the last time.
+static REFUSED: AtomicBool = AtomicBool::new(false);
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn flags_are_refused() -> bool {
+    REFUSED.load(Ordering::Relaxed)
 }
 
 pub struct Light {
@@ -105,9 +190,9 @@ impl Light {
     }
 
     /// For the next client that starts. `version` is the folder of its program,
-    /// without it there is only the frame limit. What doesn't work out is left as it
-    /// is: the client then only needs more. If the files are still changed for the
-    /// same, it doesn't touch them: others may be reading them.
+    /// without it there are only those in Roblox's own settings. What doesn't work out
+    /// is left as it is: the client then only needs more. If the files are still changed
+    /// for the same, it doesn't touch them: others may be reading them.
     pub fn prepare(&self, version: Option<&Path>, start: Start) {
         let mut starts = self.lock();
         let wanted = (version.map(Path::to_path_buf), start);
@@ -117,31 +202,57 @@ impl Light {
         let Ok(known) = with_retries(|| self.undo()) else {
             return;
         };
+        let (mut own, stuck) = known.unwrap_or_default();
+        let settings = newest_settings(&self.roblox);
+        if let Some((number, file)) = &settings {
+            // Roblox could just be writing it.
+            let text = with_retries(|| fs::read_to_string(file)).unwrap_or_default();
+            for (setting, kept) in own.each() {
+                if let Some(value) = start.value_of(setting)
+                    && let Some((_, before, _)) = value_in(&text, setting)
+                {
+                    *kept = Some(Kept::with(kept.take(), *number, before, value));
+                }
+            }
+        }
+        // Those that nobody lets it take away stay noted with what was there before.
+        let is_stuck = stuck.is_some();
+        let new = version.filter(|_| !is_stuck && (start.vulkan || start.potato));
+        let new = new.and_then(|version| with_flags(version.join(FLAGS), start));
         let changes = Changes {
-            flags: version
-                .filter(|_| start.vulkan || start.potato)
-                .and_then(|version| with_flags(version.join(FLAGS), start)),
-            cap: start
-                .fps
-                .and_then(|fps| {
-                    let (number, file) = newest_settings(&self.roblox)?;
-                    capped(number, &file, fps, known.as_ref())
-                })
-                .or(known),
+            flags: stuck.or(new),
+            own,
         };
         // Never changes what couldn't be undone.
         if self.write_note(&changes).is_err() {
             return;
         }
         *starts = Some(wanted);
-        if let Some(flags) = &changes.flags {
-            let _ = flags.file.parent().map(fs::create_dir_all);
-            let _ = write(&flags.file, flags.now.as_bytes());
+        if let Some(flags) = changes.flags.as_ref().filter(|_| !is_stuck) {
+            REFUSED.store(flags.write() == Err(Refused), Ordering::Relaxed);
         }
-        if let Some(fps) = start.fps
-            && let Some((_, file)) = newest_settings(&self.roblox)
-        {
-            let _ = change_cap(&file, |_| Some(fps.to_string()));
+        if let Some((_, file)) = settings {
+            let _ = change(&file, |setting, _| {
+                start.value_of(setting).filter(|_| changes.own.has(setting))
+            });
+        }
+    }
+
+    /// For a client that shares its files with nobody: they stay as they are until its
+    /// next start. First they get back what they had, and what the person chooses from
+    /// then on counts. Flags are up to what Roblox runs in.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn for_one(&self, start: Start) {
+        let start = Start {
+            vulkan: false,
+            potato: false,
+            ..start
+        };
+        self.put_back();
+        // The last client is gone.
+        self.forget();
+        if start.changes_files() {
+            self.prepare(None, start);
         }
     }
 
@@ -153,8 +264,8 @@ impl Light {
         with_retries(|| self.undo()).is_ok()
     }
 
-    /// Has to be called again and again while a client with a cap runs: it saves
-    /// its cap as the person's own whenever somebody uses it.
+    /// Has to be called again and again while a client runs that started with
+    /// any of its settings changed: it saves that as the person's own whenever somebody uses it.
     pub fn look_after(&self) {
         if self.lock().is_none() {
             let _ = self.undo();
@@ -170,10 +281,11 @@ impl Light {
         self.note.exists()
     }
 
-    /// Call it when no Roblox runs that could still save a cap.
+    /// Call it when no Roblox runs that could still save what it started with.
     pub fn forget(&self) {
         let starts = self.lock();
-        if starts.is_none() && self.undo().is_ok() {
+        let is_undone = |left: Option<Left>| left.is_none_or(|(_, stuck)| stuck.is_none());
+        if starts.is_none() && self.undo().is_ok_and(is_undone) {
             let _ = fs::remove_file(&self.note);
         }
     }
@@ -187,55 +299,123 @@ impl Light {
     }
 
     /// Leaves alone what somebody else has changed since. Fails if something is
-    /// still to be undone. Gives what a client could still change.
-    fn undo(&self) -> io::Result<Option<Cap>> {
+    /// still to be undone. Gives what is left.
+    fn undo(&self) -> io::Result<Option<Left>> {
         let note = match fs::read(&self.note) {
             Ok(note) => note,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let Ok(Changes { flags, cap }) = serde_json::from_slice(&note) else {
+        let Ok(Changes { flags, own }) = serde_json::from_slice(&note) else {
             // Nobody can tell what it said, but a person may want to look.
             fs::rename(&self.note, self.note.with_extension("bad"))?;
             return Ok(None);
         };
         // The second one is also tried if the first one fails.
         let flags_undone = flags.as_ref().map_or(Ok(()), Flags::undo);
-        let known = cap.clone().map(|cap| self.undo_cap(cap)).transpose()?;
-        flags_undone?;
-        if known.is_none() {
+        let known = self.undo_settings(own.clone())?;
+        let had_flags = flags.is_some();
+        // Waiting doesn't help if the system refuses it. The rest goes on without.
+        let stuck = match flags_undone {
+            Err(error) if is_refused(&error) => {
+                REFUSED.store(true, Ordering::Relaxed);
+                flags
+            }
+            undone => undone.map(|()| None)?,
+        };
+        if known == Own::default() && stuck.is_none() {
             fs::remove_file(&self.note)?;
-        } else if flags.is_some() || known != cap {
-            self.write_note(&Changes {
-                flags: None,
-                cap: known.clone(),
-            })?;
+            return Ok(None);
         }
-        Ok(known)
+        if had_flags && stuck.is_none() || known != own {
+            let changes = Changes {
+                flags: stuck,
+                own: known,
+            };
+            self.write_note(&changes)?;
+            return Ok(Some((changes.own, changes.flags)));
+        }
+        Ok(Some((known, stuck)))
     }
 
-    fn undo_cap(&self, mut cap: Cap) -> io::Result<Cap> {
-        // Roblox may have gone on with a new file, and taken a cap along.
+    fn undo_settings(&self, mut own: Own) -> io::Result<Own> {
+        // Roblox may have gone on with a new file, and taken everything along.
         let mut files = settings_files(&self.roblox);
-        files.retain(|&(number, _)| number >= cap.number);
         files.sort();
-        for (_, file) in files {
-            let mut own = None;
-            change_cap(&file, |now| {
-                if cap.now.iter().any(|cap| cap == now) {
-                    return Some(cap.before.clone());
+        for (number, file) in files {
+            // Only what is in it once it could be written.
+            let mut found = own.clone();
+            // Both kinds of clients save that they aren't maximized. Only one is small.
+            let mut is_small_one = None;
+            change(&file, |setting, now| {
+                let mut each = found.each();
+                let (_, kept) = each.find(|(known, _)| *known == setting)?;
+                let kept = kept.as_mut().filter(|kept| number >= kept.number)?;
+                if setting == SIZE {
+                    is_small_one = Some(is_small(now));
                 }
-                own = Some(now.to_string());
+                let from_window = is_small_one.filter(|_| WINDOW.contains(&setting));
+                let is_known = || kept.now.iter().any(|one| one == now);
+                if from_window.unwrap_or_else(is_known) {
+                    return Some(kept.before.clone());
+                }
+                // The person has chosen another one meanwhile.
+                now.clone_into(&mut kept.before);
                 None
             })?;
-            // The person has chosen another one meanwhile.
-            cap.before = own.unwrap_or(cap.before);
+            own = found;
         }
-        Ok(cap)
+        Ok(own)
     }
 }
 
+impl Kept {
+    /// What is known already, with a start that gets `value`.
+    fn with(known: Option<Kept>, number: u32, before: &str, value: String) -> Kept {
+        let (oldest, mut now) = match known {
+            Some(known) => (known.number.min(number), known.now),
+            None => (number, Vec::new()),
+        };
+        if !now.contains(&value) {
+            now.push(value);
+        }
+        Kept {
+            number: oldest,
+            before: before.to_owned(),
+            now,
+        }
+    }
+}
+
+/// What a client could still change, and the flags that the system doesn't let the
+/// launcher take away.
+type Left = (Own, Option<Flags>);
+
+/// Whether macOS keeps the launcher from changing another app. Ordinary rights of files
+/// have another number, and nobody can allow those in the settings.
+fn is_refused(error: &io::Error) -> bool {
+    const NOT_PERMITTED: i32 = 1;
+    // No test can bring about the other one.
+    const NO_RIGHTS: i32 = 13;
+    let number = if cfg!(test) { NO_RIGHTS } else { NOT_PERMITTED };
+    cfg!(unix) && error.raw_os_error() == Some(number)
+}
+
+/// The system doesn't let the launcher do it.
+#[derive(Debug, PartialEq)]
+struct Refused;
+
 impl Flags {
+    /// What else doesn't work out doesn't matter.
+    fn write(&self) -> Result<(), Refused> {
+        let folder = self.file.parent().map_or(Ok(()), fs::create_dir_all);
+        let written = folder.and_then(|()| write(&self.file, self.now.as_bytes()));
+        match written {
+            Err(error) if is_refused(&error) => Err(Refused),
+            _ => Ok(()),
+        }
+    }
+
     fn undo(&self) -> io::Result<()> {
         match fs::read_to_string(&self.file) {
             Ok(now) if now == self.now => {}
@@ -294,43 +474,40 @@ fn settings_files(roblox: &Path) -> Vec<(u32, PathBuf)> {
     numbered.collect()
 }
 
-/// None if the file has no cap.
-fn capped(number: u32, file: &Path, fps: u32, known: Option<&Cap>) -> Option<Cap> {
-    let settings = fs::read_to_string(file).ok()?;
-    let before = cap_in(&settings)?.1.to_string();
-    let mut now = known.map_or(Vec::new(), |known| known.now.clone());
-    let fps = fps.to_string();
-    if !now.contains(&fps) {
-        now.push(fps);
-    }
-    Some(Cap {
-        number: known.map_or(number, |known| known.number.min(number)),
-        before,
-        now,
-    })
-}
-
-/// The frame limit, with what is in front of it and behind it.
-fn cap_in(settings: &str) -> Option<(&str, &str, &str)> {
-    let at = settings.find(FPS_CAP.0)? + FPS_CAP.0.len();
+/// The value of a setting, with what is in front of it and behind it.
+fn value_in(settings: &str, (open, close): Setting) -> Option<(&str, &str, &str)> {
+    let at = settings.find(open)? + open.len();
     let (front, rest) = settings.split_at(at);
-    let (cap, behind) = rest.split_at(rest.find(FPS_CAP.1)?);
-    Some((front, cap, behind))
+    let (value, behind) = rest.split_at(rest.find(close)?);
+    Some((front, value, behind))
 }
 
-/// Gives the frame limit what `change` makes of it, and changes nothing else.
-fn change_cap(file: &Path, change: impl FnOnce(&str) -> Option<String>) -> io::Result<()> {
-    let settings = match fs::read_to_string(file) {
+/// Whether a size could be that of a client that got the smallest one.
+fn is_small(size: &str) -> bool {
+    let side = |setting| value_in(size, setting)?.1.trim().parse::<f64>().ok();
+    let sides = side(("<X>", "</X>")).zip(side(("<Y>", "</Y>")));
+    sides.is_some_and(|(x, y)| x <= STILL_SMALL.0 && y <= STILL_SMALL.1)
+}
+
+/// Gives all settings that a start can change what `new` makes of them, all at once, and
+/// changes nothing else.
+fn change(file: &Path, mut new: impl FnMut(Setting, &str) -> Option<String>) -> io::Result<()> {
+    let before = match fs::read_to_string(file) {
         Ok(settings) => settings,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    let Some((front, now, behind)) = cap_in(&settings) else {
-        return Ok(());
-    };
-    match change(now) {
-        Some(new) if new != now => write(file, format!("{front}{new}{behind}").as_bytes()),
-        _ => Ok(()),
+    let mut settings = before.clone();
+    for setting in iter::once(FPS_CAP).chain(VOLUMES).chain(WINDOW) {
+        if let Some((front, now, behind)) = value_in(&settings, setting)
+            && let Some(value) = new(setting, now)
+        {
+            settings = format!("{front}{value}{behind}");
+        }
+    }
+    match settings == before {
+        true => Ok(()),
+        false => write(file, settings.as_bytes()),
     }
 }
 
@@ -383,6 +560,7 @@ mod tests {
                 vulkan: true,
                 potato: false,
                 fps: Some(fps),
+                ..Start::default()
             });
         }
 
@@ -411,8 +589,11 @@ mod tests {
         }
 
         fn save(&self, cap: &str) {
-            let saved = SETTINGS.replace("240", cap);
-            fs::write(self.path("GlobalBasicSettings_13.xml"), saved).unwrap();
+            self.write(&SETTINGS.replace("240", cap));
+        }
+
+        fn write(&self, settings: &str) {
+            fs::write(self.path("GlobalBasicSettings_13.xml"), settings).unwrap();
         }
     }
 
@@ -476,6 +657,7 @@ mod tests {
             vulkan: true,
             potato: true,
             fps: Some(15),
+            ..Start::default()
         });
         expected.remove("FFlagDebugGraphicsPreferD3D11");
         expected.insert(VULKAN.into(), "True".into());
@@ -532,6 +714,174 @@ mod tests {
         test.save("15");
         test.light.look_after();
         assert_eq!(test.settings(), SETTINGS.replace("240", "15"));
+    }
+
+    /// The settings of `Test`, with a volume of everything and one of voice chat.
+    fn loud(all: &str, voice: &str) -> String {
+        let volumes = format!(
+            "\t<float name=\"MasterVolume\">{all}</float>\r\n\
+             \t<float name=\"MasterVolumeStudio\">1</float>\r\n\
+             \t<float name=\"VoiceChatVolume\">{voice}</float>\r\n</roblox>"
+        );
+        SETTINGS.replace("</roblox>", &volumes)
+    }
+
+    const MUTED: Start = Start {
+        vulkan: false,
+        potato: false,
+        fps: None,
+        muted: true,
+        save_ram: false,
+    };
+
+    /// The settings of `Test`, with a window.
+    fn sized(x: &str, y: &str, is_maximized: bool) -> String {
+        let window = format!(
+            "\t<bool name=\"Fullscreen\">false</bool>\n\
+             \t<bool name=\"StartMaximized\">{is_maximized}</bool>\n\
+             \t<Vector2 name=\"StartScreenPosition\">\n\t\t\t\t<X>7</X>\n\t\t\t\t<Y>8</Y>\n\t\t\t</Vector2>\n\
+             \t<Vector2 name=\"StartScreenSize\">\n\t\t\t\t<X>{x}</X>\n\t\t\t\t<Y>{y}</Y>\n\t\t\t</Vector2>\n</roblox>"
+        );
+        SETTINGS.replace("</roblox>", &window)
+    }
+
+    #[test]
+    fn one_that_saves_ram_opens_small_and_the_person_gets_their_window_back() {
+        let test = Test::new();
+        let own = sized("1920", "1080", true);
+        test.write(&own);
+        let start = Start {
+            save_ram: true,
+            ..Start::default()
+        };
+        test.start(start);
+        assert_eq!(test.settings(), sized("800", "600", false));
+        assert!(!test.flags_file().exists());
+        assert!(test.light.put_back());
+        assert_eq!(test.settings(), own);
+
+        // Somebody uses it, and it saves its window with the edges.
+        test.write(&sized("816.5", "638", false));
+        test.light.look_after();
+        assert_eq!(test.settings(), own);
+
+        // The person makes the window of a shown one smaller.
+        let chosen = sized("1280", "720", true);
+        test.write(&chosen);
+        test.light.look_after();
+        assert_eq!(test.settings(), chosen);
+        test.start(start);
+        test.write(&sized("800", "628", false));
+        // The launcher was closed meanwhile.
+        Test::launcher(&test.dir).put_back();
+        assert_eq!(test.settings(), chosen);
+    }
+
+    #[test]
+    fn a_person_can_leave_full_screen_while_one_that_saves_ram_runs() {
+        let test = Test::new();
+        let own = sized("1920", "1080", true);
+        test.write(&own);
+        test.start(Start {
+            save_ram: true,
+            ..Start::default()
+        });
+        assert!(test.light.put_back());
+
+        let full = |settings: String| {
+            let off = r#"<bool name="Fullscreen">false"#;
+            settings.replace(off, r#"<bool name="Fullscreen">true"#)
+        };
+        let smaller = sized("1280", "720", false);
+        for chosen in [full(own.clone()), own, smaller.clone()] {
+            test.write(&chosen);
+            test.light.look_after();
+            assert_eq!(test.settings(), chosen);
+        }
+        // The hidden one was shown, and somebody made it full screen for a moment.
+        test.write(&full(sized("800", "600", false)));
+        test.light.look_after();
+        assert_eq!(test.settings(), smaller);
+        test.light.forget();
+        assert_eq!(test.settings(), smaller);
+    }
+
+    #[test]
+    fn settings_without_a_window_stay_as_they_are() {
+        let test = Test::new();
+        test.start(Start {
+            save_ram: true,
+            ..Start::default()
+        });
+        assert_eq!(test.settings(), SETTINGS);
+        assert!(test.light.put_back());
+        assert!(test.is_as_before());
+    }
+
+    #[test]
+    fn a_muted_one_finds_no_volume_and_the_person_gets_theirs_back() {
+        let test = Test::new();
+        let own = loud("0.800000012", "1");
+        test.write(&own);
+        test.start(MUTED);
+        assert!(test.light.is_prepared());
+        assert_eq!(test.settings(), loud("0", "0"));
+        assert!(!test.flags_file().exists());
+        assert!(test.light.put_back());
+        assert_eq!(test.settings(), own);
+
+        // Somebody uses it, and it saves what it started with.
+        test.write(&loud("0", "0"));
+        test.light.look_after();
+        assert_eq!(test.settings(), own);
+        // A person makes it louder in Roblox itself.
+        test.write(&loud("0.5", "0"));
+        test.light.look_after();
+        assert_eq!(test.settings(), loud("0.5", "1"));
+
+        // One with sound and a cap is next. The muted one still runs.
+        test.prepare(15);
+        assert_eq!(test.settings(), loud("0.5", "1").replace("240", "15"));
+        test.light.put_back();
+        test.write(&loud("0", "0").replace("240", "15"));
+        Test::launcher(&test.dir).put_back();
+        assert_eq!(test.settings(), loud("0.5", "1"));
+        test.light.forget();
+        assert!(!test.light.is_noted());
+    }
+
+    #[test]
+    fn a_note_of_an_earlier_version_is_still_understood() {
+        let test = Test::new();
+        test.save("15");
+        let note = r#"{"flags":null,"cap":{"number":13,"before":"240","now":["15"]}}"#;
+        fs::write(test.path("note"), note).unwrap();
+        assert!(test.light.put_back());
+        assert!(test.is_as_before());
+    }
+
+    #[test]
+    fn one_with_files_of_its_own_keeps_them_until_its_next_start() {
+        let test = Test::new();
+        test.write(&loud("1", "1"));
+        let start = Start {
+            potato: true,
+            ..MUTED
+        };
+        test.light.for_one(start);
+        // Every start has a new one.
+        let light = Test::launcher(&test.dir);
+        assert_eq!(test.settings(), loud("0", "0"));
+        light.for_one(Start {
+            muted: false,
+            ..start
+        });
+        assert_eq!(test.settings(), loud("1", "1"));
+
+        // Now the person turns it off in Roblox themself.
+        test.write(&loud("0", "0"));
+        Test::launcher(&test.dir).for_one(Start::default());
+        assert_eq!(test.settings(), loud("0", "0"));
     }
 
     #[test]
@@ -684,6 +1034,58 @@ mod tests {
         assert_eq!(fs::read_to_string(test.flags_file()).unwrap(), "{}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn it_is_known_if_the_system_lets_nobody_write_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let potato = Start {
+            potato: true,
+            ..Start::default()
+        };
+        let flags = with_flags(folder.path().join(FLAGS), potato).unwrap();
+        let allow = |mode| fs::set_permissions(folder.path(), fs::Permissions::from_mode(mode));
+        allow(0o500).unwrap();
+        assert_eq!(flags.write(), Err(Refused));
+        // Nothing is left to be put back.
+        flags.undo().unwrap();
+        allow(0o700).unwrap();
+        assert_eq!(flags.write(), Ok(()));
+        assert!(flags.file.is_file());
+        flags.undo().unwrap();
+        assert!(!folder.path().join("ClientSettings").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flags_that_have_to_stay_keep_nothing_else_from_working() {
+        use std::os::unix::fs::PermissionsExt;
+        let test = Test::new();
+        let potato = Start {
+            potato: true,
+            ..Start::default()
+        };
+        test.start(potato);
+        let folder = test.flags_file().parent().unwrap().to_path_buf();
+        let allow = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode));
+        allow(0o500).unwrap();
+        assert!(test.light.put_back());
+        test.light.forget();
+        assert!(test.light.is_noted());
+
+        // The next one gets its cap all the same.
+        test.start(Start {
+            fps: Some(15),
+            ..Start::default()
+        });
+        assert!(test.settings().contains(r#""FramerateCap">15<"#));
+        assert!(test.light.put_back());
+        allow(0o700).unwrap();
+        assert!(test.light.put_back());
+        test.light.forget();
+        assert!(test.is_as_before() && !test.light.is_noted());
+    }
+
     #[test]
     fn without_a_version_only_the_frames_are_limited() {
         let test = Test::new();
@@ -691,6 +1093,7 @@ mod tests {
             vulkan: true,
             potato: true,
             fps: Some(30),
+            ..Start::default()
         };
         test.light.prepare(None, start);
         assert_eq!(test.settings(), SETTINGS.replace("240", "30"));

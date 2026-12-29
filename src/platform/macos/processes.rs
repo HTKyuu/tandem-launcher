@@ -19,8 +19,8 @@ use tokio::time::{Instant, sleep};
 
 use super::plain::is_program;
 use crate::model::Secret;
-use crate::platform::starting::new_after;
 pub use crate::platform::starting::{Client, StartError};
+use crate::platform::starting::{Launch, new_after};
 
 pub(crate) const ROBLOX: &str = "RobloxPlayer";
 /// Runs while Roblox updates itself.
@@ -92,29 +92,34 @@ fn all_pids() -> Option<Vec<u32>> {
 /// Opens the link and returns the new Roblox client once it stays.
 ///
 /// Start one at a time: if Roblox updates itself, another process takes its place.
-pub async fn start(link: &Secret) -> Result<Client, StartError> {
-    let (pid, started) = new_after(|| list(ROBLOX), spawn(link)).await?;
+pub async fn start(launch: &Launch) -> Result<Client, StartError> {
+    let (pid, started) = new_after(|| list(ROBLOX), spawn(launch)).await?;
     Ok(Client {
         pid,
         is_direct: pid == started,
+        own_logs: Vec::new(),
+        first: None,
     })
 }
 
 /// Opens the link and takes the program that was started for the client. Several at
 /// once are no problem. Only right if the last one from `start` was direct.
-pub async fn start_directly(link: &Secret) -> Result<Client, StartError> {
-    let pid = spawn(link).await.ok_or(StartError::NotInstalled)?;
+pub async fn start_directly(launch: &Launch) -> Result<Client, StartError> {
+    let pid = spawn(launch).await.ok_or(StartError::NotInstalled)?;
     Ok(Client {
         pid,
         is_direct: true,
+        own_logs: Vec::new(),
+        first: None,
     })
 }
 
 /// Gives the process id of Roblox's program.
-async fn spawn(link: &Secret) -> Option<u32> {
-    let link = link.clone();
+async fn spawn(launch: &Launch) -> Option<u32> {
+    let link = launch.link.clone();
+    let save_ram = launch.files.save_ram;
     let spawning = spawn_blocking(move || {
-        let mut client = command(&program()?, &link).spawn().ok()?;
+        let mut client = command(&program()?, &link, save_ram).spawn().ok()?;
         let pid = client.id();
         // Otherwise it stays in the list after it has ended. A thread that only waits
         // costs next to nothing.
@@ -127,8 +132,10 @@ async fn spawn(link: &Secret) -> Option<u32> {
     spawning.await.ok().flatten()
 }
 
-/// It contains the link, so never print it.
-fn command(program: &Path, link: &Secret) -> Command {
+/// It contains the link, so never print it. With `save_ram` macOS lets the program draw
+/// one pixel where a sharp screen has four, and its memory goes back to the system as soon
+/// as it is free. Both are switches of macOS, Roblox stays as it is.
+fn command(program: &Path, link: &Secret, save_ram: bool) -> Command {
     let mut command = Command::new(program);
     command
         .arg("-protocolString")
@@ -136,6 +143,10 @@ fn command(program: &Path, link: &Secret) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if save_ram {
+        command.args(["-AppleMagnifiedMode", "YES"]);
+        command.env("MallocSpaceEfficient", "1");
+    }
     if let Some(folder) = program.parent() {
         command.current_dir(folder);
     }
@@ -175,9 +186,10 @@ pub fn newer_version(_: &Path, since: SystemTime) -> bool {
     there_since.is_ok_and(|at| u64::try_from(at).is_ok_and(|at| at >= since.as_secs()))
 }
 
-/// The flags are in Roblox's app, which isn't changed. See `ABILITIES`.
+/// The folder of the Roblox that `start` opens. It looks for its flags there, in its own
+/// app, and nowhere else. An update removes them with the rest.
 pub fn current_version() -> Option<PathBuf> {
-    None
+    Some(program()?.parent()?.to_path_buf())
 }
 
 /// Closes a Roblox client: first as Quit in its menu does, and if that takes too long
@@ -335,9 +347,22 @@ mod tests {
     #[test]
     fn the_link_is_an_argument_of_its_own() {
         let program = Path::new("/Applications/Roblox.app/Contents/MacOS/RobloxPlayer");
-        let command = command(program, &Secret::new("roblox-player:1+a b"));
+        let command = command(program, &Secret::new("roblox-player:1+a b"), false);
         let arguments: Vec<_> = command.get_args().collect();
         assert_eq!(arguments, ["-protocolString", "roblox-player:1+a b"]);
         assert_eq!(command.get_current_dir(), program.parent());
+        assert_eq!(command.get_envs().count(), 0);
+    }
+
+    #[test]
+    fn one_that_saves_ram_gets_the_switches_of_macos() {
+        let program = Path::new("/Applications/Roblox.app/Contents/MacOS/RobloxPlayer");
+        let command = command(program, &Secret::new("the-link"), true);
+        let arguments: Vec<_> = command.get_args().collect();
+        let expected = ["-protocolString", "the-link", "-AppleMagnifiedMode", "YES"];
+        assert_eq!(arguments, expected);
+        let around: Vec<_> = command.get_envs().collect();
+        let switch = ("MallocSpaceEfficient".as_ref(), Some("1".as_ref()));
+        assert_eq!(around, [switch]);
     }
 }

@@ -7,6 +7,7 @@ mod dock;
 mod draw;
 mod face;
 pub mod field;
+mod frame;
 mod friends;
 mod games;
 mod groups;
@@ -36,15 +37,15 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
     AnyElement, AnyView, App, ClipboardItem, Context, Div, FocusHandle, KeyDownEvent, MouseButton,
-    MouseDownEvent, Render, Role, ScrollHandle, SharedString, WeakEntity, Window,
-    WindowControlArea, div, prelude::*, px, relative,
+    MouseDownEvent, MouseMoveEvent, Render, Role, ScrollHandle, SharedString, Stateful, WeakEntity,
+    Window, WindowControlArea, div, prelude::*, px, relative,
 };
 
 use crate::app::snapshot::Snapshot;
 use crate::app::{Backend, Event};
 use crate::model::Account;
 use crate::platform::shell::glass;
-use crate::platform::{Behind, HAS_MENU_BAR};
+use crate::platform::{ASKS_IN_WINDOW, Behind, DRAWS_FRAME, HAS_MENU_BAR};
 use draw::{Glide, Spot, Spots, mark, moved};
 use icons::{Icon, icon};
 use menu::{Act, Menu};
@@ -121,6 +122,8 @@ pub struct Root {
     login_is_open: bool,
     /// The second click of a double-click hits nothing.
     ignores_double: bool,
+    /// Whether the title bar is pressed, but not moved yet.
+    holds_bar: bool,
     /// Whether anybody can see the window. Nothing is measured otherwise.
     is_seen: bool,
     is_ticking: bool,
@@ -142,6 +145,9 @@ pub fn prepare(cx: &mut App) {
         eprintln!("the font can't be used: {error}");
     }
     field::bind_keys(cx);
+    if ASKS_IN_WINDOW {
+        cx.set_prompt_builder(frame::ask);
+    }
 }
 
 impl Root {
@@ -210,6 +216,7 @@ impl Root {
             copied: HashMap::new(),
             login_is_open: false,
             ignores_double: false,
+            holds_bar: false,
             is_seen: true,
             is_ticking: false,
             is_measuring: false,
@@ -218,6 +225,23 @@ impl Root {
         };
         root.notices_active(window.is_window_active(), cx);
         root
+    }
+
+    /// What another window needs to go on in place of this one.
+    pub fn whereabouts(&self) -> (Option<Snapshot>, Tab) {
+        (self.store.state().cloned(), self.tab)
+    }
+
+    pub fn go_on(
+        &mut self,
+        (state, tab): (Option<Snapshot>, Tab),
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        if let Some(state) = state {
+            self.take(state, window, cx);
+        }
+        self.open_tab(tab, window, cx);
     }
 
     /// What comes from the backend. What has to do with the window itself is up to
@@ -681,6 +705,10 @@ impl Root {
 
     /// Whatever had the focus may be gone. Then nobody would hear a key.
     fn keep_focus(&mut self, window: &mut Window, cx: &mut Context<Root>) {
+        // A question over the window has it until it is answered.
+        if window.has_active_prompt() {
+            return;
+        }
         let now = window.focused(cx);
         // One that only just got it isn't on the last frame yet.
         let is_old = now.is_some() && now == self.last_focus;
@@ -703,7 +731,15 @@ impl Root {
             true => BESIDE_THE_LIGHTS,
             false => 18.5,
         };
-        let button = |id: &'static str, label: &'static str, shape, area| {
+        let (label, shape) = match is_maximized {
+            true => ("Restore", Icon::Restore),
+            false => ("Maximize", Icon::Maximize),
+        };
+        let bar = div()
+            .id("title-bar")
+            .when(DRAWS_FRAME, |bar| self.moves_window(bar, cx));
+        type Does = fn(&mut Root, &mut Window, &mut Context<Root>);
+        let button = |id: &'static str, label: &'static str, shape, area, does: Does| {
             icon_button(id, &c, label, shape)
                 .w(px(32.))
                 .h(px(30.))
@@ -711,14 +747,14 @@ impl Root {
                 .no_ring()
                 .occlude()
                 .window_control_area(area)
+                // Windows presses them itself.
+                .when(DRAWS_FRAME, |button| {
+                    button.on_press(cx.listener(move |root, _: &Pressed, window, cx| {
+                        does(root, window, cx);
+                    }))
+                })
         };
-        let (label, shape) = match is_maximized {
-            true => ("Restore", Icon::Restore),
-            false => ("Maximize", Icon::Maximize),
-        };
-        div()
-            .id("title-bar")
-            .flex_none()
+        bar.flex_none()
             .flex()
             .items_center()
             .gap(px(8.))
@@ -747,7 +783,7 @@ impl Root {
                     .child("Tandem Launcher"),
             )
             .child(faces)
-            .when(!HAS_MENU_BAR, |bar| {
+            .when(!HAS_MENU_BAR && frame::has_own_buttons(window), |bar| {
                 bar.child(
                     div()
                         .flex()
@@ -757,11 +793,50 @@ impl Root {
                             "Minimize",
                             Icon::Minimize,
                             WindowControlArea::Min,
+                            |_, window, _| window.minimize_window(),
                         ))
-                        .child(button("maximize", label, shape, WindowControlArea::Max))
-                        .child(button("close", "Close", Icon::X, WindowControlArea::Close)),
+                        .child(button(
+                            "maximize",
+                            label,
+                            shape,
+                            WindowControlArea::Max,
+                            |_, window, _| window.zoom_window(),
+                        ))
+                        .child(button(
+                            "close",
+                            "Close",
+                            Icon::X,
+                            WindowControlArea::Close,
+                            |root, window, cx| crate::window::close(window, &root.backend, cx),
+                        )),
                 )
             })
+    }
+
+    /// Makes the bar move the window, as people know it from other apps. That begins only
+    /// with a real move, or a double-click would never arrive.
+    fn moves_window(&self, bar: Stateful<Div>, cx: &mut Context<Root>) -> Stateful<Div> {
+        bar.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|root, event: &MouseDownEvent, window, _| {
+                root.holds_bar = event.click_count == 1;
+                if event.click_count == 2 {
+                    window.zoom_window();
+                }
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|root, _, _, _| root.holds_bar = false),
+        )
+        .on_mouse_down(MouseButton::Right, |event, window, _| {
+            window.show_window_menu(event.position);
+        })
+        .on_mouse_move(cx.listener(|root, event: &MouseMoveEvent, window, _| {
+            if std::mem::take(&mut root.holds_bar) && event.dragging() {
+                window.start_window_move();
+            }
+        }))
     }
 
     fn navigation(&mut self, cx: &mut Context<Root>) -> impl IntoElement + use<> {
@@ -931,7 +1006,8 @@ impl Render for Root {
             window.request_animation_frame();
         }
 
-        div()
+        let edges = frame::edges(window);
+        frame::framed(div(), window, &c)
             .id("root")
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Root::hear_key))
@@ -956,6 +1032,7 @@ impl Render for Root {
             .child(moved(base).glow(c.glow()))
             .children(above.into_iter().flatten())
             .children(notices)
+            .children(edges)
     }
 }
 

@@ -25,9 +25,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-use crate::platform::WindowSize;
+use super::sound;
+use crate::IDENTIFIER;
 use crate::platform::processes::{Process, ROBLOX, list};
-use crate::platform::visit;
+use crate::platform::{WindowSize, folders, visit};
 
 /// What Windows would keep in RAM at least. Roblox always has more.
 const LEAST_RAM: usize = 1024 * 1024;
@@ -39,6 +40,11 @@ pub enum WindowArea {
     /// It is minimized, and fills its screen once it is restored. That is the
     /// screen with this area, which it had before it was maximized.
     Maximized(RECT),
+}
+
+/// What the settings say below the limit.
+pub fn ram_limit_hint() -> &'static str {
+    "Hidden only"
 }
 
 /// A client, safe against a reused process id: keeps its handle open.
@@ -212,13 +218,13 @@ fn with_window(pids: &[u32], counts: impl Fn(HWND) -> bool) -> Vec<u32> {
 }
 
 /// Puts every hidden Roblox window back on the taskbar, makes one solid that was just
-/// visited and gives every client full power, for after a crash. Returns the clients that had a hidden one.
-pub fn show_leftovers() -> Vec<u32> {
-    show_leftovers_of(ROBLOX)
+/// visited and gives every client full power, for after a crash.
+pub fn show_leftovers() {
+    show_leftovers_of(ROBLOX);
+    sound::give_back(ROBLOX, folders::data().join(IDENTIFIER).join(sound::MARKER));
 }
 
-fn show_leftovers_of(name: &str) -> Vec<u32> {
-    let mut had_hidden = Vec::new();
+fn show_leftovers_of(name: &str) {
     let clients = list(name).unwrap_or_default();
     for client in clients
         .into_iter()
@@ -230,11 +236,7 @@ fn show_leftovers_of(name: &str) -> Vec<u32> {
         hidden.iter().copied().for_each(visit::solid_if_left);
         hidden.retain(|&window| is_hidden_by_us(window));
         minimize(&hidden);
-        if !hidden.is_empty() {
-            had_hidden.push(client.0.pid);
-        }
     }
-    had_hidden
 }
 
 /// Puts the windows on the taskbar, also hidden ones.

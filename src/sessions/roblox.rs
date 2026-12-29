@@ -21,15 +21,16 @@ use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use super::{Action, Notice, Notices, PlayError, Route, Started, Starter, now_ms};
 use crate::IS_REAL;
 use crate::light::{Light, Start};
-use crate::link::launch_link;
-use crate::log_reader::{LogEvent, Owner, find_log, find_log_of, find_older_log_of, follow};
+use crate::link::{Target, launch_link};
+use crate::log_reader::{
+    LogEvent, Owner, find_log, find_log_of, find_older_log_of, find_own_log, follow,
+};
 use crate::model::Secret;
 use crate::platform::drawing::Drawing;
 use crate::platform::processes::{self, StartError};
 use crate::platform::quiet;
-use crate::platform::sound::Sound;
 use crate::platform::visit;
-use crate::platform::{ABILITIES, ENDS_AT_ONCE, Press, folders};
+use crate::platform::{ABILITIES, Launch, OWN_FILES, PUTS_BACK_AT_END, Press, folders, runtimes};
 use crate::requests::{Requests, UnderWay};
 use crate::storage::{Store, with_retries};
 use crate::web::{Web, WebError};
@@ -101,13 +102,18 @@ pub trait System: Send + Sync {
         user_id: u64,
         notices: &Notices,
     ) -> impl Future<Output = Result<Secret, NoTicket>> + Send;
-    /// A `light` one needs less of the computer. If `files_are_changed` then,
-    /// `put_files_back` has to be called once it has started. For `quickly` see
+    /// What a client that is started now finds in Roblox's files. A light one needs less
+    /// of the computer.
+    fn files_for(&self, light: bool) -> Start;
+    /// The `link` leads to the `target`. If `files_are_changed` then, `put_files_back`
+    /// has to be called once it has started. For `quickly` see
     /// `processes::start_directly`.
     fn open(
         &self,
+        user_id: u64,
+        target: &Target,
+        files: Start,
         link: &Secret,
-        light: bool,
         quickly: bool,
     ) -> impl Future<Output = Result<processes::Client, StartError>> + Send;
     /// How long to wait at least between two that are opened.
@@ -129,22 +135,21 @@ pub trait System: Send + Sync {
     fn visit(&self, pid: u32, presses: Vec<Press>) -> impl Future<Output = bool> + Send;
     /// Those of the clients that have a visible window.
     fn visible(&self, pids: Vec<u32>) -> impl Future<Output = Vec<u32>> + Send;
-    /// See `Starter::mute_only`.
-    fn mute_only(&self, pids: Vec<u32>) -> impl Future<Output = bool> + Send;
     /// See `Light::look_after`. `light_runs` is whether a client runs that was opened
-    /// as a light one.
-    fn look_after_files(&self, light_runs: bool) -> impl Future<Output = ()> + Send;
+    /// as a light one. True as long as one could still change what is the person's own.
+    fn look_after_files(&self, light_runs: bool) -> impl Future<Output = bool> + Send;
     /// See `Drawing::keep`.
     fn keep_drawing(&self, pids: Vec<u32>) -> impl Future<Output = ()> + Send;
     /// See `Starter::show_leftovers`.
     fn show_leftovers(&self);
+    /// See `runtimes::signed_in`.
+    fn signed_in(&self, user_id: u64, is_right: bool) -> impl Future<Output = ()> + Send;
 }
 
 /// The real one. What differs between the systems is in `platform`.
 pub struct Computer {
     store: Arc<Store>,
     logins: Logins,
-    sound: Sound,
     light: Arc<Light>,
     drawing: Arc<Mutex<Drawing>>,
 }
@@ -154,20 +159,36 @@ impl System for Computer {
         self.logins.ticket(user_id, notices).await
     }
 
+    fn files_for(&self, light: bool) -> Start {
+        let settings = self.store.saved().settings;
+        Start {
+            vulkan: light && ABILITIES.vulkan,
+            potato: settings.potato_graphics && ABILITIES.graphics_flags,
+            fps: light.then(|| settings.fps_cap.into()),
+            muted: settings.muted,
+            save_ram: light && settings.save_ram && ABILITIES.save_ram,
+        }
+    }
+
     async fn open(
         &self,
+        user_id: u64,
+        target: &Target,
+        start: Start,
         link: &Secret,
-        light: bool,
         quickly: bool,
     ) -> Result<processes::Client, StartError> {
-        let settings = self.store.saved().settings;
-        let has_flags = ABILITIES.graphics_flags;
-        let start = Start {
-            vulkan: light && has_flags,
-            potato: settings.potato_graphics && has_flags,
-            fps: light.then(|| settings.fps_cap.into()),
+        let launch = Launch {
+            user_id,
+            target: target.clone(),
+            link: link.clone(),
+            files: start,
         };
-        if light || start.potato {
+        let has_flags = ABILITIES.graphics_flags;
+        if OWN_FILES {
+            return processes::start_directly(&launch).await;
+        }
+        if start.changes_files() {
             let files = self.light.clone();
             let prepare = move || {
                 let version = has_flags.then(processes::current_version).flatten();
@@ -178,9 +199,9 @@ impl System for Computer {
             self.put_files_back().await;
         }
         let opened = if quickly {
-            processes::start_directly(link).await
+            processes::start_directly(&launch).await
         } else {
-            processes::start(link).await
+            processes::start(&launch).await
         };
         if opened.is_err() {
             self.put_files_back().await;
@@ -267,11 +288,7 @@ impl System for Computer {
         look.await.unwrap_or_default()
     }
 
-    async fn mute_only(&self, pids: Vec<u32>) -> bool {
-        self.sound.mute_only(pids).await
-    }
-
-    async fn look_after_files(&self, light_runs: bool) {
+    async fn look_after_files(&self, light_runs: bool) -> bool {
         let files = self.light.clone();
         let look_after = move || {
             files.look_after();
@@ -284,6 +301,7 @@ impl System for Computer {
         if self.light.is_noted() {
             let _ = spawn_blocking(look_after).await;
         }
+        self.light.is_noted()
     }
 
     async fn keep_drawing(&self, pids: Vec<u32>) {
@@ -295,15 +313,16 @@ impl System for Computer {
         let _ = spawn_blocking(keep).await;
     }
 
+    async fn signed_in(&self, user_id: u64, is_right: bool) {
+        let _ = spawn_blocking(move || runtimes::signed_in(user_id, is_right)).await;
+    }
+
     fn show_leftovers(&self) {
         if !IS_REAL {
             return;
         }
         self.light.put_back();
-        let hidden = quiet::show_leftovers();
-        if !hidden.is_empty() {
-            self.sound.give_back(hidden);
-        }
+        quiet::show_leftovers();
     }
 }
 
@@ -441,10 +460,9 @@ impl Limit {
     }
 }
 
-/// The last client that was opened. It reads Roblox's files, which `light` ones find
-/// changed.
+/// The last client that was opened. It reads Roblox's files, which are as in `files`.
 struct Reading {
-    light: bool,
+    files: Start,
     began: Instant,
     until: Instant,
 }
@@ -466,6 +484,7 @@ struct Found {
     by_update: bool,
     /// See `processes::Client`.
     is_direct: bool,
+    own_logs: Vec<PathBuf>,
     /// It doesn't hold up the next one. Then this has the logs that aren't its own.
     quickly: Option<HashSet<PathBuf>>,
     /// The clients that waited in the tray when it was opened. One of them may take
@@ -491,12 +510,11 @@ enum Next {
 }
 
 impl RobloxStarter {
-    /// For `muted` see `Sound::of_roblox`, for `changed` the note of `Light::new`.
+    /// For `changed` see the note of `Light::new`.
     pub fn new(
         store: Arc<Store>,
         web: Arc<Web>,
         requests: Requests,
-        muted: PathBuf,
         changed: PathBuf,
     ) -> RobloxStarter {
         let logins = Logins {
@@ -508,20 +526,18 @@ impl RobloxStarter {
         let system = Computer {
             store,
             logins,
-            sound: Sound::of_roblox(muted),
             light: Arc::new(Light::new(folder.clone(), changed)),
             drawing: Arc::default(),
         };
         RobloxStarter::with(system, folder, folders::roblox_logs(), requests)
     }
 
-    /// Gives all clients their sound back and Roblox its files, because the app ends
-    /// right now. Blocks for a moment.
+    /// Gives Roblox its files back, because the app ends right now. Blocks for a
+    /// moment.
     pub fn end(&self) {
         self.inner.system.light.put_back();
-        self.inner.system.sound.end();
-        // Otherwise the next launcher does that, see `ENDS_AT_ONCE`.
-        if ENDS_AT_ONCE {
+        // Otherwise the next launcher does that, see `PUTS_BACK_AT_END`.
+        if PUTS_BACK_AT_END {
             self.inner.system.show_leftovers();
         }
     }
@@ -630,12 +646,6 @@ impl<W: System + 'static> Starter for RobloxStarter<W> {
         clients.map(|(handle, _)| handle).collect()
     }
 
-    async fn mute_only(&self, handles: &[u64]) -> bool {
-        let clients = self.inner.pids(handles).into_iter();
-        let pids = clients.map(|(_, pid)| pid).collect();
-        self.inner.system.mute_only(pids).await
-    }
-
     async fn keep_drawing(&self) -> bool {
         let light: Vec<u32> = {
             let clients = self.inner.clients();
@@ -643,11 +653,11 @@ impl<W: System + 'static> Starter for RobloxStarter<W> {
             light.filter_map(|client| client.pid).collect()
         };
         let any = !light.is_empty();
-        self.inner.system.look_after_files(any).await;
+        let has_changed_files = self.inner.system.look_after_files(any).await;
         if any {
             self.inner.system.keep_drawing(light).await;
         }
-        any
+        any || has_changed_files
     }
 
     fn show_leftovers(&self) {
@@ -753,7 +763,9 @@ impl<W: System + 'static> Inner<W> {
         let mut again = false;
         let result = loop {
             let known = self.system.clients().await;
-            let joined = self.watch(user_id, &client, &mut turn, &events).await;
+            let joined = self
+                .watch(user_id, &client, &mut turn, &events, &notices)
+                .await;
             self.set_client(handle, None);
             if turn.is_some() {
                 // It ended before `watch` did it.
@@ -775,6 +787,7 @@ impl<W: System + 'static> Inner<W> {
                 client = Found {
                     pid,
                     is_direct: false,
+                    own_logs: Vec::new(),
                     quickly: Some(HashSet::new()),
                     waiting: Vec::new(),
                     took_over: true,
@@ -809,6 +822,7 @@ impl<W: System + 'static> Inner<W> {
                     pid,
                     by_update: true,
                     is_direct: false,
+                    own_logs: Vec::new(),
                     quickly: None,
                     waiting: Vec::new(),
                     took_over: false,
@@ -911,7 +925,7 @@ impl<W: System + 'static> Inner<W> {
         let folder = self.logs_folder.clone();
         let logs = spawn_blocking(move || files_in(&folder)).await;
         turn.logs.extend(logs.unwrap_or_default());
-        let (target, waiting, quickly, mut reading) = loop {
+        let (target, files, waiting, quickly, mut reading) = loop {
             if cancelled() {
                 return Ok(None);
             }
@@ -924,15 +938,16 @@ impl<W: System + 'static> Inner<W> {
             let quickly = target.place_id.is_some()
                 && waiting.is_empty()
                 && turn.quick_until.is_some_and(|until| Instant::now() < until);
+            let files = self.system.files_for(target.light);
             let reading = self.reading.lock().await;
             // Without the account's name in it, its log could be taken for that of
             // one that started quickly just before.
             let until = reading.as_ref().and_then(|last| {
-                let has_to_wait = last.light != target.light || !quickly;
+                let has_to_wait = last.files != files || !quickly;
                 (has_to_wait && Instant::now() < last.until).then_some(last.until)
             });
             match until {
-                None => break (target, waiting, quickly, reading),
+                None => break (target, files, waiting, quickly, reading),
                 Some(until) => {
                     drop(reading);
                     sleep_until(until.min(Instant::now() + LOOK_EVERY)).await;
@@ -948,17 +963,22 @@ impl<W: System + 'static> Inner<W> {
         };
         let opened = self
             .system
-            .open(&link, target.light, quickly)
+            .open(user_id, &target, files, &link, quickly)
             .await
             .map_err(|error| match error {
                 StartError::NotInstalled => PlayError::NotInstalled,
                 StartError::TimedOut => self.timed_out(),
+                StartError::Because(text) => PlayError::Because(text),
             })?;
         *reading = Some(Reading {
-            light: target.light,
+            files,
             began,
             until: began + FILES_READ_QUICKLY_WITHIN,
         });
+        if let Some(text) = opened.first {
+            // Fails only if nobody listens.
+            let _ = notices.send(Notice::First(user_id, text));
+        }
         turn.last = Some(began);
         if quickly {
             turn.quick_until = Some(began + QUICK_FOR);
@@ -967,6 +987,7 @@ impl<W: System + 'static> Inner<W> {
             pid: opened.pid,
             by_update: false,
             is_direct: opened.is_direct,
+            own_logs: opened.own_logs,
             quickly: quickly.then(|| turn.logs.clone()),
             waiting,
             took_over: false,
@@ -1045,22 +1066,25 @@ impl<W: System + 'static> Inner<W> {
         client: &Found,
         turn: &mut Option<Turn>,
         events: &mpsc::Sender<LogEvent>,
+        notices: &Notices,
     ) -> bool {
         let (sender, mut log) = mpsc::channel(16);
         let joined = Notify::new();
         let settle = async {
+            let owner = Owner {
+                user_id,
+                tracker: client.tracker,
+            };
             if let Some(others) = &client.quickly {
-                let owner = Owner {
-                    user_id,
-                    tracker: client.tracker,
-                };
                 let path = self.log_of(owner, client, others).await;
                 self.logs().insert(user_id, path.clone());
                 tokio::spawn(follow(path, sender));
                 return;
             }
+            let mut sender = Some(sender);
             if let Some(taken) = turn
-                && let Some(path) = self.log_since(client.since, taken).await
+                && let Some(path) = self.log_since(client, taken).await
+                && let Some(sender) = sender.take()
             {
                 self.logs().insert(user_id, path.clone());
                 tokio::spawn(follow(path, sender));
@@ -1083,16 +1107,39 @@ impl<W: System + 'static> Inner<W> {
                 turn.quick_until = Some(Instant::now() + QUICK_FOR);
             }
             *turn = None;
+            // One of its own may only come once the person has logged in there.
+            if let Some(sender) = sender
+                && !client.own_logs.is_empty()
+            {
+                let path = self.log_of(owner, client, &HashSet::new()).await;
+                self.logs().insert(user_id, path.clone());
+                tokio::spawn(follow(path, sender));
+            }
         };
         let ended = self.system.ended(client.pid);
         tokio::pin!(settle, ended);
         let mut settled = false;
         let mut has_joined = false;
+        // Once is enough for a client.
+        let mut is_known = false;
         loop {
             tokio::select! {
                 biased;
                 () = &mut ended => return has_joined,
                 Some(event) = log.recv() => {
+                    if let LogEvent::Account(found) = event {
+                        // Where others write too, its log was found by the account.
+                        let is_new = !client.own_logs.is_empty() && !is_known;
+                        is_known = true;
+                        if is_new {
+                            self.system.signed_in(user_id, found == user_id).await;
+                        }
+                        if is_new && found != user_id {
+                            // Fails only if nobody listens.
+                            let _ = notices.send(Notice::OtherAccount(user_id));
+                        }
+                        continue;
+                    }
                     if event == LogEvent::Joined {
                         has_joined = true;
                         joined.notify_one();
@@ -1108,6 +1155,7 @@ impl<W: System + 'static> Inner<W> {
     /// says it is.
     async fn log_of(&self, owner: Owner, client: &Found, others: &HashSet<PathBuf>) -> PathBuf {
         let since = client.since;
+        let own = !client.own_logs.is_empty();
         let find = match client.took_over {
             true => find_older_log_of,
             false => find_log_of,
@@ -1117,7 +1165,11 @@ impl<W: System + 'static> Inner<W> {
             let folder = self.logs_folder.clone();
             let mut others = others.clone();
             others.extend(self.logs().values().cloned());
-            let search = spawn_blocking(move || find(&folder, owner, since, &others));
+            let own_logs = client.own_logs.clone();
+            let search = spawn_blocking(move || match own {
+                true => find_own_log(&own_logs, since),
+                false => find(&folder, owner, since, &others),
+            });
             if let Some(log) = search.await.ok().flatten() {
                 return log;
             }
@@ -1132,11 +1184,16 @@ impl<W: System + 'static> Inner<W> {
     }
 
     /// The log of a client that was just opened, as soon as there is one.
-    async fn log_since(&self, since: SystemTime, taken: &mut Turn) -> Option<PathBuf> {
+    async fn log_since(&self, client: &Found, taken: &mut Turn) -> Option<PathBuf> {
+        let since = client.since;
         let until = Instant::now() + LOG_WITHIN;
         loop {
             let (folder, others) = (self.logs_folder.clone(), taken.logs.clone());
-            let search = spawn_blocking(move || find_log(&folder, since, &others));
+            let own_logs = client.own_logs.clone();
+            let search = spawn_blocking(move || match own_logs.is_empty() {
+                true => find_log(&folder, since, &others),
+                false => find_own_log(&own_logs, since),
+            });
             if let Some(log) = search.await.ok().flatten() {
                 taken.logs.insert(log.clone());
                 return Some(log);
@@ -1343,22 +1400,31 @@ mod tests {
         /// What each client was told.
         acts: Vec<(u32, Action)>,
         shows_leftovers: usize,
-        muted: Vec<u32>,
         /// Which clients were opened as light ones.
         light: Vec<u32>,
         /// When the files were put back, in seconds.
         files_back: Vec<u64>,
         files_changed: bool,
+        /// What the last client was opened with.
+        last_files: Start,
         /// The setting of the same name.
         potato_graphics: bool,
+        /// The same.
+        muted: bool,
         /// The same.
         cooldown: Duration,
         kept_drawing: Vec<u32>,
         looks_after: bool,
+        /// A client could still save what it started with.
+        files_noted: bool,
         /// Those that Roblox left in the tray.
         in_tray: Vec<u32>,
         /// Those of them that took over a start and have a window now.
         took_over: Vec<u32>,
+        /// The folders of a client that shares them with nobody.
+        own_logs: Vec<PathBuf>,
+        /// Whose log named which account: whether it was the right one.
+        signed_in: Vec<(u64, bool)>,
     }
 
     impl World {
@@ -1436,19 +1502,34 @@ mod tests {
             Ok(Secret::new(format!("ticket-{}", world.tickets)))
         }
 
+        fn files_for(&self, light: bool) -> Start {
+            let world = self.world();
+            Start {
+                vulkan: light,
+                potato: world.potato_graphics,
+                fps: None,
+                muted: world.muted,
+                save_ram: false,
+            }
+        }
+
         async fn open(
             &self,
+            _: u64,
+            target: &Target,
+            files: Start,
             link: &Secret,
-            light: bool,
             quickly: bool,
         ) -> Result<processes::Client, StartError> {
+            let light = target.light;
             {
                 let mut world = self.world();
                 assert!(
-                    !world.files_changed || quickly && light,
+                    !world.files_changed || quickly && world.last_files == files,
                     "the last one's files are still there"
                 );
-                world.files_changed = light || world.potato_graphics;
+                world.files_changed = files.changes_files();
+                world.last_files = files;
                 assert!(!world.opening, "two are opened at once");
                 world.opening = true;
                 // Each start needs a ticket of its own.
@@ -1485,6 +1566,8 @@ mod tests {
             Ok(processes::Client {
                 pid,
                 is_direct: world.is_direct,
+                own_logs: world.own_logs.clone(),
+                first: None,
             })
         }
 
@@ -1558,21 +1641,21 @@ mod tests {
             }
         }
 
-        async fn look_after_files(&self, light_runs: bool) {
+        async fn look_after_files(&self, light_runs: bool) -> bool {
             self.world().looks_after = light_runs;
+            self.world().files_noted
         }
 
         async fn keep_drawing(&self, pids: Vec<u32>) {
             self.world().kept_drawing = pids;
         }
 
-        async fn mute_only(&self, pids: Vec<u32>) -> bool {
-            self.world().muted = pids;
-            false
-        }
-
         fn show_leftovers(&self) {
             self.world().shows_leftovers += 1;
+        }
+
+        async fn signed_in(&self, user_id: u64, is_right: bool) {
+            self.world().signed_in.push((user_id, is_right));
         }
     }
 
@@ -1603,16 +1686,20 @@ mod tests {
             closed: Vec::new(),
             acts: Vec::new(),
             shows_leftovers: 0,
-            muted: Vec::new(),
             light: Vec::new(),
             files_back: Vec::new(),
             files_changed: false,
+            last_files: Start::default(),
             potato_graphics: false,
+            muted: false,
             cooldown: SECOND,
             kept_drawing: Vec::new(),
             looks_after: false,
+            files_noted: false,
             in_tray: Vec::new(),
             took_over: Vec::new(),
+            own_logs: Vec::new(),
+            signed_in: Vec::new(),
         };
         let fake = Fake(Arc::new((Mutex::new(world), dir)));
         (
@@ -1736,6 +1823,45 @@ mod tests {
         fake.world().began = Instant::now();
         start_all(&starter, &[(5, place()), (6, place())]).await;
         assert_eq!(fake.world().opened, [0, 7]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_log_of_its_own_tells_which_account_is_logged_in() {
+        let (starter, fake) = direct_starter();
+        let folder = fake.0.1.path().join("own");
+        fs::create_dir(&folder).unwrap();
+        fake.world().own_logs = vec![folder.clone()];
+        let (sender, mut notices) = mpsc::unbounded_channel();
+
+        for (user_id, named, is_right) in [(1, 1, true), (2, 3, false)] {
+            let started = starter.start(user_id, place(), &sender).await;
+            let mut started = started.unwrap().unwrap();
+            let log = folder.join(format!("{user_id}.log"));
+            fs::write(&log, format!("{}\n{JOINED}\n", names(named))).unwrap();
+            assert_eq!(started.events.recv().await, Some(LogEvent::Joined));
+            assert_eq!(starter.log(user_id), Some(log.clone()));
+            assert_eq!(fake.world().signed_in.pop(), Some((user_id, is_right)));
+            let notice = (!is_right).then_some(Notice::OtherAccount(user_id));
+            assert_eq!(notices.try_recv().ok(), notice);
+            fs::remove_file(log).unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_log_of_its_own_may_come_late() {
+        let (starter, fake) = direct_starter();
+        let folder = fake.0.1.path().join("own");
+        fs::create_dir(&folder).unwrap();
+        fake.world().own_logs = vec![folder.clone()];
+        let mut started = start(&starter, 1).await.unwrap();
+        // The person has to log in there first.
+        sleep(10 * 60 * SECOND).await;
+        assert_eq!(starter.log(1), None);
+        let log = folder.join("1.log");
+        fs::write(&log, format!("{}\n{JOINED}\n", names(1))).unwrap();
+        assert_eq!(started.events.recv().await, Some(LogEvent::Joined));
+        assert_eq!(starter.log(1), Some(log));
+        assert_eq!(fake.world().signed_in.pop(), Some((1, true)));
     }
 
     /// What the log says right after its Roblox was opened, long before it names the
@@ -1921,6 +2047,16 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_changed_setting_waits_until_the_last_one_has_read_the_files() {
+        let (starter, fake) = direct_starter();
+        let _first = start_all(&starter, &[(1, place()), (2, place())]).await;
+        assert_eq!(fake.world().opened, [0, 7]);
+        fake.world().muted = true;
+        let _muted = start_all(&starter, &[(3, place()), (4, place())]).await;
+        assert_eq!(fake.world().opened, [0, 7, 17, 18]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn one_without_a_place_doesnt_get_the_log_of_one_that_started_quickly() {
         let (starter, fake) = direct_starter();
         let users = [(1, place()), (2, place()), (3, no_place())];
@@ -2083,6 +2219,9 @@ mod tests {
         sleep(SECOND).await;
         assert!(!starter.keep_drawing().await);
         assert!(!fake.world().looks_after);
+        // A muted one may still run, also a shown one.
+        fake.world().files_noted = true;
+        assert!(starter.keep_drawing().await);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2341,8 +2480,6 @@ mod tests {
         starter.act(started.handle, Action::Hide).await;
 
         assert_eq!(fake.world().acts, [(3, Action::Hide)]);
-        starter.mute_only(&[started.handle]).await;
-        assert_eq!(fake.world().muted, [3]);
         assert_eq!(starter.visible(&handles).await, [started.handle]);
         starter.show_leftovers();
         assert_eq!(fake.world().shows_leftovers, 1);
@@ -2932,10 +3069,16 @@ mod tests {
             Logins::ticket(self, user_id, notices).await
         }
 
+        fn files_for(&self, _: bool) -> Start {
+            Start::default()
+        }
+
         async fn open(
             &self,
+            _: u64,
+            _: &Target,
+            _: Start,
             _: &Secret,
-            _: bool,
             _: bool,
         ) -> Result<processes::Client, StartError> {
             panic!("it must not open anything");
@@ -2950,7 +3093,9 @@ mod tests {
         }
         async fn put_files_back(&self) {}
 
-        async fn look_after_files(&self, _: bool) {}
+        async fn look_after_files(&self, _: bool) -> bool {
+            false
+        }
 
         async fn keep_drawing(&self, _: Vec<u32>) {}
 
@@ -2980,11 +3125,9 @@ mod tests {
             Vec::new()
         }
 
-        async fn mute_only(&self, _: Vec<u32>) -> bool {
-            false
-        }
-
         fn show_leftovers(&self) {}
+
+        async fn signed_in(&self, _: u64, _: bool) {}
     }
 
     #[tokio::test]

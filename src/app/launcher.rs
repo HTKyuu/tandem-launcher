@@ -20,8 +20,8 @@ use crate::link::{Goal, parse_place};
 use crate::log_view::{self, Hide, LogPart, Progress};
 use crate::login::LoginError;
 use crate::model::automation::Automation;
-use crate::model::{Account, Game, Saved, Secret, Settings, Windows};
-use crate::platform::{ABILITIES, LockState, Permission, folders};
+use crate::model::{Account, Game, Runtime, Saved, Secret, Settings, Windows};
+use crate::platform::{ABILITIES, LockState, Permission, RuntimeState, folders};
 use crate::requests::Requests;
 use crate::sessions::{Notice, Notices, PlayError, Sessions, Starter};
 use crate::storage::{Store, with_retries};
@@ -52,6 +52,12 @@ pub trait Computer: Send + Sync + 'static {
     fn windows_transparency(&self) -> bool;
     /// What the person still has to allow in the settings of the system.
     fn missing(&self) -> Vec<Permission>;
+    /// What Roblox runs in. None where it runs by itself.
+    fn runtime(&self) -> Option<RuntimeState>;
+    /// What it should run in from now on.
+    fn choose(&self, runtime: Runtime);
+    /// Removes what only this account needed.
+    fn forget(&self, user_id: u64);
 }
 
 pub struct Launcher<S, C> {
@@ -85,7 +91,9 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         notices: mpsc::UnboundedSender<String>,
     ) -> Arc<Launcher<S, C>> {
         let sessions = Sessions::new(starter);
-        apply(&sessions, &store.saved().settings);
+        let settings = store.saved().settings;
+        apply(&sessions, &settings);
+        computer.choose(settings.runtime);
         Arc::new(Launcher {
             store,
             web,
@@ -122,6 +130,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
                 autostart: this.computer.autostart(),
                 windows_transparency: this.computer.windows_transparency(),
                 missing: this.computer.missing(),
+                runtime: this.computer.runtime(),
                 lock: *this.computer.lock().borrow(),
                 running,
                 automations: this.sessions.automations(),
@@ -391,7 +400,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         }
     }
 
-    pub async fn remove_account(&self, user_id: u64) {
+    pub async fn remove_account(self: &Arc<Self>, user_id: u64) {
         let _one_at_a_time = self.one_at_a_time.lock().await;
         if self.is_running(user_id) {
             let saved = self.on_store(Store::saved).await;
@@ -401,6 +410,8 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         self.friends.leave(user_id);
         self.avatars.leave(user_id);
         self.save(move |store| store.forget(user_id)).await;
+        let this = self.clone();
+        blocking(move || this.computer.forget(user_id)).await;
         apply(&self.sessions, &self.on_store(Store::saved).await.settings);
     }
 
@@ -468,6 +479,7 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         .await;
         let (saved, revision) = self.on_store(Store::saved_and_revision).await;
         apply(&self.sessions, &saved.settings);
+        self.computer.choose(saved.settings.runtime);
         SavedSettings {
             settings: saved.settings,
             revision,
@@ -564,6 +576,10 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
         if selected.is_empty() {
             return true;
         }
+        if let Some(reason) = self.is_one_too_many(&selected).await {
+            self.tell(reason);
+            return false;
+        }
         let users = selected.clone();
         self.save(move |store| {
             store.update(|saved| {
@@ -593,6 +609,15 @@ impl<S: Starter + 'static, C: Computer> Launcher<S, C> {
             tokio::spawn(play);
         }
         true
+    }
+
+    /// Why these can't all be open, together with those that are.
+    async fn is_one_too_many(self: &Arc<Self>, users: &[u64]) -> Option<&'static str> {
+        let this = self.clone();
+        let state = blocking(move || this.computer.runtime()).await?;
+        let others = self.sessions.open_users().into_iter();
+        let others = others.filter(|user_id| !users.contains(user_id)).count();
+        state.only_one.filter(|_| users.len() + others > 1)
     }
 
     /// Closes running accounts and starts them again, in the same server or in the
@@ -728,6 +753,8 @@ fn user_of(notice: Notice) -> Option<u64> {
         | Notice::LoginNotSaved(user_id)
         | Notice::Verify { user_id, .. }
         | Notice::RejoinFailed(user_id)
+        | Notice::OtherAccount(user_id)
+        | Notice::First(user_id, _)
         | Notice::NotClosed(user_id) => Some(user_id),
         Notice::MaybeDifferentServers | Notice::Limited(_) => None,
     }
@@ -747,13 +774,18 @@ fn once_per_play(notice: Notice) -> Option<Notice> {
         Notice::MaybeDifferentServers | Notice::LoginNotSaved(_) => Some(notice),
         Notice::Failed(
             _,
-            PlayError::LoginExpired | PlayError::TooManyRequests | PlayError::TimedOut,
+            PlayError::LoginExpired
+            | PlayError::TooManyRequests
+            | PlayError::TimedOut
+            | PlayError::Because(_),
         )
         | Notice::AlreadyRunning(_)
         | Notice::CloseFirst(_)
         | Notice::Limited(_)
         | Notice::Verify { .. }
         | Notice::RejoinFailed(_)
+        | Notice::OtherAccount(_)
+        | Notice::First(..)
         | Notice::NotClosed(_) => None,
     }
 }
@@ -820,7 +852,7 @@ mod tests {
 
     use crate::log_reader::LogEvent;
     use crate::model::Server;
-    use crate::platform::Press;
+    use crate::platform::{NO_ROBLOX, Press};
     use crate::sessions::{Action, Phase, Route, Started};
 
     const COOKIE: &str = "_|WARNING:-DO-NOT-SHARE-THIS.--fake-test-cookie-1234567890";
@@ -918,10 +950,6 @@ mod tests {
             handles.filter(|handle| !hidden.contains(handle)).collect()
         }
 
-        async fn mute_only(&self, _: &[u64]) -> bool {
-            false
-        }
-
         fn show_leftovers(&self) {}
     }
 
@@ -945,6 +973,7 @@ mod tests {
         lock: watch::Sender<LockState>,
         autostart: AtomicBool,
         transparency: AtomicBool,
+        runtime: Mutex<Option<RuntimeState>>,
         works: bool,
     }
 
@@ -972,6 +1001,14 @@ mod tests {
         fn missing(&self) -> Vec<Permission> {
             Vec::new()
         }
+
+        fn runtime(&self) -> Option<RuntimeState> {
+            *locked(&self.runtime)
+        }
+
+        fn choose(&self, _: Runtime) {}
+
+        fn forget(&self, _: u64) {}
     }
 
     /// A launcher with the accounts 1 to 3, called User 1 and so on, which has
@@ -1015,6 +1052,7 @@ mod tests {
                 lock: watch::Sender::new(LockState::Held),
                 autostart: AtomicBool::new(false),
                 transparency: AtomicBool::new(false),
+                runtime: Mutex::default(),
                 works: true,
             };
             let roblox = FakeRoblox::default();
@@ -1158,6 +1196,32 @@ mod tests {
             assert!(began.elapsed() < Duration::from_secs(10), "it never came");
             sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn where_only_one_can_be_open_a_second_one_isnt_started() {
+        const WHY: &str = "Only one at a time.";
+        let mut test = Test::any_server();
+        let state = |only_one| RuntimeState {
+            name: Some("Other"),
+            hint: None,
+            only_one,
+            installed: Default::default(),
+        };
+        *locked(&test.launcher.computer.runtime) = Some(state(Some(WHY)));
+        assert!(!test.launcher.play(&[1, 2], 1818, None).await);
+        assert_eq!(test.notices.recv().await.unwrap(), WHY);
+        assert_eq!(test.launcher.running(), 0);
+
+        assert!(test.launcher.play(&[1], 1818, None).await);
+        assert!(!test.launcher.play(&[2], 1818, None).await);
+        assert_eq!(test.launcher.sessions.open_users(), [1]);
+        // The same one again is still only one.
+        assert!(test.launcher.play(&[1], 1818, None).await);
+
+        *locked(&test.launcher.computer.runtime) = Some(state(None));
+        assert!(test.launcher.play(&[2], 1818, None).await);
+        assert_eq!(test.launcher.running(), 2);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1359,6 +1423,7 @@ mod tests {
                 lock: watch::Sender::new(LockState::Held),
                 autostart: AtomicBool::new(false),
                 transparency: AtomicBool::new(false),
+                runtime: Mutex::default(),
                 works: true,
             },
             Requests::default(),
@@ -1575,7 +1640,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn notices_that_fit_all_accounts_come_once_per_play() {
         for (error, notices) in [
-            (PlayError::NotInstalled, vec!["Roblox isn't installed."]),
+            (PlayError::NotInstalled, vec![NO_ROBLOX]),
             (PlayError::NoConnection, vec!["No internet connection."]),
             (
                 PlayError::TooManyRequests,

@@ -8,16 +8,19 @@ use std::thread;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext, AsyncApp, Bounds, KeyBinding, Menu, MenuItem, OsAction, TitlebarOptions,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions, actions, point, px,
-    size,
+    App, AppContext, AsyncApp, Bounds, KeyBinding, Menu, MenuItem, OsAction, PromptButton,
+    PromptLevel, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
+    WindowHandle, WindowOptions, actions, point, px, size,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::IDENTIFIER;
 use crate::app::{Backend, Event};
 use crate::platform::shell::message;
-use crate::platform::shell::window::{close_other, hide, minimize_other, show as show_window};
-use crate::platform::{ENDS_AT_ONCE, HAS_MENU_BAR};
+use crate::platform::shell::window::{
+    can_come_back, close_other, hide, icon, minimize_other, show as show_window,
+};
+use crate::platform::{ASKS_IN_WINDOW, DRAWS_FRAME, ENDS_AT_ONCE, HAS_MENU_BAR};
 use crate::ui::field::{Copy, Cut, Paste, SelectAll, Undo};
 use crate::ui::{self, LIGHTS, Root};
 
@@ -40,7 +43,11 @@ pub fn options(is_shown: bool, cx: &App) -> WindowOptions {
         // Whether something shows through is up to shell/glass.rs.
         window_background: WindowBackgroundAppearance::Transparent,
         // Only Windows moves it by the title bar without being asked.
-        app_owns_titlebar_drag: HAS_MENU_BAR,
+        app_owns_titlebar_drag: HAS_MENU_BAR || DRAWS_FRAME,
+        window_decorations: DRAWS_FRAME.then_some(WindowDecorations::Client),
+        // By this Linux finds the name and the icon of the app.
+        app_id: DRAWS_FRAME.then(|| IDENTIFIER.to_owned()),
+        icon: icon(),
         show: is_shown,
         focus: is_shown,
         ..Default::default()
@@ -99,20 +106,7 @@ async fn live(
         event = events.recv() => event,
         _ = first => None,
     };
-    let shown = backend.clone();
-    let opening = cx.update(|cx| {
-        let options = options(true, cx);
-        cx.open_window(options, |window, cx| {
-            let closed = shown.clone();
-            window.on_window_should_close(cx, move |window, cx| {
-                close(window, &closed, cx);
-                // The window goes only when all is done.
-                false
-            });
-            cx.new(|cx| Root::new(shown, window, cx))
-        })
-    });
-    let window = opening.await.ok()?;
+    let mut window = open(backend.clone(), cx).await?;
     works.store(true, Ordering::SeqCst);
     if HAS_MENU_BAR {
         cx.update(|cx| add_menus(window, &backend, cx));
@@ -125,8 +119,16 @@ async fn live(
         };
         match event {
             Event::End => return None,
-            Event::Open => show(&window, cx)?,
-            Event::Quit => cx.update(|cx| ask_and_quit(window, backend.clone(), cx)),
+            Event::Open => {
+                window = come_back(window, &backend, cx).await?;
+                show(&window, cx)?;
+            }
+            Event::Quit => {
+                if ASKS_IN_WINDOW && backend.running() > 0 {
+                    window = come_back(window, &backend, cx).await?;
+                }
+                cx.update(|cx| ask_and_quit(window, backend.clone(), cx));
+            }
             event => {
                 window
                     .update(cx, |root, window, cx| root.hear(event, window, cx))
@@ -134,6 +136,49 @@ async fn live(
             }
         }
     }
+}
+
+async fn open(backend: Arc<dyn Backend>, cx: &mut AsyncApp) -> Option<WindowHandle<Root>> {
+    let opening = cx.update(|cx| {
+        let options = options(true, cx);
+        cx.open_window(options, |window, cx| {
+            let closed = backend.clone();
+            window.on_window_should_close(cx, move |window, cx| {
+                close(window, &closed, cx);
+                // The window goes only when all is done.
+                false
+            });
+            cx.new(|cx| Root::new(backend, window, cx))
+        })
+    });
+    opening.await.ok()
+}
+
+/// The window, or another one like it if this one can't be brought to the front. None if
+/// there is none any more.
+async fn come_back(
+    window: WindowHandle<Root>,
+    backend: &Arc<dyn Backend>,
+    cx: &mut AsyncApp,
+) -> Option<WindowHandle<Root>> {
+    let can = window.update(cx, |_, window, _| can_come_back(window));
+    if can.ok()? || ENDS.get() {
+        return Some(window);
+    }
+    let Some(next) = open(backend.clone(), cx).await else {
+        return Some(window);
+    };
+    let like = window.update(cx, |root, old, _| {
+        // Only now: with the last window the app would end.
+        old.remove_window();
+        root.whereabouts()
+    });
+    let filled = next.update(cx, |root, window, cx| {
+        if let Ok(like) = like {
+            root.go_on(like, window, cx);
+        }
+    });
+    filled.ok().map(|()| next)
 }
 
 /// Brings the window to the front, also out of the tray.
@@ -150,7 +195,7 @@ fn bring_back(window: &gpui::Window) {
 }
 
 /// What its close button does.
-fn close(window: &gpui::Window, backend: &Arc<dyn Backend>, cx: &App) {
+pub fn close(window: &gpui::Window, backend: &Arc<dyn Backend>, cx: &App) {
     if backend.closes_to_tray() {
         hide(window);
     } else if let Some(window) = window.window_handle().downcast() {
@@ -238,7 +283,7 @@ fn quit(window: &gpui::Window, backend: &Arc<dyn Backend>) {
 }
 
 /// Quits, but asks first if that closes Roblox windows.
-fn ask_and_quit(window: WindowHandle<Root>, backend: Arc<dyn Backend>, cx: &App) {
+pub fn ask_and_quit(window: WindowHandle<Root>, backend: Arc<dyn Backend>, cx: &App) {
     thread_local! {
         static ASKING: Cell<bool> = const { Cell::new(false) };
     }
@@ -247,12 +292,15 @@ fn ask_and_quit(window: WindowHandle<Root>, backend: Arc<dyn Backend>, cx: &App)
     }
     cx.spawn(async move |cx| {
         let running = backend.running();
-        let quits = running == 0 || {
-            let (sender, answer) = tokio::sync::oneshot::channel();
-            // The box blocks its thread until it is answered.
-            thread::spawn(move || sender.send(message::ask_to_quit(running)));
-            answer.await.unwrap_or(false)
-        };
+        let quits = running == 0
+            || if ASKS_IN_WINDOW {
+                ask_in(window, running, cx).await
+            } else {
+                let (sender, answer) = tokio::sync::oneshot::channel();
+                // The box blocks its thread until it is answered.
+                thread::spawn(move || sender.send(message::ask_to_quit(running)));
+                answer.await.unwrap_or(false)
+            };
         ASKING.set(false);
         if quits {
             // Fails only if the window is gone, and the app with it.
@@ -260,4 +308,23 @@ fn ask_and_quit(window: WindowHandle<Root>, backend: Arc<dyn Backend>, cx: &App)
         }
     })
     .detach();
+}
+
+/// The same question as `message::ask_to_quit`, for where the system has none. False if
+/// it wasn't answered.
+async fn ask_in(window: WindowHandle<Root>, running: usize, cx: &mut AsyncApp) -> bool {
+    let more = match running {
+        1 => "The Roblox window of 1 account closes too.".to_owned(),
+        _ => format!("The Roblox windows of {running} accounts close too."),
+    };
+    let asked = window.update(cx, |_, window, cx| {
+        bring_back(window);
+        let answers = [PromptButton::cancel("Cancel"), PromptButton::ok("Quit")];
+        let text = "Quit Tandem Launcher?";
+        window.prompt(PromptLevel::Warning, text, Some(&more), &answers, cx)
+    });
+    match asked {
+        Ok(answer) => answer.await == Ok(1),
+        Err(_) => false,
+    }
 }

@@ -1,0 +1,15 @@
+Package: tandem-launcher
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: HTKyuu <HTKyuu@users.noreply.github.com>
+Installed-Size: @SIZE@
+Depends: libc6 (>= 2.35), libgcc-s1, libssl3 | libssl3t64, libxcb1, libxkbcommon0, libxkbcommon-x11-0
+Recommends: libwebkit2gtk-4.1-0, libvulkan1, mesa-vulkan-drivers, libegl1, libwayland-client0, gnome-keyring | kwalletd6 | libkf5wallet-bin, passt
+Suggests: flatpak
+Section: games
+Priority: optional
+Homepage: https://github.com/HTKyuu/tandem-launcher
+Description: Play Roblox with several accounts
+ Keeps your Roblox accounts in one place and opens Roblox with the ones you
+ choose. Roblox itself runs in Sober, Cordial, Nightcap or
+ Mocktail, which you install yourself.

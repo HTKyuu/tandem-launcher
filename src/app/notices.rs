@@ -7,6 +7,7 @@ use crate::friends::FriendNotice;
 use crate::link::PlaceError;
 use crate::login::LoginError;
 use crate::model::Saved;
+use crate::platform::{NO_ROBLOX, NO_WEB_VIEW};
 use crate::sessions::{Notice, PlayError};
 use crate::web::{AccountError, WebError};
 
@@ -20,8 +21,7 @@ const NO_CONNECTION: &str = "No internet connection.";
 pub const NOTHING_FREE: &str = "These items aren't free any more.";
 const ROBLOX_FAILED: &str = "Something went wrong at Roblox. Try again later.";
 pub const NOT_SAVED: &str = "Couldn't save your changes.";
-pub const LOGINS_LOCKED: &str =
-    "The Keychain didn't open your saved logins. Restart Tandem Launcher and allow it.";
+pub(crate) use crate::platform::LOGINS_LOCKED;
 pub const CLOSE_ROBLOX_FIRST: &str = "Close Roblox first, then start your accounts here.";
 
 /// How the notices call an account.
@@ -82,6 +82,10 @@ pub fn of_play(notice: Notice, name: &str) -> String {
             };
             format!("Roblox wants a verification from {name}. {how}")
         }
+        Notice::First(_, text) => text.replace("{name}", name),
+        Notice::OtherAccount(_) => format!(
+            "Roblox is logged in to another account than {name}. Close it and log in there as {name}."
+        ),
         Notice::RejoinFailed(_) => {
             format!("{name} couldn't rejoin. Use Rejoin server in its menu.")
         }
@@ -92,8 +96,9 @@ pub fn of_play(notice: Notice, name: &str) -> String {
                 format!("Roblox got too many requests. {name} didn't start.")
             }
             PlayError::NoConnection => NO_CONNECTION.into(),
-            PlayError::NotInstalled => "Roblox isn't installed.".into(),
+            PlayError::NotInstalled => NO_ROBLOX.into(),
             PlayError::TimedOut => format!("Roblox didn't open for {name}."),
+            PlayError::Because(text) => text.replace("{name}", name),
             PlayError::Other => ROBLOX_FAILED.into(),
         },
     }
@@ -204,7 +209,7 @@ pub fn of_login(error: &LoginError) -> &'static str {
         LoginError::Full => "You can add up to 999 accounts.",
         LoginError::Web(WebError::NoConnection) => NO_CONNECTION,
         LoginError::Web(_) => ROBLOX_FAILED,
-        LoginError::NoWebView => "The login page needs WebView2 from Microsoft. Install it first.",
+        LoginError::NoWebView => NO_WEB_VIEW,
         LoginError::Locked => LOGINS_LOCKED,
         LoginError::Window(_) => "This account couldn't be added. Try again.",
     }
@@ -254,7 +259,11 @@ mod tests {
                 "Roblox got too many requests. NovaBuilds didn't start.",
             ),
             (failed(PlayError::NoConnection), "No internet connection."),
-            (failed(PlayError::NotInstalled), "Roblox isn't installed."),
+            (failed(PlayError::NotInstalled), NO_ROBLOX),
+            (
+                failed(PlayError::Because("Sign in as {name} first.")),
+                "Sign in as NovaBuilds first.",
+            ),
             (
                 failed(PlayError::TimedOut),
                 "Roblox didn't open for NovaBuilds.",
@@ -291,10 +300,7 @@ mod tests {
                 of_login(&LoginError::Full).into(),
                 "You can add up to 999 accounts.",
             ),
-            (
-                of_login(&LoginError::NoWebView).into(),
-                "The login page needs WebView2 from Microsoft. Install it first.",
-            ),
+            (of_login(&LoginError::NoWebView).into(), NO_WEB_VIEW),
             (
                 of_login(&LoginError::Window("C:\\a\\path".into())).into(),
                 "This account couldn't be added. Try again.",

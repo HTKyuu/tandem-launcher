@@ -1,14 +1,15 @@
-//! Measures what clients use of the Mac: CPU and memory.
+//! Measures what clients use of the Mac: CPU, memory and the graphics chip.
 //!
-//! macOS tells no app how much of the graphics chip another one uses, so that stays
-//! unknown instead of being guessed.
+//! Its memory is that of the Mac itself and counts as such, so there is none of its own
+//! to tell.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Instant;
 use std::{mem, thread};
 
-use super::plain::{Pages, cpu_percent, free_memory};
+use super::graphics;
+use super::plain::{Pages, cpu_percent, free_memory, gpu_percent};
 use super::processes::{Process, ROBLOX};
 use crate::platform::measuring::{CLOSE_AFTER, Measure, Meter, SECOND_LOOK_AFTER};
 use crate::platform::{ClientUse, Reading};
@@ -20,8 +21,16 @@ pub fn start() -> Meter {
 
 #[derive(Default)]
 struct Gauge {
-    /// From the last look: how much CPU time each had used, and when that was.
-    before: HashMap<Process, (u64, Instant)>,
+    /// From the last look.
+    before: HashMap<Process, Before>,
+}
+
+/// What a client had used, and when that was.
+struct Before {
+    cpu: u64,
+    /// None if this Mac doesn't tell.
+    gpu: Option<u64>,
+    at: Instant,
 }
 
 impl Measure for Gauge {
@@ -31,7 +40,7 @@ impl Measure for Gauge {
         let clients: Vec<Process> = pids.iter().filter_map(open).collect();
         let is_known = |client| {
             let before = self.before.get(client);
-            before.is_some_and(|(_, at)| at.elapsed() <= CLOSE_AFTER)
+            before.is_some_and(|before| before.at.elapsed() <= CLOSE_AFTER)
         };
         if !clients.iter().all(is_known) {
             self.look(&clients);
@@ -47,6 +56,7 @@ impl Gauge {
     fn look(&mut self, clients: &[Process]) -> Vec<ClientUse> {
         let before = mem::take(&mut self.before);
         let cores = thread::available_parallelism().map_or(1, usize::from);
+        let graphics = (!clients.is_empty()).then(graphics::times).flatten();
         let mut uses = Vec::new();
         for client in clients {
             let now = Instant::now();
@@ -54,19 +64,28 @@ impl Gauge {
                 continue;
             };
             let time = used.ri_user_time.saturating_add(used.ri_system_time);
-            self.before.insert(*client, (time, now));
-            let Some((time_before, then)) = before.get(client) else {
+            // One that hasn't drawn anything yet isn't listed.
+            let gpu = graphics.as_ref();
+            let gpu = gpu.map(|all| all.get(&client.pid).copied().unwrap_or_default());
+            let its = Before {
+                cpu: time,
+                gpu,
+                at: now,
+            };
+            self.before.insert(*client, its);
+            let Some(before) = before.get(client) else {
                 continue;
             };
-            let passed = now.duration_since(*then).as_secs_f64();
+            let passed = now.duration_since(before.at).as_secs_f64();
+            let drawn = before.gpu.zip(gpu);
             uses.push(ClientUse {
                 pid: client.pid,
-                cpu: cpu_percent(time.saturating_sub(*time_before), unit(), passed, cores),
+                cpu: cpu_percent(time.saturating_sub(before.cpu), unit(), passed, cores),
                 // The number in Activity Monitor. It also counts what is compressed,
                 // so it is what the client takes away from others too.
                 ram: used.ri_phys_footprint,
                 reserved: used.ri_phys_footprint,
-                gpu: None,
+                gpu: drawn.map(|(before, now)| gpu_percent(before, now, passed)),
                 vram: None,
             });
         }

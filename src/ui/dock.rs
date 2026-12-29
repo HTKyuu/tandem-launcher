@@ -249,7 +249,20 @@ impl Root {
         let chosen = &self.store.settings().selected;
         let mut players = self.can_select();
         players.retain(|account| chosen.contains(&account.user_id));
+        if self.only_one() {
+            players.truncate(1);
+        }
         players
+    }
+
+    fn is_selected(&self, user_id: u64) -> bool {
+        self.selected().iter().any(|one| one.user_id == user_id)
+    }
+
+    /// Whether what Roblox runs in only opens one account.
+    fn only_one(&self) -> bool {
+        let runtime = self.store.state().and_then(|state| state.runtime);
+        runtime.is_some_and(|runtime| runtime.only_one.is_some())
     }
 
     /// The chosen game, if it is saved.
@@ -290,7 +303,12 @@ impl Root {
         let before = self.selected();
         let was = |id: u64| before.iter().any(|one| one.user_id == id);
         let mut now = self.can_select();
-        now.retain(|one| was(one.user_id) != (one.user_id == user_id));
+        let only_one = self.only_one();
+        now.retain(|one| match one.user_id == user_id {
+            true => !was(user_id),
+            // The new one takes its place.
+            false => was(one.user_id) && !only_one,
+        });
         self.select(now, window, cx);
     }
 
@@ -526,7 +544,7 @@ impl Root {
             .child(name(text))
             .child(icon(Icon::Up).turn(turned / 2.));
         let is_all = selected.len() == can_select;
-        let all = (is_open && can_select > 0).then(|| {
+        let all = (is_open && can_select > 0 && !self.only_one()).then(|| {
             text_button(
                 "select-all",
                 &c,
@@ -672,7 +690,7 @@ impl Root {
         let c = self.look.page;
         let id = account.user_id;
         let needs_login = account.needs_login;
-        let is_on = !needs_login && self.store.settings().selected.contains(&id);
+        let is_on = !needs_login && self.is_selected(id);
         let is_running = self.running_one(id).is_some();
         let ground = if is_on { c.picture_on } else { c.picture };
         let bite = is_running.then_some(Bite(21., 21., 6.));
@@ -1371,7 +1389,7 @@ impl Root {
         let page = std::mem::replace(&mut self.look.page, solid);
         let chip = self.draw_chip(&accounts[at], is_main, window, cx);
         self.look.page = page;
-        let is_on = self.store.settings().selected.contains(&id);
+        let is_on = self.is_selected(id);
         let chip = chip
             .when(!is_on, |chip| chip.bg(solid.over))
             .shadow(shadow(4., 14., 0.33));

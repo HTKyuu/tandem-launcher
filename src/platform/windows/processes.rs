@@ -35,8 +35,8 @@ use windows::core::{BOOL, PWSTR};
 
 use crate::model::Secret;
 use crate::platform::quiet::{is_hidden_by_us, is_visible, with_own_window};
-use crate::platform::starting::new_after;
 pub use crate::platform::starting::{Client, StartError};
+use crate::platform::starting::{Launch, new_after};
 
 pub(crate) const ROBLOX: &str = "RobloxPlayerBeta.exe";
 /// Runs while Roblox updates itself.
@@ -142,21 +142,25 @@ pub(crate) fn list(name: &str) -> Option<Vec<u32>> {
 /// Opens the link and returns the new Roblox client once it stays.
 ///
 /// Start one at a time: two at once could both get the same process id.
-pub async fn start(link: &Secret) -> Result<Client, StartError> {
-    let (pid, started) = new_after(list_opened, spawn(link)).await?;
+pub async fn start(launch: &Launch) -> Result<Client, StartError> {
+    let (pid, started) = new_after(list_opened, spawn(&launch.link)).await?;
     Ok(Client {
         pid,
         is_direct: pid == started,
+        own_logs: Vec::new(),
+        first: None,
     })
 }
 
 /// Opens the link and takes the program that was started for the client. Several
 /// at once are no problem. Only right if the last one from `start` was direct.
-pub async fn start_directly(link: &Secret) -> Result<Client, StartError> {
-    let pid = spawn(link).await.ok_or(StartError::NotInstalled)?;
+pub async fn start_directly(launch: &Launch) -> Result<Client, StartError> {
+    let pid = spawn(&launch.link).await.ok_or(StartError::NotInstalled)?;
     Ok(Client {
         pid,
         is_direct: true,
+        own_logs: Vec::new(),
+        first: None,
     })
 }
 

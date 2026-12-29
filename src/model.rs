@@ -102,6 +102,44 @@ pub enum Closing {
     Exit,
 }
 
+/// What Roblox runs in where it doesn't run by itself, so only on Linux.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Runtime {
+    /// The first one that is installed.
+    #[default]
+    Auto,
+    Sober,
+    Cordial,
+    Nightcap,
+    Mocktail,
+}
+
+impl Runtime {
+    /// In the order of the settings.
+    pub const ALL: [Runtime; 5] = [
+        Runtime::Auto,
+        Runtime::Sober,
+        Runtime::Cordial,
+        Runtime::Nightcap,
+        Runtime::Mocktail,
+    ];
+
+    fn is_auto(&self) -> bool {
+        *self == Runtime::Auto
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Runtime::Auto => "Automatic",
+            Runtime::Sober => "Sober",
+            Runtime::Cordial => "Cordial",
+            Runtime::Nightcap => "Nightcap",
+            Runtime::Mocktail => "Mocktail",
+        }
+    }
+}
+
 /// Which Roblox windows accounts get that are started from now on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -126,6 +164,8 @@ pub struct Settings {
     /// The private server in that place. None is any server.
     pub last_server: Option<u64>,
     pub windows: Windows,
+    /// Whether accounts start without sound.
+    pub muted: bool,
     /// Between the starts of two accounts.
     pub start_cooldown: StartCooldown,
     pub closing: Closing,
@@ -146,12 +186,18 @@ pub struct Settings {
     /// How many MB of RAM each hidden account may have. None is no limit.
     #[serde(deserialize_with = "ram_limit")]
     pub ram_limit: Option<u16>,
+    /// Whether accounts that start hidden need less RAM, where nothing can limit it. They
+    /// are less sharp then.
+    pub save_ram: bool,
     /// How much memory Windows may reserve for an account before Home warns.
     pub memory_warning: MemoryWarning,
     /// Whether names are hidden, up to the first letter.
     pub streamer_mode: bool,
     /// Whether the logs can be seen.
     pub developer_mode: bool,
+    /// Left out if nobody chose one, so nothing changes where there is no choice.
+    #[serde(skip_serializing_if = "Runtime::is_auto")]
+    pub runtime: Runtime,
 }
 
 /// Frames per second.
@@ -270,6 +316,7 @@ impl Default for Settings {
             last_place: None,
             last_server: None,
             windows: Windows::default(),
+            muted: false,
             start_cooldown: StartCooldown::default(),
             transparency: 0,
             potato_graphics: false,
@@ -279,9 +326,11 @@ impl Default for Settings {
             closing: Closing::default(),
             fps_cap: FpsCap::default(),
             ram_limit: Some(150),
+            save_ram: true,
             memory_warning: MemoryWarning::default(),
             streamer_mode: false,
             developer_mode: false,
+            runtime: Runtime::default(),
         }
     }
 }

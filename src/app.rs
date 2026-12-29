@@ -21,7 +21,7 @@ use crate::friends::Friending;
 use crate::log_view::{LogPart, Progress};
 use crate::login;
 use crate::model::preset::ItemId;
-use crate::model::{Closing, Settings};
+use crate::model::{self, Closing, Settings};
 use crate::platform::LockState;
 use crate::platform::Picture;
 use crate::platform::camera::Camera;
@@ -29,7 +29,9 @@ use crate::platform::lock::Lock;
 use crate::platform::quiet::Client;
 use crate::platform::shell::{autostart, glass};
 use crate::platform::visit;
-use crate::platform::{ENDS_AT_ONCE, Meter, Permission, meter, permissions};
+use crate::platform::{
+    Meter, PUTS_BACK_AT_END, Permission, RuntimeState, meter, permissions, runtimes,
+};
 use crate::requests::Requests;
 use crate::sessions::roblox::RobloxStarter;
 use crate::storage::Store;
@@ -167,8 +169,20 @@ impl Computer for ThisComputer {
     }
 
     fn missing(&self) -> Vec<Permission> {
-        let all = [Permission::Input, Permission::Pictures].into_iter();
+        let all = [Permission::Input, Permission::Pictures, Permission::Flags].into_iter();
         all.filter(|&one| !permissions::has(one)).collect()
+    }
+
+    fn runtime(&self) -> Option<RuntimeState> {
+        runtimes::state()
+    }
+
+    fn choose(&self, runtime: model::Runtime) {
+        runtimes::choose(runtime);
+    }
+
+    fn forget(&self, user_id: u64) {
+        runtimes::forget(user_id);
     }
 }
 
@@ -189,7 +203,6 @@ impl App {
             store.clone(),
             web.clone(),
             requests.clone(),
-            folder.join("roblox-is-muted"),
             folder.join("roblox-files-changed"),
         );
         let (sender, mut notices) = mpsc::unbounded_channel();
@@ -473,7 +486,7 @@ impl Backend for App {
     }
 
     fn end(&self) {
-        if ENDS_AT_ONCE {
+        if PUTS_BACK_AT_END {
             self.finish_now();
         }
         self.starter.end();

@@ -317,7 +317,7 @@ fn say(
             (None, None) => "Disconnected".into(),
         },
         LogEvent::ClientDisconnect => "Connection closed".into(),
-        LogEvent::ConnectionEnded => return None,
+        LogEvent::Account(_) | LogEvent::ConnectionEnded => return None,
     })
 }
 

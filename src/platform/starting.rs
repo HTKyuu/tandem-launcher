@@ -1,13 +1,35 @@
 //! Finding the client that a start brought, among those that were there before.
 
+// Linux starts Roblox itself, so there it knows which process is the new one.
+#![cfg_attr(target_os = "linux", allow(dead_code))]
+
+use std::path::PathBuf;
 use std::time::Duration;
 
 use tokio::time::{Instant, sleep};
+
+use crate::light;
+use crate::link::Target;
+use crate::model::Secret;
+
+/// What a client is opened with.
+#[derive(Clone)]
+pub struct Launch {
+    pub user_id: u64,
+    pub target: Target,
+    /// `target` as a link, with the ticket of the account.
+    pub link: Secret,
+    /// How its files should be. Only looked at with `OWN_FILES`.
+    pub files: light::Start,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartError {
     NotInstalled,
     TimedOut,
+    /// What the person has to do first. `{name}` stands for the account.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Because(&'static str),
 }
 
 pub(super) struct Waits {
@@ -24,12 +46,17 @@ pub(super) const START_WAITS: Waits = Waits {
 };
 
 /// A client that was started.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Client {
     pub pid: u32,
     /// The program that was started is the client itself, and didn't start another
     /// one for it.
     pub is_direct: bool,
+    /// Where it writes its logs, if no other client does that there. The best one
+    /// comes first. Empty if all clients share `folders::roblox_logs`.
+    pub own_logs: Vec<PathBuf>,
+    /// What the person has to do in it first, in the same words as `Because`.
+    pub first: Option<&'static str>,
 }
 
 /// The new process there is after `open`, and what that gave. Every process

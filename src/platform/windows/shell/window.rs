@@ -1,9 +1,22 @@
 //! Showing and hiding the app's own window.
 
+use std::sync::Arc;
+
 use gpui::Window;
+use image::RgbaImage;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SW_HIDE, SW_RESTORE, SW_SHOW, ShowWindow};
+
+/// The program brings its own.
+pub fn icon() -> Option<Arc<RgbaImage>> {
+    None
+}
+
+/// Whether `show` and activating are enough to see it again.
+pub fn can_come_back(_: &Window) -> bool {
+    true
+}
 
 pub fn hide(window: &Window) {
     if let Some(handle) = hwnd(window) {

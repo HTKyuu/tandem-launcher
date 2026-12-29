@@ -4,7 +4,7 @@ name: Check
 
 on:
   push:
-    branches: [main, macos-support]
+    branches: [main, macos-support, linux-support]
   pull_request:
   workflow_dispatch:
 
@@ -32,9 +32,8 @@ jobs:
             runner: macos-15
           - name: macOS Intel
             runner: macos-15-intel
-          # Once there is src/platform/linux:
-          # - name: Linux
-          #   runner: ubuntu-24.04
+          - name: Linux
+            runner: ubuntu-24.04
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -49,15 +48,69 @@ jobs:
       - run: |
           rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt
           rustup default 1.100.1
+      # The last ones only show windows, and draw them without a graphics card.
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libssl-dev libfontconfig-dev pkg-config \
+            libwebkit2gtk-4.1-0 gnome-keyring dbus-x11 xvfb openbox \
+            libvulkan1 mesa-vulkan-drivers libegl1
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets --features demo
       - run: cargo test --locked --all-targets -- ${{ matrix.leave_out }}
-      - run: bash scripts/demo-smoke.sh
+      # Also without keys and clicks in Sober, see src/platform/linux/sober.rs.
+      - if: runner.os == 'Linux'
+        run: |
+          cargo clippy --locked --all-targets --no-default-features --features demo
+          cargo test --locked --lib --no-default-features -- platform:: app:: sessions::
+      - if: runner.os != 'Linux'
+        run: bash scripts/demo-smoke.sh
+      - if: runner.os == 'Linux'
+        run: bash scripts/linux/on-a-screen.sh bash scripts/demo-smoke.sh
+      # With real windows, keys and clicks. Nobody sits at this computer.
+      - if: runner.os == 'Linux'
+        run: >-
+          bash scripts/linux/on-a-screen.sh cargo test --locked --lib --
+          --ignored --test-threads 1 trial:: login_window::
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: pictures of ${{ matrix.name }}
           path: target/demo-smoke/*.png
+          retention-days: 7
+
+  linux-app:
+    name: Linux app
+    # The oldest one it is for: what is made there also runs on newer ones.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libssl-dev libfontconfig-dev pkg-config \
+            squashfs-tools desktop-file-utils dbus-x11 xvfb openbox \
+            libvulkan1 mesa-vulkan-drivers libegl1
+      - run: bash scripts/linux/package.sh
+      - run: bash scripts/linux/on-a-screen.sh bash scripts/linux/try-app.sh target/linux-package/*.AppImage
+      - run: |
+          sudo apt-get install -y ./target/linux-package/*.deb
+          bash scripts/linux/on-a-screen.sh bash scripts/linux/try-app.sh tandem-launcher
+          sudo apt-get remove -y tandem-launcher
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Tandem Launcher for Linux, to try out
+          path: |
+            target/linux-package/*.deb
+            target/linux-package/*.AppImage
+            target/linux-package/SHA256SUMS
           retention-days: 7
 
   mac-app:

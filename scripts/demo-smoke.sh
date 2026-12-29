@@ -4,7 +4,10 @@
 #
 #   scripts/demo-smoke.sh [folder for the pictures]
 #
-# The same on every system that has a folder in src/platform.
+# The same on every system that has a folder in src/platform. Linux needs a screen with X11
+# and a window manager for it, which can be one that nobody sees:
+#
+#   scripts/linux/on-a-screen.sh scripts/demo-smoke.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -30,3 +33,8 @@ for SHOT in "${SHOTS[@]}"; do
   fi
   echo "$FILE: $SIZE bytes"
 done
+# Every page looks different, so pictures that are the same show nothing.
+if [ "$(cksum "$OUT"/smoke-*.png | cut -d' ' -f1 | sort -u | wc -l)" -ne "${#SHOTS[@]}" ]; then
+  echo "some of the pictures are the same" >&2
+  exit 1
+fi

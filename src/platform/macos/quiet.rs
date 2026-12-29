@@ -3,19 +3,21 @@
 //! They aren't put in the background of macOS: that also slows down their network, and
 //! several clients could lose their connection.
 
-use std::fs;
-use std::sync::{Mutex, PoisonError};
-
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplication, NSApplicationActivationOptions};
 
-use super::plain::{Hidden, read_hidden, write_hidden};
 use super::processes::{Process, ROBLOX, opened};
 use super::{folders, permissions, windows};
 use crate::IDENTIFIER;
+use crate::platform::unix::hidden::{self, Hidden};
 use crate::platform::{Permission, WindowSize};
+
+/// What the settings say below the limit.
+pub fn ram_limit_hint() -> &'static str {
+    "Hidden only"
+}
 
 /// A client, safe against a process id that is used again.
 pub struct Client(pub(super) Process);
@@ -134,18 +136,9 @@ pub fn show_leftovers() -> Vec<u32> {
     leftovers.iter().map(|client| client.0.pid).collect()
 }
 
-/// Reads and changes the file with the clients that are hidden now. Without it they
-/// would stay hidden after a crash. If it can't be written, they do.
 fn note(change: impl FnOnce(&mut Vec<Hidden>)) {
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let file = folders::data().join(IDENTIFIER).join("roblox-is-hidden");
-    let before = read_hidden(&fs::read_to_string(&file).unwrap_or_default());
-    let mut now = before.clone();
-    change(&mut now);
-    if now != before {
-        let _ = fs::write(&file, write_hidden(&now));
-    }
+    hidden::note(&file, change);
 }
 
 impl From<Process> for Hidden {

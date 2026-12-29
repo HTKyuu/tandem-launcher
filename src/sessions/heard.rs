@@ -129,7 +129,7 @@ impl Heard {
                 // It joins only now, and others may wait for its server.
                 entry.wait_until = Instant::now() + GAME_ID_WITHIN;
             }
-            LogEvent::CheckShown | LogEvent::CheckSolved => {}
+            LogEvent::Account(_) | LogEvent::CheckShown | LogEvent::CheckSolved => {}
             LogEvent::Joining { game_id, place_id } => {
                 self.on_the_way();
                 running.phase = Phase::Joining;

@@ -26,7 +26,7 @@ use app::{App, Backend, Event};
 use platform::lock::{Lock, ROBLOX_LOCK};
 use platform::shell::desk::{Call, only_once};
 use platform::shell::message;
-use platform::{folders, processes};
+use platform::{folders, login_window, processes};
 
 /// The name of the folder with what is saved, and what makes a second start find
 /// the first one.
@@ -41,6 +41,9 @@ const IDENTIFIER: &str = match option_env!("TANDEM_IDENTIFIER") {
 const IS_REAL: bool = option_env!("TANDEM_IDENTIFIER").is_none();
 
 pub fn run() {
+    if login_window::ran_alone() {
+        return;
+    }
     let Some(only) = only_once(IDENTIFIER) else {
         return;
     };

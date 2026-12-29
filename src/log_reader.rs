@@ -22,6 +22,8 @@ pub enum LogEvent {
     /// Roblox shows a check that only a person can solve, and doesn't join before.
     CheckShown,
     CheckSolved,
+    /// The account that is on its way to a game. Only `follow` tells it.
+    Account(u64),
     /// The person left the game or closes the window.
     Left,
     /// The game sends the account to another server.
@@ -153,8 +155,12 @@ fn read_end(message: &str) -> Option<LogEvent> {
     })
 }
 
+/// Sober writes this in front of what Roblox says.
+const OF_SOBER: &str = "info: Roblox: ";
+
 /// The tag and the message of `time,seconds,thread,level[,word] [tag] message`.
 pub(crate) fn split_line(line: &str) -> Option<(&str, &str)> {
+    let line = line.strip_prefix(OF_SOBER).unwrap_or(line);
     let (prefix, rest) = line.trim_end().split_once(" [")?;
     if prefix.contains(char::is_whitespace) || prefix.split(',').count() < 4 {
         return None;
@@ -228,6 +234,40 @@ pub fn find_log(dir: &Path, started: SystemTime, taken: &HashSet<PathBuf>) -> Op
         .filter(|(created, path)| *created >= earliest && !taken.contains(path))
         .max()
         .map(|(_, path)| path)
+}
+
+/// The log of a client that nobody shares its folders with: the newest one there that
+/// was written to since `started` and in which Roblox itself says something. The first
+/// folder that has one counts.
+pub fn find_own_log(folders: &[PathBuf], started: SystemTime) -> Option<PathBuf> {
+    let newest = |folder: &PathBuf| {
+        fs::read_dir(folder)
+            .ok()?
+            .flatten()
+            // Not for one that only points to another one.
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .filter(|entry| is_own_log(&entry.file_name().to_string_lossy()))
+            .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+            .filter(|(modified, path)| *modified + COARSE >= started && says_something(path))
+            .max()
+            .map(|(_, path)| path)
+    };
+    folders.iter().find_map(newest)
+}
+
+/// The time of a file can be a little older than the clock.
+const COARSE: Duration = Duration::from_millis(20);
+
+fn is_own_log(name: &str) -> bool {
+    name.ends_with(".log") && !name.contains("CrashHandler")
+}
+
+fn says_something(log: &Path) -> bool {
+    let mut beginning = Vec::new();
+    let read = File::open(log).and_then(|log| log.take(BEGINNING).read_to_end(&mut beginning));
+    let mut does = false;
+    Lines::default().add(&beginning, &mut |line| does |= split_line(line).is_some());
+    read.is_ok() && does
 }
 
 /// What tells a client's log from the others.
@@ -384,7 +424,10 @@ impl Log {
             }
             let mut chunk = vec![0; LONGEST_LINE];
             while let Ok(length @ 1..) = file.read(&mut chunk) {
-                let mut hear = |line: &str| events.extend(read_line(line));
+                let mut hear = |line: &str| {
+                    let account = || read_account(line).map(LogEvent::Account);
+                    events.extend(read_line(line).or_else(account));
+                };
                 self.lines.add(&chunk[..length], &mut hear);
             }
         }
@@ -693,6 +736,9 @@ mod tests {
         assert_eq!(shortened("öäüß".into(), 3), "öä…");
     }
 
+    /// On Linux nobody can say when a file was created, and there each client has its
+    /// own logs.
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn finds_newest_free_player_log() {
         let dir = tempfile::tempdir().unwrap();
@@ -726,6 +772,48 @@ mod tests {
             find_log(&dir.path().join("missing"), started, &HashSet::new()),
             None
         );
+    }
+
+    #[test]
+    fn a_log_of_its_own_is_the_newest_with_words_of_roblox() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = SystemTime::now();
+        let second = Duration::from_secs(1);
+        let folders = ["engine", "sober"].map(|name| dir.path().join(name));
+        let add = |folder: usize, name: &str, modified: SystemTime, text: &str| {
+            fs::create_dir_all(&folders[folder]).unwrap();
+            let path = folders[folder].join(name);
+            fs::write(&path, text).unwrap();
+            let file = File::options().write(true).open(&path).unwrap();
+            file.set_times(FileTimes::new().set_modified(modified))
+                .unwrap();
+            path
+        };
+        let find = || find_own_log(&folders, started);
+        assert_eq!(find(), None);
+
+        let sober = format!("info: app: started\ninfo: Roblox: {SERVER_LINE}");
+        let of_sober = add(1, "latest.log", started + second, &sober);
+        add(1, "other.log", started + 2 * second, "info: app: started\n");
+        add(1, "2_CrashHandler.log", started + 3 * second, SERVER_LINE);
+        assert_eq!(find(), Some(of_sober));
+
+        // Of an earlier client.
+        add(0, "1_last.log", started - second, SERVER_LINE);
+        let engine = add(0, "2_last.log", started + second, SERVER_LINE);
+        add(0, "notes.txt", started + 2 * second, SERVER_LINE);
+        assert_eq!(find(), Some(engine));
+    }
+
+    #[test]
+    fn reads_what_sober_passes_on() {
+        let line = format!("info: Roblox: {SERVER_LINE}");
+        assert_eq!(read_line(&line), Some(LogEvent::Joined));
+        assert_eq!(
+            read_line(&format!("info: Roblox: info: Roblox: {SERVER_LINE}")),
+            None
+        );
+        assert_eq!(read_line(&format!("info: app: {SERVER_LINE}")), None);
     }
 
     #[test]
@@ -848,6 +936,7 @@ mod tests {
     async fn follows_a_log_from_the_start() {
         let (mut events, _) = follow_fast(&sample("join_and_leave.log"));
 
+        assert_eq!(next(&mut events).await, LogEvent::Account(1000001));
         assert_eq!(next(&mut events).await, joining(GAME_ID, 4820173365));
         assert_eq!(next(&mut events).await, LogEvent::Joined);
         assert_eq!(next(&mut events).await, LogEvent::Left);

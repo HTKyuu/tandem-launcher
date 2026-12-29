@@ -83,26 +83,26 @@ impl Store {
     /// then. Blocks while the system asks the person, like all that has to do with
     /// sessions.
     pub fn is_locked(&self) -> bool {
-        vault::unlock(false);
+        self.unlock(false);
         (self.is_locked)()
     }
 
     pub fn set_session(&self, user_id: u64, secret: &Secret) -> io::Result<()> {
         // Before the files are taken, or the window would wait for the person too.
-        vault::unlock(true);
+        self.unlock(true);
         self.files().set_session(user_id, secret)
     }
 
     /// None if there is no session or it can't be decrypted.
     pub fn session(&self, user_id: u64) -> Option<Secret> {
-        vault::unlock(false);
+        self.unlock(false);
         self.files().session(user_id)
     }
 
     /// Replaces the account's session if it still is `old`. False if it isn't:
     /// then the person logged in again or removed the account.
     pub fn renew_session(&self, user_id: u64, old: &Secret, new: &Secret) -> io::Result<bool> {
-        vault::unlock(false);
+        self.unlock(false);
         let mut files = self.files();
         if files.session(user_id).as_ref() != Some(old) {
             return Ok(false);
@@ -122,7 +122,7 @@ impl Store {
         if session.is_none() && self.is_locked() {
             return Ok(false);
         }
-        vault::unlock(false);
+        self.unlock(false);
         let mut files = self.files();
         if files.session(user_id).as_ref() != session {
             return Ok(false);
@@ -146,6 +146,12 @@ impl Store {
                 automation.users.retain(|&id| id != user_id);
             }
         })
+    }
+
+    /// See `vault::unlock`.
+    fn unlock(&self, make: bool) {
+        let has_logins = !self.files().sessions.value.is_empty();
+        vault::unlock(make, has_logins);
     }
 
     fn files(&self) -> MutexGuard<'_, Files> {
@@ -243,7 +249,7 @@ mod tests {
     use crate::model::automation::{Automation, Every, Key, Step};
     use crate::model::preset::{ItemId, Preset};
     use crate::model::{Account, Game, Saved, Secret, Server, Settings, Style, Theme, Windows};
-    use crate::model::{Closing, FpsCap, MemoryWarning, StartCooldown};
+    use crate::model::{Closing, FpsCap, MemoryWarning, Runtime, StartCooldown};
     use std::fs;
     #[cfg(windows)]
     use std::fs::OpenOptions;
@@ -311,6 +317,7 @@ mod tests {
                     last_place: Some(10),
                     last_server: Some(1),
                     windows: Windows::OnlyMain,
+                    muted: true,
                     start_cooldown: StartCooldown::Ten,
                     closing: Closing::Exit,
                     transparency: 30,
@@ -324,9 +331,11 @@ mod tests {
                     }],
                     fps_cap: FpsCap::Fps60,
                     ram_limit: None,
+                    save_ram: false,
                     memory_warning: MemoryWarning::Mb3072,
                     streamer_mode: true,
                     developer_mode: true,
+                    runtime: Runtime::Cordial,
                 };
             })
             .unwrap();
@@ -377,6 +386,7 @@ mod tests {
                 last_place: None,
                 last_server: None,
                 windows: Windows::HideAll,
+                muted: false,
                 start_cooldown: StartCooldown::One,
                 closing: Closing::Tray,
                 transparency: 0,
@@ -386,9 +396,11 @@ mod tests {
                 presets: vec![],
                 fps_cap: FpsCap::Fps15,
                 ram_limit: Some(150),
+                save_ram: true,
                 memory_warning: MemoryWarning::Mb2048,
                 streamer_mode: false,
                 developer_mode: false,
+                runtime: Runtime::Auto,
             }
         );
     }
@@ -415,6 +427,7 @@ mod tests {
         assert!(!saved.settings.rejoin);
         assert_eq!(saved.settings.fps_cap, FpsCap::Fps15);
         assert_eq!(saved.settings.ram_limit, Some(150));
+        assert!(saved.settings.save_ram);
 
         store.update(|_| {}).unwrap();
         let text = fs::read_to_string(dir.path().join("state.json")).unwrap();

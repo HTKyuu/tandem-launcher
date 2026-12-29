@@ -5,7 +5,7 @@
 use std::io;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use super::sealed::{self, Key};
+use crate::platform::unix::sealed::{self, Key};
 
 static KEY: Mutex<State> = Mutex::new(State::Unknown);
 
@@ -20,7 +20,7 @@ enum State {
 
 /// Has to come before the others, because macOS may ask the person meanwhile. Blocks
 /// until that is answered. With `make` there is a key afterwards if there was none.
-pub fn unlock(make: bool) {
+pub fn unlock(make: bool, _has_logins: bool) {
     let mut state = state();
     if !matches!(*state, State::Unknown) {
         return;

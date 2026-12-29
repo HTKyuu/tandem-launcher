@@ -39,8 +39,6 @@ const TRIM_AFTER_JOINING: Duration = Duration::from_secs(15);
 /// How long after its first window a client counts as in the game if its log
 /// never said so.
 const LOADED_AFTER: Duration = Duration::from_secs(60);
-/// A client begins to play at any time, and Windows forgets nothing meanwhile.
-const MUTE_EVERY: Duration = Duration::from_secs(1);
 const TRIM_EVERY: Duration = Duration::from_secs(60);
 /// How often windows are looked at that Roblox draws with Vulkan. Somebody could
 /// minimize one and bring it back.
@@ -106,6 +104,8 @@ pub enum PlayError {
     NoConnection,
     NotInstalled,
     TimedOut,
+    /// See `StartError::Because`.
+    Because(&'static str),
     /// Roblox gave an answer that doesn't fit.
     Other,
 }
@@ -122,6 +122,10 @@ pub enum Notice {
     Limited(u64),
     /// Roblox renewed the account's login, but it couldn't be saved.
     LoginNotSaved(u64),
+    /// See `processes::Client::first`.
+    First(u64, &'static str),
+    /// Its Roblox is logged in to another account.
+    OtherAccount(u64),
     /// Roblox wants a person to solve a check in the account's window.
     Verify {
         user_id: u64,
@@ -198,11 +202,6 @@ pub trait Starter: Send + Sync {
     /// moment after `Hide`, and as long as it hangs.
     fn visible(&self, handles: &[u64]) -> impl Future<Output = Vec<u64>> + Send;
 
-    /// Mutes exactly these clients. The others get back the sound that was taken
-    /// from them, also those that are gone. True if one that opens later, no matter
-    /// how, may begin muted because of that: then it has to be called again.
-    fn mute_only(&self, handles: &[u64]) -> impl Future<Output = bool> + Send;
-
     /// Sees to it that a client that draws with Vulkan still does after its window
     /// was minimized. True if there is such a client: then it has to be called
     /// again and again.
@@ -225,8 +224,6 @@ struct Inner<S> {
     /// Held while a client is told to hide, show or need less.
     acting: tokio::sync::Mutex<()>,
     automations: Mutex<Automations>,
-    /// Held while the clients are muted.
-    muting: tokio::sync::Mutex<()>,
     /// Counts the changes of `entries`.
     changes: watch::Sender<u64>,
     /// Counts the clients that didn't come back in time after an update.
@@ -483,7 +480,6 @@ impl<S: Starter + 'static> Sessions<S> {
                 rejoins: AtomicBool::new(false),
                 ram_limit: AtomicU64::new(0),
                 one_group: tokio::sync::Mutex::default(),
-                muting: tokio::sync::Mutex::default(),
                 acting: tokio::sync::Mutex::default(),
                 automations: Mutex::default(),
             }),
@@ -571,8 +567,14 @@ impl<S: Starter + 'static> Sessions<S> {
 
     /// How many accounts start, or have a Roblox that is open.
     pub fn open(&self) -> usize {
+        self.open_users().len()
+    }
+
+    /// Those accounts.
+    pub fn open_users(&self) -> Vec<u64> {
         let entries = self.inner.entries();
-        entries.iter().filter(|e| e.is_open_or_starts()).count()
+        let open = entries.iter().filter(|entry| entry.is_open_or_starts());
+        open.map(|entry| entry.running.user_id).collect()
     }
 
     /// Closes the account's Roblox, or cancels its start.
@@ -661,25 +663,17 @@ impl<S: Starter + 'static> Sessions<S> {
             }
         });
         let all_back = |_: &u64| !inner.entries().iter().any(|entry| entry.window.hidden);
-        // Side by side, so that one that hangs doesn't cost the others anything.
-        let shown = async {
-            let _ = timeout(PUT_BACK_WITHIN, changes.wait_for(all_back)).await;
-        };
-        let _ = tokio::join!(shown, timeout(PUT_BACK_WITHIN, inner.mute_hidden()));
+        let _ = timeout(PUT_BACK_WITHIN, changes.wait_for(all_back)).await;
         // Nobody does it anymore when they are opened later.
         let _ = timeout(PUT_BACK_WITHIN, inner.starter.keep_drawing()).await;
     }
 
-    /// Hides and shows the windows, and mutes the hidden ones. Never ends. One loop
-    /// does it for all clients, so what they are told can't overtake each other.
+    /// Hides and shows the windows. Never ends. One loop does it for all clients, so
+    /// what they are told can't overtake each other.
     pub fn watch_windows(&self) -> impl Future<Output = ()> + Send + 'static {
         let inner = self.inner.clone();
         async move {
-            tokio::join!(
-                inner.watch_windows(),
-                inner.watch_sound(),
-                inner.watch_drawing()
-            );
+            tokio::join!(inner.watch_windows(), inner.watch_drawing());
         }
     }
 
@@ -994,20 +988,6 @@ impl<S: Starter + 'static> Inner<S> {
 
     /// On its own, because it may take a while and nobody should have to wait for
     /// a window because of it.
-    async fn watch_sound(&self) {
-        let mut changes = self.changes.subscribe();
-        loop {
-            changes.mark_unchanged();
-            let owes = self.mute_hidden().await;
-            let is_open = self.entries().iter().any(|entry| entry.handle.is_some());
-            if is_open || owes {
-                let _ = timeout(MUTE_EVERY, changes.changed()).await;
-            } else {
-                let _ = changes.changed().await;
-            }
-        }
-    }
-
     async fn watch_drawing(&self) {
         let mut changes = self.changes.subscribe();
         loop {
@@ -1018,19 +998,6 @@ impl<S: Starter + 'static> Inner<S> {
                 let _ = changes.changed().await;
             }
         }
-    }
-
-    /// Mutes the clients that are to be hidden, and only those. See
-    /// `Starter::mute_only` for what it returns.
-    async fn mute_hidden(&self) -> bool {
-        // Or an older list could be the last one.
-        let _one_at_a_time = self.muting.lock().await;
-        let hidden: Vec<u64> = {
-            let entries = self.entries();
-            let hidden = entries.iter().filter(|entry| entry.running.hidden);
-            hidden.filter_map(|entry| entry.handle).collect()
-        };
-        self.starter.mute_only(&hidden).await
     }
 
     /// Starts the account as soon as it is known where to.
@@ -1275,10 +1242,6 @@ mod tests {
         looks: Vec<(Vec<u64>, u128)>,
         shows_leftovers: usize,
         drawings: usize,
-        muted: Vec<u64>,
-        sound_hangs: bool,
-        mutes: usize,
-        owes_sound: bool,
     }
 
     struct Client {
@@ -1479,17 +1442,6 @@ mod tests {
             true
         }
 
-        async fn mute_only(&self, handles: &[u64]) -> bool {
-            let hangs = self.state().sound_hangs;
-            if hangs {
-                std::future::pending::<()>().await;
-            }
-            let mut state = self.state();
-            state.muted = handles.to_vec();
-            state.mutes += 1;
-            state.owes_sound
-        }
-
         fn show_leftovers(&self) {
             self.state().shows_leftovers += 1;
         }
@@ -1516,10 +1468,6 @@ mod tests {
             looks: Vec::new(),
             shows_leftovers: 0,
             drawings: 0,
-            muted: Vec::new(),
-            sound_hangs: false,
-            mutes: 0,
-            owes_sound: false,
         })));
         (Arc::new(Sessions::new(fake.clone())), fake)
     }
@@ -2285,57 +2233,6 @@ mod tests {
         sleep(SECOND).await;
 
         assert_eq!(fake.told(), [(1, Action::Hide), (3, Action::Hide)]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn exactly_the_hidden_ones_are_muted() {
-        let (sessions, fake) = hidden(&[1, 2]).await;
-        // Already before there is a window, because the sound could come first.
-        sleep(Duration::from_millis(1)).await;
-        assert_eq!(fake.state().muted, [handle(1), handle(2)]);
-
-        sessions.set_hidden(&[1], false);
-        sleep(Duration::from_millis(1)).await;
-        assert_eq!(fake.state().muted, [handle(2)]);
-
-        sessions.set_hidden(&[1], true);
-        sessions.close(2).await;
-        sleep(Duration::from_millis(1)).await;
-        assert_eq!(fake.state().muted, [handle(1)]);
-
-        // Again and again, because it begins to play at any time.
-        fake.state().muted.clear();
-        sleep(MUTE_EVERY).await;
-        assert_eq!(fake.state().muted, [handle(1)]);
-    }
-
-    /// An earlier launcher may have left Roblox muted, and the person opens it
-    /// without this one.
-    #[tokio::test(start_paused = true)]
-    async fn without_a_client_it_looks_on_only_as_long_as_sound_is_owed() {
-        let (sessions, fake) = sessions(None);
-        fake.state().owes_sound = true;
-        tokio::spawn(sessions.watch_windows());
-        sleep(3 * MUTE_EVERY + SECOND / 2).await;
-        assert_eq!(fake.state().mutes, 4);
-        fake.state().owes_sound = false;
-        sleep(10 * MUTE_EVERY).await;
-        assert_eq!(fake.state().mutes, 5);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn quitting_gives_the_sound_back_but_does_not_wait_forever() {
-        let (sessions, fake) = hidden(&[1]).await;
-        sleep(SECOND).await;
-        assert_eq!(fake.state().muted, [handle(1)]);
-        sessions.put_back_hidden().await;
-        assert!(fake.state().muted.is_empty());
-
-        let (sessions, fake) = hidden(&[1]).await;
-        fake.state().sound_hangs = true;
-        let began = Instant::now();
-        sessions.put_back_hidden().await;
-        assert!(began.elapsed() <= PUT_BACK_WITHIN);
     }
 
     #[tokio::test(start_paused = true)]

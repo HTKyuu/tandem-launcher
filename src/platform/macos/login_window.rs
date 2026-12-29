@@ -82,6 +82,11 @@ impl Drop for Window {
     }
 }
 
+/// Whether this process is only there for the login window. Then that is over now.
+pub fn ran_alone() -> bool {
+    false
+}
+
 /// WebKit is a part of macOS.
 pub fn has_webview() -> bool {
     true

@@ -3,7 +3,8 @@
 //!     cargo run --features demo --example demo -- "t=light&s=plain&tab=games&n=10"
 //!
 //! opens it, and with a folder in front pictures of any number of them are saved
-//! there instead, without a window that anybody sees:
+//! there instead, without a window that anybody sees. On Linux that needs a screen
+//! with X11, like the one of `xvfb-run`:
 //!
 //!     … --example demo -- pictures "home:home=usual" "menu:n=3&menu"
 //!
@@ -31,7 +32,10 @@
 //!   servers=…      number of private servers of the first game, 2 without it
 //!   server=…       the last private server
 //!   noblur         "Transparency effects" is off in Windows
-//!   ask            the system still has to allow keys and pictures
+//!   runtime        as on Linux, with two programs that Roblox runs in, or with all or
+//!                  none
+//!   ask            the system still has to allow keys, pictures and graphics
+//!   potato         potato graphics are on
 //!   nostart        Start with Windows can't be switched
 //!   fixed          another order of the accounts can't be saved
 //!   late=…         milliseconds until an order is saved
@@ -45,7 +49,8 @@
 //!   size=900x580   size of the window
 //!   do=…           what a person does then, one after another: click:x,y
 //!                  right:x,y down:x,y move:x,y up:x,y scroll:x,y,lines key:tab
-//!                  type:text wait:ms and shot:name for a picture in between
+//!                  type:text wait:ms shot:name for a picture in between, and quit,
+//!                  which only Linux asks about in the window
 
 mod items;
 
@@ -74,7 +79,7 @@ use crate::model::automation::{Automation, Every, INSIDE, Key, Spot, Step};
 use crate::model::preset::{ItemId, Preset};
 use crate::model::{Account, Game, Server, Settings, Style, Theme, Windows};
 use crate::pace::Problem;
-use crate::platform::{HAS_MENU_BAR, LockState, Permission, Picture};
+use crate::platform::{HAS_MENU_BAR, LockState, Permission, Picture, RuntimeState};
 use crate::sessions::Phase;
 use crate::sessions::automations;
 use crate::ui::{self, Root};
@@ -299,6 +304,7 @@ impl Fake {
                 _ => Windows::HideAll,
             },
             transparency: query.number("clear").unwrap_or(0) as u8,
+            potato_graphics: query.has("potato"),
             streamer_mode: query.has("streamer"),
             developer_mode: query.has("dev"),
             ram_limit: Some(150),
@@ -320,9 +326,23 @@ impl Fake {
             autostart: false,
             windows_transparency: !query.has("noblur"),
             missing: match query.has("ask") {
-                true => vec![Permission::Input, Permission::Pictures],
+                true => vec![Permission::Input, Permission::Pictures, Permission::Flags],
                 false => Vec::new(),
             },
+            runtime: query.has("runtime").then_some(RuntimeState {
+                name: Some("Nightcap"),
+                hint: Some(match query.get("runtime") {
+                    Some("none") => "Install Sober, Cordial, Nightcap or Mocktail first.",
+                    Some("all") => "Every account gets a Sober of its own.",
+                    _ => "Every account logs in once in the Nightcap window.",
+                }),
+                only_one: None,
+                installed: match query.get("runtime") {
+                    Some("all") => [false, true, true, true, true],
+                    Some("none") => Default::default(),
+                    _ => [false, false, false, true, true],
+                },
+            }),
             lock: if query.has("busy") {
                 LockState::Busy
             } else {
@@ -1145,8 +1165,10 @@ pub fn run() {
 async fn show(folder: &std::path::Path, name: &str, query: Query, cx: &mut AsyncApp) {
     let (sender, mut events) = mpsc::unbounded_channel();
     let demo = Arc::new(Demo::new(query.clone(), sender));
+    let asked = demo.clone();
     let opening = cx.update(|cx| {
-        let options = options(false, cx);
+        // Linux only draws what is on a screen, and that can be one nobody sees.
+        let options = options(cfg!(target_os = "linux"), cx);
         cx.open_window(options, |window, cx| {
             cx.new(|cx| Root::new(demo, window, cx))
         })
@@ -1171,7 +1193,8 @@ async fn show(folder: &std::path::Path, name: &str, query: Query, cx: &mut Async
     // Nobody asks a window for pictures that can't be seen.
     let any: AnyWindowHandle = window.into();
     let drawing = cx.spawn(async move |cx| {
-        loop {
+        // There it is on a screen, and one that was drawn already isn't shown again.
+        while !cfg!(target_os = "linux") {
             cx.background_executor()
                 .timer(Duration::from_millis(16))
                 .await;
@@ -1204,6 +1227,11 @@ async fn show(folder: &std::path::Path, name: &str, query: Query, cx: &mut Async
         let (what, how) = step.split_once(':').unwrap_or((step, ""));
         match what {
             "wait" => wait(how.parse().unwrap()).await,
+            // As in the tray.
+            "quit" => {
+                let backend: Arc<dyn Backend> = asked.clone();
+                cx.update(|cx| crate::window::ask_and_quit(window, backend, cx));
+            }
             "shot" => save(&window, &folder.join(format!("{name}-{how}.png")), cx),
             _ => person(&window, what, how, cx),
         }
@@ -1214,7 +1242,11 @@ async fn show(folder: &std::path::Path, name: &str, query: Query, cx: &mut Async
 }
 
 fn save(window: &WindowHandle<Root>, path: &std::path::Path, cx: &mut AsyncApp) {
-    let picture = window.update(cx, |_, window, _| window.render_to_image());
+    #[cfg(not(target_os = "linux"))]
+    let draw = |window: &gpui::Window| window.render_to_image().ok();
+    #[cfg(target_os = "linux")]
+    let draw = crate::platform::shell::window::picture;
+    let picture = window.update(cx, |_, window, _| draw(window));
     let picture = picture.expect("it is open").expect("it can be drawn");
     picture.save(path).expect("the folder is there");
 }

@@ -18,7 +18,7 @@ use super::store::Change;
 use super::theme::Colors;
 use super::{Root, Tab, now_ms, words};
 use crate::model::automation::{Automation, Key, Step};
-use crate::platform::{NAME, Permission};
+use crate::platform::{NAME, Permission, permissions};
 use crate::sessions::automations::Progress;
 
 /// Longer names are cut when they are typed in.
@@ -323,10 +323,24 @@ impl Root {
     }
 
     /// What to do about a permission that is missing. None if the person gave it.
-    fn ask_row(&self, permission: Permission, c: &Colors, cx: &mut Context<Root>) -> Option<Div> {
+    pub(super) fn ask_row(
+        &self,
+        permission: Permission,
+        c: &Colors,
+        cx: &mut Context<Root>,
+    ) -> Option<Div> {
         let state = self.store.state()?;
         if !state.missing.contains(&permission) {
             return None;
+        }
+        let c = *c;
+        let line = |text: String| {
+            let text = div().flex_1().min_w_0().text_color(c.mute).child(text);
+            div().flex().items_center().gap(px(10.)).child(text)
+        };
+        // Then there is nothing to allow.
+        if let Some(reason) = permissions::why_not(permission) {
+            return Some(line(reason.to_owned()));
         }
         let (id, text) = match permission {
             Permission::Input => (
@@ -337,14 +351,13 @@ impl Root {
                 "allow-pictures",
                 format!("{NAME} doesn't let Tandem Launcher see Roblox windows yet."),
             ),
+            Permission::Flags => (
+                "allow-flags",
+                format!("{NAME} doesn't let Tandem Launcher change Roblox's graphics yet."),
+            ),
         };
         let ask = cx.listener(move |root, _: &Pressed, _, _| root.backend.ask_for(permission));
-        let row = div()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .child(div().flex_1().min_w_0().text_color(c.mute).child(text));
-        Some(row.child(small_button(id, c, "Allow").on_press(ask)))
+        Some(line(text).child(small_button(id, &c, "Allow").on_press(ask)))
     }
 
     pub fn draw_automation(&mut self, window: &mut Window, cx: &mut Context<Root>) -> Div {
