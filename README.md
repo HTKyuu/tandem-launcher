@@ -27,7 +27,7 @@ It is free and needs no administrator rights.
 
 ### Mac (test version)
 
-For macOS 14 and newer, on Apple chips and Intel. Starting one Roblox account and hiding it was tried on a real Mac. **Several accounts at once weren't tried yet**, and neither was what is new in 0.13.0.
+For macOS 14 and newer, on Apple chips and Intel. Two accounts at once, hiding, *Save RAM on macOS* and automations were tried on a real Mac and work. What is new in 0.14.0 wasn't tried there yet.
 
 1. Open the [newest release](https://github.com/HTKyuu/tandem-launcher/releases/latest) and download the file that ends in `.dmg`.
 2. Open it and drag the app to Applications.
@@ -119,7 +119,7 @@ The Mac version is the same app with the same window. This is what differs:
 
 | | Windows | Mac |
 |---|---|---|
-| Several accounts at once | yes | made for it, not tried with real accounts yet |
+| Several accounts at once | yes | yes, tried with two accounts |
 | Hiding windows | yes | yes, like **Hide** in the menu |
 | *Roblox sound* | yes | yes |
 | FPS cap for hidden accounts | yes | yes |
