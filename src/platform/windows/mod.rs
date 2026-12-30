@@ -2,7 +2,9 @@
 
 pub mod camera;
 pub mod clock;
+mod cores;
 pub mod drawing;
+mod flush;
 pub mod folders;
 pub mod lock;
 pub mod login_window;
@@ -22,6 +24,7 @@ pub const ABILITIES: Abilities = Abilities {
     graphics_flags: true,
     vulkan: true,
     ram_limit: true,
+    one_core: true,
     save_ram: false,
     unseen_visits: true,
 };

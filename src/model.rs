@@ -189,6 +189,8 @@ pub struct Settings {
     /// Whether accounts that start hidden need less RAM, where nothing can limit it. They
     /// are less sharp then.
     pub save_ram: bool,
+    /// Hidden accounts run on a single processor core.
+    pub one_core: bool,
     /// How much memory Windows may reserve for an account before Home warns.
     pub memory_warning: MemoryWarning,
     /// Whether names are hidden, up to the first letter.
@@ -316,7 +318,7 @@ impl Default for Settings {
             last_place: None,
             last_server: None,
             windows: Windows::default(),
-            muted: false,
+            muted: true,
             start_cooldown: StartCooldown::default(),
             transparency: 0,
             potato_graphics: false,
@@ -327,6 +329,7 @@ impl Default for Settings {
             fps_cap: FpsCap::default(),
             ram_limit: Some(150),
             save_ram: true,
+            one_core: false,
             memory_warning: MemoryWarning::default(),
             streamer_mode: false,
             developer_mode: false,

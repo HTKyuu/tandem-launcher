@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 use super::flatpak::{Sandbox, Scope, files_of, sandboxes, user_folder};
 use super::network::{self, Way};
 use super::runtimes::{Kind, Opened, UNKNOWN};
-use super::{folders, private_folder, processes, tree};
+use super::{folders, memory, private_folder, processes, tree};
 use crate::IDENTIFIER;
 use crate::light::{Light, POTATO};
 use crate::platform::RuntimeState;
@@ -133,6 +133,7 @@ pub(super) fn spawn(mut command: Command) -> Result<std::process::Child, StartEr
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    memory::with_less(&mut command);
     command.spawn().map_err(|_| StartError::NotInstalled)
 }
 
@@ -357,6 +358,7 @@ mod tests {
             target: Default::default(),
             link: crate::model::Secret::new("roblox-player:1"),
             files: Default::default(),
+            one_core: false,
         }
     }
 }

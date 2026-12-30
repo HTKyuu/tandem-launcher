@@ -146,6 +146,8 @@ fn command(program: &Path, link: &Secret, save_ram: bool) -> Command {
     if save_ram {
         command.args(["-AppleMagnifiedMode", "YES"]);
         command.env("MallocSpaceEfficient", "1");
+        // The same for the allocator that Roblox may bring along (mimalloc).
+        command.env("MIMALLOC_PURGE_DELAY", "0");
     }
     if let Some(folder) = program.parent() {
         command.current_dir(folder);
@@ -362,7 +364,10 @@ mod tests {
         let expected = ["-protocolString", "the-link", "-AppleMagnifiedMode", "YES"];
         assert_eq!(arguments, expected);
         let around: Vec<_> = command.get_envs().collect();
-        let switch = ("MallocSpaceEfficient".as_ref(), Some("1".as_ref()));
-        assert_eq!(around, [switch]);
+        let switches = [("MIMALLOC_PURGE_DELAY", "0"), ("MallocSpaceEfficient", "1")];
+        assert_eq!(
+            around,
+            switches.map(|(name, value)| (name.as_ref(), Some(value.as_ref())))
+        );
     }
 }

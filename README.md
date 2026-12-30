@@ -14,7 +14,7 @@ Starts several of your own Roblox accounts side by side, so you can test your mu
 
 It runs on **Windows**, and there are first **test versions for Mac and Linux**. What is different there is in [On a Mac](#on-a-mac) and [On Linux](#on-linux), and marked in the text.
 
-It doesn't change Roblox's program and puts no code into it. It only presses keys or clicks in a game if you set up an [automation](#automations) for that. While an account starts hidden, with *Potato graphics* or with *Roblox sound* on *Muted*, some settings of Roblox are different for a few seconds, see [What hidden accounts do differently](#what-hidden-accounts-do-differently).
+It doesn't change Roblox's program and puts no code into it. It only presses keys or clicks in a game if you set up an [automation](#automations) for that. While an account starts, some settings of Roblox are different for a few seconds, and on Windows the file with Roblox's own login is locked while accounts run. See [What hidden accounts do differently](#what-hidden-accounts-do-differently) and [Several accounts and one login file](#several-accounts-and-one-login-file).
 
 ## Download
 
@@ -55,7 +55,7 @@ For computers with an Intel or AMD processor (x86_64), on Wayland and X11. It op
 6. **Friends** makes accounts friends with each other: select them and press **Make friends**. Friends that are there already are skipped.
 7. **Avatar** dresses your accounts in free items that Roblox itself made: select accounts, pick items and press **Wear**. An account that doesn't have one yet gets it, always for 0 Robux. An item only takes the place of the same part. **Save preset** keeps what you picked as an outfit, and an outfit takes the place of everything an account wears.
 8. **Automation** presses keys and clicks in your accounts every 1, 5 or 10 minutes, also in hidden ones, for example so that they aren't kicked for idling. See [Automations](#automations).
-9. Drag your main account to the first place in the account list, or move it with Ctrl (Cmd on a Mac) and the arrow keys. In **Settings**, *Same server* puts accounts you start together into one server, and is off by default. *Roblox windows* decides which windows you see: *Hide all* (the default), *Only first shown* or *Show all*. *Roblox sound* below it turns the sound of all accounts off, also of shown ones: with *Muted*, Roblox starts with its volume at 0, and voice chat too. Both count for accounts you start next.
+9. Drag your main account to the first place in the account list, or move it with Ctrl (Cmd on a Mac) and the arrow keys. In **Settings**, *Same server* puts accounts you start together into one server, and is off by default. *Roblox windows* decides which windows you see: *Hide all* (the default), *Only first shown* or *Show all*. *Roblox sound* below it is on *Muted* by default, which turns the sound of all accounts off, also of shown ones: Roblox then starts with its volume at 0, and voice chat too. Both count for accounts you start next.
 10. *Streamer mode* in **Settings** shows only the first letter of your accounts' names. Their pictures stay.
 11. *Developer mode* in **Settings** adds **Logs** to the three dots of an account: when it joined or was kicked, and what your game's scripts print, warn and get wrong on its side. *Everything* shows all that Roblox writes down. Logins, your user name on the computer and addresses are left out.
 12. *Potato graphics* in **Settings** starts all accounts, also shown ones, with the lowest graphics Roblox allows: no anti-aliasing, no grass, simple textures and models, a gray sky and light that doesn't change. Accounts that run already get it when they rejoin or restart. On a Mac, macOS has to allow it first, see [On a Mac](#on-a-mac).
@@ -88,18 +88,30 @@ Good to know:
 
 ## What hidden accounts do differently
 
+On Windows every account needs less memory, also a shown one:
+
+- **It draws with Vulkan.** Windows then reserves about 1 GB for it instead of 1.5 GB. For this the launcher writes `ClientSettings\ClientAppSettings.json` next to Roblox's program, with a flag that Roblox allows. Flags you have there yourself stay. With Direct3D, a hidden account would also keep about 330 MB of every place it leaves by a teleport. If one draws with Direct3D all the same and gets much bigger, its window comes up for a second, see-through, below all others and without the focus. Roblox then lets go of that.
+- **Its allocator reserves less**, with a variable that only this Roblox gets. That is about 55 MB, measured on Roblox's home screen.
+- **It has no crash handler.** Roblox starts a second program for each account that only reports crashes, and needs about 24 MB. The launcher ends it after 15 seconds. So Roblox gets no reports of crashes from accounts you start here.
+
 An account that starts hidden needs less of your computer. On a Mac there are the FPS cap and *Save RAM on macOS*, on Linux the FPS cap and the RAM limit. On Linux nothing has to be put back afterwards, because each account has its own files.
 
-- **It draws with Vulkan (Windows).** Windows then reserves about 1 GB for it instead of 1.5 GB. For this the launcher writes `ClientSettings\ClientAppSettings.json` next to Roblox's program, with a flag that Roblox allows. Flags you have there yourself stay. With *Potato graphics* on, the flags for that are written there too, also for accounts that start shown. On a Mac only those are, into the same folder and file in `Roblox.app/Contents/MacOS`.
 - **It has an FPS cap**, 15 unless you choose 30 or 60 in **Settings**. For this the launcher changes `FramerateCap` in Roblox's own `GlobalBasicSettings_….xml`. On a Mac that file is in `~/Library/Roblox`.
 - **It has a RAM limit (Windows and Linux)**, 150 MB unless you choose another one or *Off*. This one isn't in a file. It ends when you show the window. On Linux the launcher asks the system from time to time to move what the account uses least to the swap. If it needs more, it gets it, and is above the limit for a while. Nothing is moved when less than a quarter of the swap is free.
-- **It saves RAM (Mac)**, unless you turn off *Save RAM on macOS* in **Settings**. It then draws with a lower resolution and opens with the smallest window Roblox has, 800x600. macOS also gets back at once what it doesn't need anymore. For the window the launcher changes `StartScreenSize`, `StartMaximized` and `Fullscreen` in Roblox's own `GlobalBasicSettings_….xml`. The other two are switches of macOS that only count for this start.
+- **It can stay on one processor core (Windows)**, with *One CPU core per account* in **Settings**. It is off by default. It then loads slower and leaves the other cores to your game, and Windows reserves about 40 MB less for it. Several accounts share a core if there are more accounts than cores. It ends when you show the window.
+- **It saves RAM (Mac)**, unless you turn off *Save RAM on macOS* in **Settings**. This one counts for shown accounts too. It then draws with a lower resolution and opens with the smallest window Roblox has, 800x600. macOS also gets back at once what it doesn't need anymore. For the window the launcher changes `StartScreenSize`, `StartMaximized` and `Fullscreen` in Roblox's own `GlobalBasicSettings_….xml`. The others are switches that only count for this start.
 
-*Roblox sound* in **Settings** uses the second file too, for hidden and shown accounts.
+*Roblox sound* in **Settings** uses the second file too, for hidden and shown accounts. *Potato graphics* writes its flags into the first one, on a Mac in `Roblox.app/Contents/MacOS`.
 
 Both files get back what they had some seconds after Roblox has started (later if Roblox updates first), or when the launcher starts the next time if it was ended in between. Roblox saves its cap, its volume and on a Mac its window as your own whenever you use such an account. The launcher notices that and gives you yours back. On a Mac it can't tell a window of up to 900x700 that you chose yourself from that of such an account, so that one is undone too while one runs. If you quit the launcher while such an account runs, it does so at its next start.
 
-If you show such an account, it keeps Vulkan and the cap. On a Mac it also stays small and less sharp. Choose **Rejoin server** while it is shown, and it starts without them. Accounts that start shown get neither. The RAM limit counts for every hidden account. Right after Roblox has updated itself, one account can start without Vulkan, the cap, *Muted* and *Save RAM on macOS*: then restart it.
+If you show an account that started hidden, it keeps the cap. Choose **Rejoin server** while it is shown, and it starts without it. The RAM limit counts for every hidden account. Right after Roblox has updated itself, one account can start without Vulkan, the cap, *Muted* and *Save RAM on macOS*: then restart it.
+
+## Several accounts and one login file
+
+On Windows all Roblox windows share one file with a login, `LocalStorage\RobloxCookies.dat` in Roblox's folder. From the sixth account on, an account that joined another game from inside Roblox could turn into the one you started last. So the launcher keeps that file open while accounts run that you started here, and nobody else can open it. It never reads it. Until the last one is closed, Roblox's own app, opened without the launcher, can show you as logged out or forget a new login. Your logins in the launcher aren't affected.
+
+This is new and wasn't proven with many accounts yet. If accounts still get mixed up, please tell us on [Discord](https://discord.gg/N3NQwtSFQu).
 
 ## On a Mac
 
@@ -113,7 +125,8 @@ The Mac version is the same app with the same window. This is what differs:
 | FPS cap for hidden accounts | yes | yes |
 | *Potato graphics* | yes | yes, with your permission |
 | RAM limit for hidden accounts | yes | no, macOS lets no app limit another one. *Save RAM on macOS* is there instead |
-| Vulkan for hidden accounts | yes | no, Roblox uses Metal there |
+| One processor core for hidden accounts | yes | no, macOS decides that itself |
+| Vulkan | yes | no, Roblox uses Metal there |
 | Automations | yes | yes, with your permission. Hidden windows show up for a moment |
 | Processor and memory use | yes | yes |
 | Graphics use | yes | yes, without memory of its own, because all of it is shared |
@@ -122,7 +135,7 @@ The Mac version is the same app with the same window. This is what differs:
 
 *Potato graphics* needs *App Management*: Roblox only looks for its graphics flags in its own app, and macOS doesn't let other apps write there. The first time, macOS says that Tandem Launcher was prevented from modifying apps. Press **Allow** at *Potato graphics* in **Settings**, switch on Tandem Launcher there, and start the launcher again. It only writes that one file, and takes it away again some seconds after Roblox has started. Without that permission accounts start with normal graphics. After an update of the launcher you may have to allow it again. It doesn't work if another user of the Mac has installed Roblox. This wasn't tried on a real Mac yet.
 
-There is no RAM limit in MB. *Save RAM on macOS*, *Potato graphics* and the FPS cap make Roblox need less instead, and macOS compresses by itself what a program doesn't use. *Save RAM on macOS* only counts for accounts that start hidden, and never restarts or closes one. How much it saves wasn't measured on a real Mac yet: most on a sharp, large screen, but what the game itself loads stays. The low resolution may break voice chat in Roblox. If you need that in a hidden account, turn it off.
+There is no RAM limit in MB. *Save RAM on macOS*, *Potato graphics* and the FPS cap make Roblox need less instead, and macOS compresses by itself what a program doesn't use. *Save RAM on macOS* counts for accounts you start next, and never restarts or closes one. How much it saves wasn't measured on a real Mac yet: most on a sharp, large screen, but what the game itself loads stays. The low resolution may break voice chat in Roblox. If you need that, or a large and sharp window, turn it off.
 
 All accounts share Roblox's one folder on a Mac. It isn't known yet whether an account that is sent to another game still is the right one afterwards.
 
@@ -149,6 +162,8 @@ Good to know:
 - By themselves Nightcap and Mocktail only open once. So the launcher gives every account a folder with its own copy of what yours has downloaded, and of the program itself. Nothing in it is changed. Your own login stays where it is, and yours can be open too. Where the launcher can't do that, as on NixOS, only one account can be open.
 - The launcher finds Nightcap and Mocktail as a package or from Flatpak. It finds the AppImage of Nightcap if you let it into the menu when it asks, but not that of Mocktail.
 - With Cordial, Nightcap and Mocktail, the launcher reads in Roblox's log whether the right account is logged in, and tells you if it isn't.
+- Each account is started so that Linux gives it no memory pages of 2 MB, which are often hardly used, and may keep equal memory of several accounts only once. The second one needs Linux 6.4 and has to be turned on once as root, with `echo 1 > /sys/kernel/mm/ksm/run`. It costs some processor time. How much either saves wasn't measured yet.
+- The RAM limit works faster with compressed swap (zram or zswap), because the memory then stays in RAM instead of going to the disk. Fedora has that by default. **Settings** says if yours has none.
 - On Wayland no app can hide its own window. So closing the launcher minimizes it there.
 - Only KDE Plasma blurs what is behind a see-through window.
 - On a computer without a graphics card, the driver of Mesa 23 leaves the window black. That of Mesa 25 works.
@@ -170,8 +185,8 @@ To remove the launcher, use `sudo apt remove tandem-launcher`, or delete the App
 - The first account starts alone for a few seconds, until it is clear that Roblox isn't outdated. The others follow every second, or every 5 or 10 seconds with *Start cooldown* in **Settings**. If Roblox says that's too many, all that are left wait, 15 seconds at first and then longer and longer, and then go on by themselves.
 - As many accounts at once as your computer has room for. **Performance** says about how many more fit, and Play asks before it starts too many.
 - A hidden account needs about 150 MB of memory, no graphics power and about an eighth of a processor core, but Windows reserves about 1 GB for each. So many accounts need a big page file. The longer an account runs, the more it can get, and only a restart gives that back. **Home** marks accounts above the *Memory warning* in **Settings** (2 GB unless you choose 1.5 or 3 GB), and its *Restart* button restarts all of them, one after another. Each also keeps about 160 MB of video memory. While it joins, an account needs up to 3 GB for a moment. This was measured with one hidden account for a few minutes.
-- A window that was maximized comes back in its normal size if the account started hidden. Otherwise it would stay white.
-- If the launcher is ended without quitting, for example in Task Manager, Roblox stays open. On a Mac and on Linux the launcher shows hidden windows again at its next start. On Windows, windows of accounts that started hidden can then turn white when you minimize and open them again. Close that Roblox and start the account again.
+- A window that was maximized comes back in its normal size after it was minimized or hidden, on Windows. Otherwise it would stay white.
+- If the launcher is ended without quitting, for example in Task Manager, Roblox stays open. On a Mac and on Linux the launcher shows hidden windows again at its next start. On Windows, windows can then turn white when you minimize and open them again. Close that Roblox and start the account again.
 - Roblox kicks accounts that stand idle for 20 minutes. An automation that presses something at least every 10 minutes is meant to prevent that. Otherwise the launcher says **Kicked for idling**. *Auto rejoin* in Settings lets them join again, and is off by default. It also counts for lost connections, and for hidden accounts whose Roblox crashes. If the internet is out, it goes on until that is back, otherwise it gives up after three times in a row. It leaves alone who was kicked by the game or whose server was closed, if Roblox's log says so. If it gives no reason, the account joins again.
 - Each account sends one friend request per second. If Roblox says that's too many, only that account waits, 15 seconds at first and then longer and longer. After six times in a row it gives up. Roblox doesn't say how much it allows, and these requests aren't in its public documentation, so they can stop working. If Roblox wants a human check, the launcher says so, and you do it on roblox.com.
 - **Avatar** also sends about one request per second for each account and waits in the same way. Emotes, backgrounds and items that you only get inside a game aren't in the list.

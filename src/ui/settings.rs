@@ -11,7 +11,7 @@ use super::store::Change;
 use super::{Listener, Root};
 use crate::model::{Closing, FpsCap, MemoryWarning, Runtime, Settings, StartCooldown};
 use crate::model::{Style, Theme, Windows};
-use crate::platform::quiet::ram_limit_hint;
+use crate::platform::quiet::{merging_hint, ram_limit_hint};
 use crate::platform::shell::glass;
 use crate::platform::{ABILITIES, AUTOSTART, Abilities, Behind, IS_EXPERIMENTAL};
 use crate::platform::{Installed, NAME, NO_GLASS, Permission, TRAY};
@@ -310,9 +310,17 @@ impl Root {
         let save_ram = switch(
             "save-ram",
             "Save RAM on macOS",
-            Some("Hidden only"),
+            Some("Smaller, less sharp windows"),
             now.save_ram,
             Change::SaveRam,
+            cx,
+        );
+        let one_core = switch(
+            "one-core",
+            "One CPU core per account",
+            Some("Hidden only, loads slower"),
+            now.one_core,
+            Change::OneCore,
             cx,
         );
         let refused = now.potato_graphics.then_some(Permission::Flags);
@@ -324,10 +332,16 @@ impl Root {
         let potato = ABILITIES.graphics_flags.then_some(potato);
         let ram = ABILITIES.ram_limit.then_some(ram);
         let save_ram = ABILITIES.save_ram.then_some(save_ram);
+        let one_core = ABILITIES.one_core.then_some(one_core);
         let performance = potato.into_iter().chain([fps]);
-        let performance = performance.chain(ram).chain(save_ram).chain([memory]);
+        let performance = performance
+            .chain(ram)
+            .chain(save_ram)
+            .chain(one_core)
+            .chain([memory]);
         let differences: Vec<Div> = differences(ABILITIES, IS_EXPERIMENTAL)
             .into_iter()
+            .chain(merging_hint().map(str::to_owned))
             .map(|line| div().py(px(4.)).text_color(c.mute).child(line))
             .collect();
 
@@ -507,6 +521,7 @@ mod tests {
             graphics_flags: true,
             vulkan: true,
             ram_limit: true,
+            one_core: true,
             save_ram: false,
             unseen_visits: true,
         };
@@ -523,6 +538,7 @@ mod tests {
             graphics_flags: false,
             vulkan: false,
             ram_limit: false,
+            one_core: false,
             save_ram: false,
             unseen_visits: false,
         };

@@ -31,6 +31,8 @@ pub const ABILITIES: Abilities = Abilities {
     // Only the system itself may limit another program (`memorystatus_control` asks for
     // root), and no app can have the memory of another one compressed or swapped.
     ram_limit: false,
+    // macOS decides itself where a program runs.
+    one_core: false,
     save_ram: true,
     // No app may make the window of another one see-through.
     unseen_visits: false,

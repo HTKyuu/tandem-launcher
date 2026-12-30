@@ -27,6 +27,7 @@ use crate::log_reader::{
 };
 use crate::model::Secret;
 use crate::platform::drawing::Drawing;
+use crate::platform::lock::LoginFile;
 use crate::platform::processes::{self, StartError};
 use crate::platform::quiet;
 use crate::platform::visit;
@@ -121,6 +122,8 @@ pub trait System: Send + Sync {
     /// Whether Roblox's files are different for a client that starts.
     fn files_are_changed(&self) -> bool;
     fn put_files_back(&self) -> impl Future<Output = ()> + Send;
+    /// See `LoginFile`. Has to be called again and again while clients run.
+    fn guard_login(&self, on: bool) -> impl Future<Output = ()> + Send;
     /// Returns when this client is gone.
     fn ended(&self, pid: u32) -> impl Future<Output = ()> + Send;
     fn close(&self, pid: u32) -> impl Future<Output = ()> + Send;
@@ -135,9 +138,9 @@ pub trait System: Send + Sync {
     fn visit(&self, pid: u32, presses: Vec<Press>) -> impl Future<Output = bool> + Send;
     /// Those of the clients that have a visible window.
     fn visible(&self, pids: Vec<u32>) -> impl Future<Output = Vec<u32>> + Send;
-    /// See `Light::look_after`. `light_runs` is whether a client runs that was opened
-    /// as a light one. True as long as one could still change what is the person's own.
-    fn look_after_files(&self, light_runs: bool) -> impl Future<Output = bool> + Send;
+    /// See `Light::look_after`. `any_runs` is whether a client runs that was opened
+    /// here. True as long as one could still change what is the person's own.
+    fn look_after_files(&self, any_runs: bool) -> impl Future<Output = bool> + Send;
     /// See `Drawing::keep`.
     fn keep_drawing(&self, pids: Vec<u32>) -> impl Future<Output = ()> + Send;
     /// See `Starter::show_leftovers`.
@@ -152,6 +155,9 @@ pub struct Computer {
     logins: Logins,
     light: Arc<Light>,
     drawing: Arc<Mutex<Drawing>>,
+    /// Roblox's own folder.
+    folder: PathBuf,
+    login: Mutex<LoginFile>,
 }
 
 impl System for Computer {
@@ -162,11 +168,13 @@ impl System for Computer {
     fn files_for(&self, light: bool) -> Start {
         let settings = self.store.saved().settings;
         Start {
-            vulkan: light && ABILITIES.vulkan,
+            // Also a shown one. Hidden later on, it would keep the pictures of every game
+            // it has left with Direct3D.
+            vulkan: ABILITIES.vulkan,
             potato: settings.potato_graphics && ABILITIES.graphics_flags,
             fps: light.then(|| settings.fps_cap.into()),
             muted: settings.muted,
-            save_ram: light && settings.save_ram && ABILITIES.save_ram,
+            save_ram: settings.save_ram && ABILITIES.save_ram,
         }
     }
 
@@ -183,6 +191,7 @@ impl System for Computer {
             target: target.clone(),
             link: link.clone(),
             files: start,
+            one_core: target.light && ABILITIES.one_core && self.store.saved().settings.one_core,
         };
         let has_flags = ABILITIES.graphics_flags;
         if OWN_FILES {
@@ -231,6 +240,14 @@ impl System for Computer {
         }
     }
 
+    async fn guard_login(&self, on: bool) {
+        let mut login = self.login.lock().unwrap_or_else(PoisonError::into_inner);
+        match on {
+            true => login.hold(&self.folder),
+            false => login.let_go(),
+        }
+    }
+
     async fn ended(&self, pid: u32) {
         processes::ended(pid).await;
     }
@@ -256,9 +273,11 @@ impl System for Computer {
     }
 
     async fn act(&self, pid: u32, action: Action) {
+        let drawing = self.drawing.clone();
         let act = move || {
             let is_possible = match action {
                 Action::Trim { .. } | Action::LimitRam(_) => ABILITIES.ram_limit,
+                Action::OneCore(_) => ABILITIES.one_core,
                 _ => true,
             };
             if let Some(client) = quiet::Client::open(pid).filter(|_| is_possible) {
@@ -268,6 +287,8 @@ impl System for Computer {
                     Action::PutBack => client.put_back(),
                     Action::Trim { above } => client.trim(above),
                     Action::LimitRam(most) => client.limit_ram(most),
+                    Action::OneCore(on) => client.one_core(on),
+                    Action::Flush => visit::flush(&client, &drawing),
                 }
             }
         };
@@ -288,12 +309,12 @@ impl System for Computer {
         look.await.unwrap_or_default()
     }
 
-    async fn look_after_files(&self, light_runs: bool) -> bool {
+    async fn look_after_files(&self, any_runs: bool) -> bool {
         let files = self.light.clone();
         let look_after = move || {
             files.look_after();
             // One could be left from before this launcher.
-            let runs = light_runs || processes::list(processes::ROBLOX) != Some(Vec::new());
+            let runs = any_runs || processes::list(processes::ROBLOX) != Some(Vec::new());
             if !runs {
                 files.forget();
             }
@@ -473,8 +494,6 @@ struct Client {
     pid: Option<u32>,
     /// No other client may come, and one that does is closed.
     closing: bool,
-    /// It may draw with Vulkan.
-    light: bool,
 }
 
 /// A client that was just found.
@@ -494,8 +513,6 @@ struct Found {
     took_over: bool,
     /// See `Owner`. Only those that start quickly need it.
     tracker: u64,
-    /// See `System::open`.
-    light: bool,
     began: Instant,
     /// Its log isn't older than this.
     since: SystemTime,
@@ -528,6 +545,8 @@ impl RobloxStarter {
             logins,
             light: Arc::new(Light::new(folder.clone(), changed)),
             drawing: Arc::default(),
+            folder: folder.clone(),
+            login: Mutex::default(),
         };
         RobloxStarter::with(system, folder, folders::roblox_logs(), requests)
     }
@@ -647,17 +666,19 @@ impl<W: System + 'static> Starter for RobloxStarter<W> {
     }
 
     async fn keep_drawing(&self) -> bool {
-        let light: Vec<u32> = {
+        let (any, open): (bool, Vec<u32>) = {
             let clients = self.inner.clients();
-            let light = clients.values().filter(|client| client.light);
-            light.filter_map(|client| client.pid).collect()
+            let open = clients.values().filter_map(|client| client.pid);
+            (!clients.is_empty(), open.collect())
         };
-        let any = !light.is_empty();
+        // One that is just being opened isn't among them yet.
+        let opens = self.inner.reading.try_lock().is_err();
+        self.inner.system.guard_login(any || opens).await;
         let has_changed_files = self.inner.system.look_after_files(any).await;
         if any {
-            self.inner.system.keep_drawing(light).await;
+            self.inner.system.keep_drawing(open).await;
         }
-        any || has_changed_files
+        any || opens || has_changed_files
     }
 
     fn show_leftovers(&self) {
@@ -699,7 +720,6 @@ impl<W> Inner<W> {
         let mut clients = self.clients();
         clients.get_mut(&handle).is_some_and(|client| {
             client.pid = found.map(|found| found.pid);
-            client.light = found.is_some_and(|found| found.light);
             client.closing
         })
     }
@@ -737,7 +757,6 @@ impl<W: System + 'static> Inner<W> {
             user_id,
             pid: Some(client.pid),
             closing: false,
-            light: client.light,
         };
         self.clients().insert(handle, new);
         // Not the one of before while there is no new one.
@@ -791,7 +810,6 @@ impl<W: System + 'static> Inner<W> {
                     quickly: Some(HashSet::new()),
                     waiting: Vec::new(),
                     took_over: true,
-                    light: false,
                     ..client
                 };
                 again = true;
@@ -827,7 +845,6 @@ impl<W: System + 'static> Inner<W> {
                     waiting: Vec::new(),
                     took_over: false,
                     tracker: 0,
-                    light: false,
                     began: Instant::now(),
                     since: ended_at,
                     at: Instant::now(),
@@ -961,6 +978,7 @@ impl<W: System + 'static> Inner<W> {
         let Some(under_way) = self.requests.begin() else {
             return Err(PlayError::Other);
         };
+        self.system.guard_login(true).await;
         let opened = self
             .system
             .open(user_id, &target, files, &link, quickly)
@@ -992,7 +1010,6 @@ impl<W: System + 'static> Inner<W> {
             waiting,
             took_over: false,
             tracker,
-            light: target.light,
             began,
             since,
             at: Instant::now(),
@@ -1415,6 +1432,7 @@ mod tests {
         cooldown: Duration,
         kept_drawing: Vec<u32>,
         looks_after: bool,
+        login_guarded: bool,
         /// A client could still save what it started with.
         files_noted: bool,
         /// Those that Roblox left in the tray.
@@ -1524,6 +1542,7 @@ mod tests {
             let light = target.light;
             {
                 let mut world = self.world();
+                assert!(world.login_guarded);
                 assert!(
                     !world.files_changed || quickly && world.last_files == files,
                     "the last one's files are still there"
@@ -1641,9 +1660,13 @@ mod tests {
             }
         }
 
-        async fn look_after_files(&self, light_runs: bool) -> bool {
-            self.world().looks_after = light_runs;
+        async fn look_after_files(&self, any_runs: bool) -> bool {
+            self.world().looks_after = any_runs;
             self.world().files_noted
+        }
+
+        async fn guard_login(&self, on: bool) {
+            self.world().login_guarded = on;
         }
 
         async fn keep_drawing(&self, pids: Vec<u32>) {
@@ -1695,6 +1718,7 @@ mod tests {
             cooldown: SECOND,
             kept_drawing: Vec::new(),
             looks_after: false,
+            login_guarded: false,
             files_noted: false,
             in_tray: Vec::new(),
             took_over: Vec::new(),
@@ -2198,28 +2222,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn only_light_clients_are_kept_drawing_also_right_before_they_are_shown() {
+    async fn all_are_kept_drawing_also_right_before_they_are_shown() {
         let (starter, fake) = starter();
-        let _shown = start(&starter, USER).await.unwrap();
         assert!(!starter.keep_drawing().await);
+        assert!(!fake.world().login_guarded);
 
+        let shown = start(&starter, USER).await.unwrap();
+        // From before its program was started, see `open`.
+        assert!(fake.world().login_guarded);
         let hidden = starter.start(USER + 1, hidden_place(), &nobody()).await;
         let handle = hidden.unwrap().unwrap().handle;
         assert!(starter.keep_drawing().await);
-        assert_eq!(fake.world().kept_drawing, [3]);
+        let kept = || {
+            let mut kept = std::mem::take(&mut fake.world().kept_drawing);
+            kept.sort_unstable();
+            kept
+        };
+        assert_eq!(kept(), [2, 3]);
         assert!(fake.world().looks_after);
 
         for action in [Action::Show, Action::PutBack] {
-            fake.world().kept_drawing.clear();
             starter.act(handle, action).await;
-            assert_eq!(fake.world().kept_drawing, [3]);
+            assert_eq!(kept(), [2, 3]);
         }
 
         fake.end(3);
         sleep(SECOND).await;
+        assert!(starter.keep_drawing().await);
+        assert!(fake.world().login_guarded);
+        starter.close(shown.handle).await;
+        sleep(SECOND).await;
         assert!(!starter.keep_drawing().await);
-        assert!(!fake.world().looks_after);
-        // A muted one may still run, also a shown one.
+        assert!(!fake.world().looks_after && !fake.world().login_guarded);
+        // One from before may still run.
         fake.world().files_noted = true;
         assert!(starter.keep_drawing().await);
     }
@@ -3098,6 +3133,8 @@ mod tests {
         }
 
         async fn keep_drawing(&self, _: Vec<u32>) {}
+
+        async fn guard_login(&self, _: bool) {}
 
         async fn ended(&self, _: u32) {}
 

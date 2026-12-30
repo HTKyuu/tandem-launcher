@@ -11,6 +11,8 @@ pub struct Abilities {
     pub vulkan: bool,
     /// The RAM of a program can be limited.
     pub ram_limit: bool,
+    /// A program can be kept on a single processor core.
+    pub one_core: bool,
     /// A Roblox that starts can be told to need less RAM. Only where it can't be limited.
     pub save_ram: bool,
     /// Keys and clicks reach a hidden window without anybody seeing it. Otherwise it

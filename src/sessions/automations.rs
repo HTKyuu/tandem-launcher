@@ -290,6 +290,7 @@ impl<S: Starter + 'static> Inner<S> {
             }
             // It had its full power, and maybe didn't hide again.
             entry.window.ram_limit = None;
+            entry.window.one_core = Some(false);
             (entry.window.visible, entry.window.told_at) = (None, None);
         });
         worked

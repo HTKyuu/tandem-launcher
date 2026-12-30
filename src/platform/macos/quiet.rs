@@ -14,6 +14,11 @@ use crate::IDENTIFIER;
 use crate::platform::unix::hidden::{self, Hidden};
 use crate::platform::{Permission, WindowSize};
 
+/// Only Linux has something to turn on for that.
+pub fn merging_hint() -> Option<&'static str> {
+    None
+}
+
 /// What the settings say below the limit.
 pub fn ram_limit_hint() -> &'static str {
     "Hidden only"
@@ -90,6 +95,9 @@ impl Client {
     pub fn limit_ram(&self, _most: Option<u64>) {
         debug_assert!(false, "macOS can't do that");
     }
+
+    /// Not here, see `ABILITIES`.
+    pub fn one_core(&self, _on: bool) {}
 
     /// Of the whole front window, in points, as macOS counts them for the person too.
     pub fn window_size(&self) -> Option<WindowSize> {

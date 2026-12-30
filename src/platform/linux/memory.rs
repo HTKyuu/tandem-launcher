@@ -9,6 +9,7 @@
 
 use std::collections::HashSet;
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError};
@@ -18,6 +19,7 @@ use std::{fs, io, thread};
 use super::flatpak::find_program;
 use super::tree::Process;
 use super::{folders, meter, tree};
+use crate::platform::starting::ALLOCATOR;
 
 const GROUPS: &str = "/sys/fs/cgroup";
 const RECLAIM: &str = "memory.reclaim";
@@ -38,7 +40,47 @@ pub fn ram_limit_hint() -> &'static str {
     match swap() {
         _ if !can_reclaim => "Needs Linux 5.19 and systemd",
         Some(swap) if swap.total == 0 => "Needs swap, and there is none here",
-        _ => "Hidden only",
+        _ => {
+            let read = |file| fs::read_to_string(file).unwrap_or_default();
+            let zswap = read("/sys/module/zswap/parameters/enabled");
+            match is_compressed(&read("/proc/swaps"), &zswap) {
+                true => "Hidden only",
+                false => "Hidden only, faster with compressed swap (zram)",
+            }
+        }
+    }
+}
+
+/// Whether the swap is in the RAM itself, or goes through it first. `swaps` is
+/// `/proc/swaps`.
+fn is_compressed(swaps: &str, zswap: &str) -> bool {
+    swaps.lines().any(|line| line.contains("zram")) || zswap.trim() == "Y"
+}
+
+/// What the settings say if Linux could keep equal memory of several clients only once,
+/// but nobody has switched that on.
+pub fn merging_hint() -> Option<&'static str> {
+    let runs = fs::read_to_string("/sys/kernel/mm/ksm/run").ok()?;
+    (runs.trim() == "0").then_some(MERGING)
+}
+
+const MERGING: &str = "Accounts can share equal memory. Turn it on once as root: \
+     echo 1 > /sys/kernel/mm/ksm/run";
+
+/// Lets Linux give the client less memory. Whatever it doesn't know changes nothing.
+pub(super) fn with_less(command: &mut Command) {
+    command.env(ALLOCATOR.0, ALLOCATOR.1);
+    // SAFETY: between the two programs it only asks Linux for something, which is allowed
+    // there. All that the program starts later gets it too.
+    unsafe {
+        command.pre_exec(|| {
+            let (on, none): (libc::c_ulong, libc::c_ulong) = (1, 0);
+            // No pages of 2 MB that are hardly used.
+            libc::prctl(libc::PR_SET_THP_DISABLE, on, none, none, none);
+            // Equal pages may be kept only once, see `merging_hint`.
+            libc::prctl(libc::PR_SET_MEMORY_MERGE, on, none, none, none);
+            Ok(())
+        });
     }
 }
 
@@ -399,6 +441,30 @@ mod tests {
         assert!(swap(1000, 1000) && swap(1000, 250));
         assert!(!swap(1000, 249) && !swap(0, 0));
         assert_eq!(Swap::of("MemTotal: 9 kB"), None);
+    }
+
+    #[test]
+    fn knows_whether_the_swap_is_compressed() {
+        let title = "Filename\t\t\tType\t\tSize\tUsed\tPriority\n";
+        let zram = format!("{title}/dev/zram0   partition\t8388604\t0\t100\n");
+        let disk = format!("{title}/swap.img    file\t8388604\t0\t-2\n");
+        assert!(is_compressed(&zram, "N\n"));
+        assert!(is_compressed(&disk, "Y\n"));
+        assert!(!is_compressed(&disk, "N\n") && !is_compressed(&disk, ""));
+    }
+
+    #[test]
+    fn what_a_client_starts_has_no_huge_pages_either() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sh -c 'cat /proc/self/status; env'"]);
+        with_less(&mut command);
+        let output = command.output().unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains(&format!("{}={}", ALLOCATOR.0, ALLOCATOR.1)));
+        // Older ones don't tell.
+        if text.contains("THP_enabled:") {
+            assert!(text.contains("THP_enabled:\t0"), "{text}");
+        }
     }
 
     #[test]

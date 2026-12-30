@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-use super::sound;
+use super::{cores, sound};
 use crate::IDENTIFIER;
 use crate::platform::processes::{Process, ROBLOX, list};
 use crate::platform::{WindowSize, folders, visit};
@@ -40,6 +40,11 @@ pub enum WindowArea {
     /// It is minimized, and fills its screen once it is restored. That is the
     /// screen with this area, which it had before it was maximized.
     Maximized(RECT),
+}
+
+/// Only Linux has something to turn on for that.
+pub fn merging_hint() -> Option<&'static str> {
+    None
 }
 
 /// What the settings say below the limit.
@@ -126,6 +131,16 @@ impl Client {
         };
     }
 
+    /// From now on it runs on a single processor core, or on all again. Showing it ends
+    /// that too.
+    pub fn one_core(&self, on: bool) {
+        if on {
+            cores::keep_on_one(self.0.handle());
+        } else {
+            cores::give_all(self.0.handle());
+        }
+    }
+
     /// Of the front one of its windows. Of a minimized one, also if `hide` hid it,
     /// the area it has once it is restored.
     pub fn window_area(&self) -> Option<WindowArea> {
@@ -158,6 +173,7 @@ impl Client {
         self.set_priority(NORMAL_PRIORITY_CLASS);
         self.set_efficiency_mode(false);
         self.limit_ram(None);
+        self.one_core(false);
     }
 
     fn set_priority(&self, priority: PROCESS_CREATION_FLAGS) {
@@ -188,6 +204,15 @@ impl Client {
                 size_of_val(&state) as u32,
             )
         };
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.0.pid
+    }
+
+    /// How many bytes Windows has reserved for it.
+    pub(crate) fn reserved(&self) -> Option<u64> {
+        Some(self.0.memory()?.PagefileUsage as u64)
     }
 
     /// How many bytes it has in RAM.

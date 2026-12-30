@@ -33,10 +33,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
     SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
     SetWindowPlacement, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WM_NULL,
-    WPF_ASYNCWINDOWPLACEMENT, WS_EX_LAYERED, WindowFromPoint,
+    WPF_ASYNCWINDOWPLACEMENT, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WindowFromPoint,
 };
 use windows::core::BOOL;
 
+pub use super::flush::flush;
 use crate::model::automation::{INSIDE, Key, Spot};
 use crate::platform::Press;
 use crate::platform::drawing::Drawing;
@@ -57,7 +58,7 @@ const CLICKS: Duration = Duration::from_millis(50);
 const FRAME: Duration = Duration::from_millis(16);
 /// How much of a see-through window is left, out of 255. Without any the mouse goes
 /// through it.
-const NOTHING: u8 = 0;
+pub(super) const NOTHING: u8 = 0;
 const ALMOST_NOTHING: u8 = 1;
 
 /// There is only one mouse and one keyboard. Who changes a window of Roblox for a
@@ -314,7 +315,7 @@ impl Raised {
     }
 }
 
-fn put_placement(window: HWND, mut placement: WINDOWPLACEMENT, how: SHOW_WINDOW_CMD) {
+pub(super) fn put_placement(window: HWND, mut placement: WINDOWPLACEMENT, how: SHOW_WINDOW_CMD) {
     placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
     placement.showCmd = how.0 as u32;
     let _ = unsafe { SetWindowPlacement(window, &placement) };
@@ -332,12 +333,12 @@ fn put_area(window: HWND, area: RECT) {
     let _ = unsafe { SetWindowPos(window, None, area.left, area.top, width, height, how) };
 }
 
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Polls until it is so. False if it takes too long.
-fn wait(is_so: impl Fn() -> bool) -> bool {
+pub(super) fn wait(is_so: impl Fn() -> bool) -> bool {
     wait_for(WITHIN, is_so)
 }
 
@@ -352,7 +353,7 @@ fn wait_for(most: Duration, is_so: impl Fn() -> bool) -> bool {
     true
 }
 
-fn hangs(window: HWND) -> bool {
+pub(super) fn hangs(window: HWND) -> bool {
     unsafe { IsHungAppWindow(window) }.as_bool()
 }
 
@@ -385,7 +386,7 @@ fn is_mouse_at(point: POINT) -> bool {
     mouse_at().is_some_and(is_near)
 }
 
-fn placement_of(window: HWND) -> Option<WINDOWPLACEMENT> {
+pub(super) fn placement_of(window: HWND) -> Option<WINDOWPLACEMENT> {
     let mut placement = WINDOWPLACEMENT {
         length: size_of::<WINDOWPLACEMENT>() as u32,
         ..Default::default()
@@ -429,7 +430,7 @@ pub(crate) fn is_open(window: HWND) -> bool {
 
 /// Makes it see-through, and lets it come and go without an animation, which would be
 /// seen all the same.
-fn clear(window: HWND, left: u8) {
+pub(super) fn clear(window: HWND, left: u8) {
     set_animated(window, false);
     unsafe {
         let style = GetWindowLongPtrW(window, GWL_EXSTYLE) | WS_EX_LAYERED.0 as isize;
@@ -438,7 +439,7 @@ fn clear(window: HWND, left: u8) {
     }
 }
 
-fn solid(window: HWND, style: isize) {
+pub(super) fn solid(window: HWND, style: isize) {
     unsafe { SetWindowLongPtrW(window, GWL_EXSTYLE, style) };
     set_animated(window, true);
 }
@@ -450,7 +451,8 @@ pub(crate) fn solid_if_left(window: HWND) {
     unsafe {
         let known = GetLayeredWindowAttributes(window, None, Some(&mut left), Some(&mut how));
         if known.is_ok() && how.contains(LWA_ALPHA) && left <= ALMOST_NOTHING {
-            let style = GetWindowLongPtrW(window, GWL_EXSTYLE) & !(WS_EX_LAYERED.0 as isize);
+            let ours = WS_EX_LAYERED | WS_EX_TOOLWINDOW;
+            let style = GetWindowLongPtrW(window, GWL_EXSTYLE) & !(ours.0 as isize);
             solid(window, style);
         }
     }
@@ -519,7 +521,7 @@ fn sizes(window: HWND) -> Option<(RECT, (i32, i32))> {
     Some((outside, (inside.right, inside.bottom)))
 }
 
-fn height_of(window: HWND) -> i32 {
+pub(super) fn height_of(window: HWND) -> i32 {
     sizes(window).map_or(0, |(outside, _)| outside.bottom - outside.top)
 }
 
@@ -577,7 +579,7 @@ fn screen_of(window: HWND) -> Option<RECT> {
     .then_some(info.rcWork)
 }
 
-fn place(window: HWND, after: Option<HWND>, how: SET_WINDOW_POS_FLAGS) {
+pub(super) fn place(window: HWND, after: Option<HWND>, how: SET_WINDOW_POS_FLAGS) {
     let how = how | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
     let _ = unsafe { SetWindowPos(window, after, 0, 0, 0, 0, how) };
 }

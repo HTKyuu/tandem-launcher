@@ -1,7 +1,7 @@
 //! Hides the windows of Roblox clients, where they are on X11 or shown by XWayland.
 //! `runtimes` opens them there whenever that is possible.
 
-pub use super::memory::ram_limit_hint;
+pub use super::memory::{merging_hint, ram_limit_hint};
 use super::processes::{Process, find, pids_of};
 use super::runtimes::Kind;
 use super::x11::{self, Window};
@@ -78,6 +78,9 @@ impl Client {
     pub fn limit_ram(&self, most: Option<u64>) {
         memory::limit(self.process, most);
     }
+
+    /// Not here, see `ABILITIES`.
+    pub fn one_core(&self, _on: bool) {}
 
     pub fn window_size(&self) -> Option<WindowSize> {
         let area = self.windows().first()?.area;

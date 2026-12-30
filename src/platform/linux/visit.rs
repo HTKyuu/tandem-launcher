@@ -45,6 +45,10 @@ pub fn hands() -> Hands {
     HANDS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Only Direct3D keeps what a hidden window doesn't draw anymore, and that is only on
+/// Windows.
+pub fn flush(_: &Client, _: &Mutex<Drawing>) {}
+
 /// Presses all of it in the client's window. False if something couldn't be pressed:
 /// then the rest isn't either. Takes the focus for about a second and blocks as long.
 pub fn visit(client: &Client, presses: &[Press], _: &Mutex<Drawing>) -> bool {

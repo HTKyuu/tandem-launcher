@@ -332,6 +332,7 @@ mod tests {
                     fps_cap: FpsCap::Fps60,
                     ram_limit: None,
                     save_ram: false,
+                    one_core: true,
                     memory_warning: MemoryWarning::Mb3072,
                     streamer_mode: true,
                     developer_mode: true,
@@ -386,7 +387,7 @@ mod tests {
                 last_place: None,
                 last_server: None,
                 windows: Windows::HideAll,
-                muted: false,
+                muted: true,
                 start_cooldown: StartCooldown::One,
                 closing: Closing::Tray,
                 transparency: 0,
@@ -397,6 +398,7 @@ mod tests {
                 fps_cap: FpsCap::Fps15,
                 ram_limit: Some(150),
                 save_ram: true,
+                one_core: false,
                 memory_warning: MemoryWarning::Mb2048,
                 streamer_mode: false,
                 developer_mode: false,
@@ -427,7 +429,8 @@ mod tests {
         assert!(!saved.settings.rejoin);
         assert_eq!(saved.settings.fps_cap, FpsCap::Fps15);
         assert_eq!(saved.settings.ram_limit, Some(150));
-        assert!(saved.settings.save_ram);
+        assert!(saved.settings.save_ram && saved.settings.muted);
+        assert!(!saved.settings.one_core);
 
         store.update(|_| {}).unwrap();
         let text = fs::read_to_string(dir.path().join("state.json")).unwrap();

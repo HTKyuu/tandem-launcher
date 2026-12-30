@@ -1,6 +1,8 @@
 //! No runtime keeps a second one from opening with a lock that could be taken. What
 //! each allows is in `runtimes`.
 
+use std::path::Path;
+
 use tokio::sync::watch;
 
 use crate::platform::LockState;
@@ -21,4 +23,14 @@ impl Lock {
     pub fn changes(&self) -> watch::Receiver<LockState> {
         self.state.subscribe()
     }
+}
+
+/// Every account has a file of its own here.
+#[derive(Default)]
+pub struct LoginFile;
+
+impl LoginFile {
+    pub fn hold(&mut self, _: &Path) {}
+
+    pub fn let_go(&mut self) {}
 }

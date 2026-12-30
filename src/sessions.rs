@@ -45,6 +45,8 @@ const TRIM_EVERY: Duration = Duration::from_secs(60);
 const DRAWING_EVERY: Duration = Duration::from_millis(500);
 /// From the second time on. So many bytes are fine.
 const TRIM_ABOVE: u64 = 500 * 1024 * 1024;
+/// How often a hidden client may give back what it doesn't draw anymore.
+const FLUSH_EVERY: Duration = Duration::from_secs(60);
 /// How long quitting waits for the windows to be back.
 const PUT_BACK_WITHIN: Duration = Duration::from_secs(5);
 
@@ -171,6 +173,11 @@ pub enum Action {
     /// Never keeps more than so many bytes in RAM. None ends that, and so does
     /// showing it.
     LimitRam(Option<u64>),
+    /// Runs on a single processor core, or on all again. Showing it ends that too.
+    OneCore(bool),
+    /// Gives back what the graphics keep of earlier games, if that is a lot. Only for a
+    /// hidden one. Takes about a second then.
+    Flush,
 }
 
 /// Opens and closes Roblox, and hides it.
@@ -237,6 +244,8 @@ struct Inner<S> {
     rejoins: AtomicBool,
     /// How many bytes a hidden client may have in RAM. 0 is no limit.
     ram_limit: AtomicU64,
+    /// Hidden clients run on a single processor core.
+    one_core: AtomicBool,
     /// Held by the `play` whose accounts are starting, or while one account starts
     /// again.
     one_group: tokio::sync::Mutex<()>,
@@ -294,8 +303,11 @@ struct Window {
     /// When it got into a game the last time.
     joined_at: Option<Instant>,
     trimmed_at: Option<Instant>,
+    flushed_at: Option<Instant>,
     /// What it was told the last time.
     ram_limit: Option<u64>,
+    /// The same. None if nobody has told it yet: it may have been started like that.
+    one_core: Option<bool>,
 }
 
 impl Window {
@@ -331,6 +343,13 @@ impl Window {
             looked_at.is_some_and(|at| at.saturating_duration_since(told_at) >= HIDE_WITHIN)
         };
         self.visible == Some(true) && self.told_at.is_none_or(had_time)
+    }
+
+    fn has_loaded(&self) -> bool {
+        match self.joined_at {
+            Some(at) => at.elapsed() >= TRIM_AFTER_JOINING,
+            None => self.had_time_to_load(),
+        }
     }
 
     /// The next `Trim` if it is time for it.
@@ -369,13 +388,16 @@ impl Entry {
     /// What it may have in RAM, if hidden ones may have `limit`. A game that loads
     /// needs its memory.
     fn may_have(&self, limit: Option<u64>) -> Option<u64> {
-        let window = &self.window;
-        let has_loaded = match window.joined_at {
-            Some(at) => at.elapsed() >= TRIM_AFTER_JOINING,
-            None => window.had_time_to_load(),
-        };
-        let is_on_the_way = self.running.phase == Phase::Joining;
-        limit.filter(|_| window.hidden && has_loaded && !is_on_the_way)
+        limit.filter(|_| self.window.hidden && self.has_loaded())
+    }
+
+    fn has_loaded(&self) -> bool {
+        self.window.has_loaded() && self.running.phase != Phase::Joining
+    }
+
+    fn may_flush(&self) -> bool {
+        let is_time = |at: Instant| at.elapsed() >= FLUSH_EVERY;
+        self.window.hidden && self.has_loaded() && self.window.flushed_at.is_none_or(is_time)
     }
 
     /// The game id if it is in this place or on its way there. None for a private
@@ -479,6 +501,7 @@ impl<S: Starter + 'static> Sessions<S> {
                 quits: AtomicBool::new(false),
                 rejoins: AtomicBool::new(false),
                 ram_limit: AtomicU64::new(0),
+                one_core: AtomicBool::new(false),
                 one_group: tokio::sync::Mutex::default(),
                 acting: tokio::sync::Mutex::default(),
                 automations: Mutex::default(),
@@ -646,6 +669,14 @@ impl<S: Starter + 'static> Sessions<S> {
         }
     }
 
+    /// Whether hidden clients run on a single processor core, from now on and also those
+    /// that run.
+    pub fn set_one_core(&self, on: bool) {
+        if self.inner.one_core.swap(on, Ordering::SeqCst) != on {
+            self.inner.change(|_| {});
+        }
+    }
+
     /// From now on nobody rejoins.
     pub fn begin_to_quit(&self) {
         self.inner.quits.store(true, Ordering::SeqCst);
@@ -786,6 +817,19 @@ impl<S> Inner<S> {
             };
             return act(entry.run, handle, back);
         }
+        let one_core = self.one_core.load(Ordering::SeqCst);
+        let is_there = |entry: &&mut Entry| !(entry.visited || entry.closing || entry.updating);
+        for entry in entries.iter_mut().filter(is_there) {
+            let wanted = one_core && entry.running.hidden;
+            // One that nobody told may have been started with either.
+            let has = entry.window.one_core.unwrap_or(one_core && !wanted);
+            if let Some(handle) = entry.handle
+                && has != wanted
+            {
+                entry.window.one_core = Some(wanted);
+                return act(entry.run, handle, Action::OneCore(wanted));
+            }
+        }
         let mut hidden: Vec<(&mut Entry, u64)> = entries
             .iter_mut()
             .filter(|entry| entry.may_hide())
@@ -837,6 +881,15 @@ impl<S> Inner<S> {
             {
                 entry.window.trimmed_at = Some(now);
                 return act(entry.run, *handle, trim);
+            }
+        }
+        // Nobody is told anything meanwhile, so not while a window could just appear.
+        if every == LOOK_EVERY {
+            for (entry, handle) in &mut hidden {
+                if entry.may_flush() {
+                    entry.window.flushed_at = Some(now);
+                    return act(entry.run, *handle, Action::Flush);
+                }
             }
         }
         Step::Wait(Some(look_at))
@@ -965,6 +1018,7 @@ impl<S: Starter + 'static> Inner<S> {
                         self.update(run, |entry| {
                             entry.window.hidden = false;
                             entry.window.ram_limit = None;
+                            entry.window.one_core = Some(false);
                         });
                     }
                 }
@@ -1241,6 +1295,7 @@ mod tests {
         /// The clients that were looked at, and after how many milliseconds.
         looks: Vec<(Vec<u64>, u128)>,
         shows_leftovers: usize,
+        flushes: usize,
         drawings: usize,
     }
 
@@ -1392,6 +1447,11 @@ mod tests {
             let takes = self.state().act_takes;
             sleep(takes).await;
             let mut state = self.state();
+            if action == Action::Flush {
+                assert!(!state.visible.contains(&handle));
+                state.flushes += 1;
+                return;
+            }
             let at = state.began.elapsed().as_millis();
             state.acts.push((handle, action, at));
             if state.hang {
@@ -1404,7 +1464,7 @@ mod tests {
                 Action::Show | Action::PutBack => {
                     state.visible.insert(handle);
                 }
-                Action::Trim { .. } | Action::LimitRam(_) => {}
+                Action::Trim { .. } | Action::LimitRam(_) | Action::OneCore(_) | Action::Flush => {}
             }
         }
 
@@ -1467,6 +1527,7 @@ mod tests {
             refuses: HashSet::new(),
             looks: Vec::new(),
             shows_leftovers: 0,
+            flushes: 0,
             drawings: 0,
         })));
         (Arc::new(Sessions::new(fake.clone())), fake)
@@ -2435,6 +2496,59 @@ mod tests {
         sessions.set_ram_limit(None);
         sleep(SECOND).await;
         assert_eq!(fake.told(), [(1, Action::LimitRam(None)), (1, TRIM_AGAIN)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_hidden_ones_are_kept_on_one_core_also_one_that_was_started_like_that() {
+        let (sessions, fake) = sessions(None);
+        tokio::spawn(sessions.watch_windows());
+        sessions.set_one_core(true);
+        let nobody = mpsc::unbounded_channel().0;
+        sessions.play(&[1], Some(PLACE), false, &[], nobody).await;
+        sleep(SECOND).await;
+        assert_eq!(fake.told(), [(1, Action::OneCore(true))]);
+        // It never had a window that was hidden.
+        sessions.set_hidden(&[1], false);
+        sleep(SECOND).await;
+        assert_eq!(fake.told(), [(1, Action::OneCore(false))]);
+
+        sessions.set_hidden(&[1], true);
+        fake.open_window(1);
+        sleep(3 * SECOND).await;
+        let told = fake.told();
+        assert_eq!(told, [(1, Action::OneCore(true)), (1, Action::Hide)]);
+        // Showing it gives it all of them anyway.
+        sessions.set_hidden(&[1], false);
+        sleep(SECOND).await;
+        assert_eq!(fake.told(), [(1, Action::Show)]);
+        sessions.set_hidden(&[1], true);
+        sleep(3 * SECOND).await;
+        let told = fake.told();
+        assert_eq!(told, [(1, Action::OneCore(true)), (1, Action::Hide)]);
+
+        sessions.set_one_core(false);
+        sleep(SECOND).await;
+        assert_eq!(fake.told(), [(1, Action::OneCore(false))]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn once_a_minute_a_hidden_one_gives_back_what_it_doesnt_draw() {
+        let (sessions, fake) = hidden(&[1]).await;
+        fake.open_window(1);
+        fake.say(1, LogEvent::Joined).await;
+        sleep(10 * SECOND).await;
+        assert_eq!(fake.state().flushes, 0);
+        sleep(110 * SECOND).await;
+        assert_eq!(fake.state().flushes, 2);
+
+        // Not while its next game loads.
+        fake.say(1, joining(&server_of(2), OTHER_PLACE)).await;
+        sleep(50 * SECOND).await;
+        assert_eq!(fake.state().flushes, 2);
+        fake.say(1, LogEvent::Joined).await;
+        sessions.set_hidden(&[1], false);
+        sleep(120 * SECOND).await;
+        assert_eq!(fake.state().flushes, 2);
     }
 
     #[tokio::test(start_paused = true)]

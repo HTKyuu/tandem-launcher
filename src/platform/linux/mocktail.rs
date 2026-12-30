@@ -619,6 +619,7 @@ mod tests {
             target: Default::default(),
             link: Secret::new("roblox-player:1"),
             files,
+            one_core: false,
         }
     }
 

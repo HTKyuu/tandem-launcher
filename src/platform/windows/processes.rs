@@ -33,10 +33,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PWSTR};
 
+use super::cores;
 use crate::model::Secret;
 use crate::platform::quiet::{is_hidden_by_us, is_visible, with_own_window};
+use crate::platform::starting::{ALLOCATOR, Launch, new_after};
 pub use crate::platform::starting::{Client, StartError};
-use crate::platform::starting::{Launch, new_after};
 
 pub(crate) const ROBLOX: &str = "RobloxPlayerBeta.exe";
 /// Runs while Roblox updates itself.
@@ -53,6 +54,13 @@ const CLOSE_WITHIN: Duration = Duration::from_secs(5);
 /// How long Windows may take to end a client.
 const END_WITHIN: Duration = Duration::from_secs(1);
 const CHECK_EVERY: Duration = Duration::from_millis(100);
+/// Every client starts one, which only sends reports when it crashes.
+const CRASH_HANDLER: &str = "RobloxCrashHandler.exe";
+/// How long after its start a client loses it. Measured: after 12 seconds it goes on.
+const CRASH_HANDLER_AFTER: Duration = Duration::from_secs(15);
+/// How often it is looked for, in case the client takes long to start.
+const CRASH_HANDLER_LOOKS: u32 = 4;
+
 /// The process ids of all Roblox clients, oldest first, but without those that
 /// Roblox started for the tray. None if Windows can't tell.
 pub async fn clients() -> Option<Vec<u32>> {
@@ -115,6 +123,12 @@ pub async fn installer_runs() -> Option<bool> {
 /// The process ids of all programs with this file name, in the order Windows
 /// has them, which is oldest first. `None` if the list isn't complete.
 pub(crate) fn list(name: &str) -> Option<Vec<u32>> {
+    let programs = list_with_parents(name)?.into_iter();
+    Some(programs.map(|(pid, _)| pid).collect())
+}
+
+/// The same, each with the process that started it.
+fn list_with_parents(name: &str) -> Option<Vec<(u32, u32)>> {
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
@@ -130,7 +144,7 @@ pub(crate) fn list(name: &str) -> Option<Vec<u32>> {
         while found.is_ok() {
             let file = entry.szExeFile.split(|&unit| unit == 0).next()?;
             if String::from_utf16_lossy(file).eq_ignore_ascii_case(name) {
-                pids.push(entry.th32ProcessID);
+                pids.push((entry.th32ProcessID, entry.th32ParentProcessID));
             }
             found = Process32NextW(snapshot, &mut entry);
         }
@@ -143,7 +157,8 @@ pub(crate) fn list(name: &str) -> Option<Vec<u32>> {
 ///
 /// Start one at a time: two at once could both get the same process id.
 pub async fn start(launch: &Launch) -> Result<Client, StartError> {
-    let (pid, started) = new_after(list_opened, spawn(&launch.link)).await?;
+    let (pid, started) = new_after(list_opened, spawn(launch)).await?;
+    tokio::spawn(without_crash_handler(pid));
     Ok(Client {
         pid,
         is_direct: pid == started,
@@ -155,7 +170,8 @@ pub async fn start(launch: &Launch) -> Result<Client, StartError> {
 /// Opens the link and takes the program that was started for the client. Several
 /// at once are no problem. Only right if the last one from `start` was direct.
 pub async fn start_directly(launch: &Launch) -> Result<Client, StartError> {
-    let pid = spawn(&launch.link).await.ok_or(StartError::NotInstalled)?;
+    let pid = spawn(launch).await.ok_or(StartError::NotInstalled)?;
+    tokio::spawn(without_crash_handler(pid));
     Ok(Client {
         pid,
         is_direct: true,
@@ -165,14 +181,43 @@ pub async fn start_directly(launch: &Launch) -> Result<Client, StartError> {
 }
 
 /// Gives the process id of Roblox's program.
-async fn spawn(link: &Secret) -> Option<u32> {
+async fn spawn(launch: &Launch) -> Option<u32> {
     let local = env::var_os("LOCALAPPDATA")?;
-    let link = link.clone();
+    let (link, one_core) = (launch.link.clone(), launch.one_core);
     let spawning = spawn_blocking(move || {
         let mut command = command(Path::new(&local), &link)?;
-        command.spawn().ok().map(|started| started.id())
+        let started = command.spawn().ok()?;
+        if one_core {
+            // Before it has looked how many there are.
+            cores::keep_on_one(HANDLE(started.as_raw_handle()));
+        }
+        Some(started.id())
     });
     spawning.await.ok().flatten()
+}
+
+/// Ends the crash handler of this client, which only needs memory.
+async fn without_crash_handler(client: u32) {
+    for _ in 0..CRASH_HANDLER_LOOKS {
+        sleep(CRASH_HANDLER_AFTER).await;
+        let end = spawn_blocking(move || end_started_by(client, CRASH_HANDLER));
+        if end.await.unwrap_or(true) {
+            return;
+        }
+    }
+}
+
+/// Ends the programs with this file name that the process has started. False if there
+/// are none.
+fn end_started_by(parent: u32, name: &str) -> bool {
+    let mut programs = list_with_parents(name).unwrap_or_default();
+    programs.retain(|&(_, started_by)| started_by == parent);
+    for &(pid, _) in &programs {
+        if let Some(program) = Process::open(pid, name, PROCESS_TERMINATE) {
+            program.end();
+        }
+    }
+    !programs.is_empty()
 }
 
 /// The folder of the Roblox that `start` opens.
@@ -201,7 +246,7 @@ fn version_folder(local: &Path) -> Option<PathBuf> {
 /// link, so never print it.
 fn command(local: &Path, link: &Secret) -> Option<Command> {
     let mut command = quiet(newest_roblox(local)?);
-    command.arg(link.expose());
+    command.arg(link.expose()).env(ALLOCATOR.0, ALLOCATOR.1);
     Some(command)
 }
 
@@ -433,6 +478,20 @@ mod tests {
         "--ignored",
     ];
     const CLOSED_ITSELF: i32 = 7;
+
+    #[test]
+    fn only_what_a_client_started_itself_is_ended_with_it() {
+        const NAME: &str = "PING.EXE";
+        let mut child = Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(!end_started_by(child.id(), NAME));
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(end_started_by(std::process::id(), NAME));
+        assert_eq!(child.wait().unwrap().code(), Some(1));
+    }
 
     #[test]
     fn sees_a_player_that_was_just_installed() {

@@ -510,6 +510,7 @@ fn launch(user_id: u64) -> Launch {
             muted: true,
             save_ram: false,
         },
+        one_core: false,
     }
 }
 

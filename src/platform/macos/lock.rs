@@ -1,6 +1,8 @@
 //! Nothing keeps a second Roblox from opening on macOS as long as its program is
 //! started directly, see `processes`. So there is no lock to take, unlike on Windows.
 
+use std::path::Path;
+
 use tokio::sync::watch;
 
 use crate::platform::LockState;
@@ -21,4 +23,15 @@ impl Lock {
     pub fn changes(&self) -> watch::Receiver<LockState> {
         self.state.subscribe()
     }
+}
+
+/// Nobody has seen accounts get mixed up on macOS, and there no file can be kept from
+/// others anyway.
+#[derive(Default)]
+pub struct LoginFile;
+
+impl LoginFile {
+    pub fn hold(&mut self, _: &Path) {}
+
+    pub fn let_go(&mut self) {}
 }

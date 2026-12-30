@@ -21,7 +21,15 @@ pub struct Launch {
     pub link: Secret,
     /// How its files should be. Only looked at with `OWN_FILES`.
     pub files: light::Start,
+    /// It runs on a single processor core. Only looked at with `ABILITIES.one_core`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub one_core: bool,
 }
+
+/// Lets the allocator that Roblox brings along (mimalloc) reserve memory only once it is
+/// used. Measured on Windows: 55 to 60 MB less for each client.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(super) const ALLOCATOR: (&str, &str) = ("MIMALLOC_PAGE_COMMIT_ON_DEMAND", "1");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartError {

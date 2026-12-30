@@ -835,6 +835,7 @@ fn apply<S: Starter + 'static>(sessions: &Sessions<S>, settings: &Settings) {
     let ram_limit = settings.ram_limit.filter(|_| ABILITIES.ram_limit);
     let ram_limit = ram_limit.map(|mb| u64::from(mb) * 1024 * 1024);
     sessions.set_ram_limit(ram_limit);
+    sessions.set_one_core(settings.one_core && ABILITIES.one_core);
 }
 
 #[cfg(test)]
@@ -931,7 +932,9 @@ mod tests {
             match action {
                 Action::Hide => clients.hidden.insert(handle),
                 Action::Show | Action::PutBack => clients.hidden.remove(&handle),
-                Action::Trim { .. } | Action::LimitRam(_) => false,
+                Action::Trim { .. } | Action::LimitRam(_) | Action::OneCore(_) | Action::Flush => {
+                    false
+                }
             };
         }
 

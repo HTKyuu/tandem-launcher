@@ -1,6 +1,9 @@
 //! Roblox allows one window by taking a named mutex. The launcher takes it
 //! first and keeps it, so several clients can run side by side.
 
+use std::fs::{File, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -68,6 +71,28 @@ impl Lock {
     }
 }
 
+/// Keeps all clients away from the file with the login that they share. From the sixth
+/// account on, one that joins another game would take the login from there, and that is
+/// the one of the account that started last. Without it each stays with its own.
+#[derive(Default)]
+pub struct LoginFile(Option<File>);
+
+impl LoginFile {
+    /// Has to be called again and again while clients run: the file may not be there
+    /// yet, or a client may just have it open. Never reads what is in it.
+    pub fn hold(&mut self, roblox: &Path) {
+        if self.0.is_none() {
+            let file = roblox.join("LocalStorage/RobloxCookies.dat");
+            // Nobody else can open it as long as this is open.
+            self.0 = OpenOptions::new().read(true).share_mode(0).open(file).ok();
+        }
+    }
+
+    pub fn let_go(&mut self) {
+        self.0 = None;
+    }
+}
+
 /// Creates the mutex with this thread as owner. False if it already exists.
 fn try_take(name: &HSTRING) -> bool {
     // SAFETY: `name` outlives the call, and GetLastError is read right after it.
@@ -87,6 +112,7 @@ fn try_take(name: &HSTRING) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -170,6 +196,31 @@ mod tests {
         });
 
         assert_eq!(*lock.state.borrow(), LockState::Held);
+    }
+
+    #[test]
+    fn nobody_gets_at_the_login_while_it_is_held() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("LocalStorage/RobloxCookies.dat");
+        let mut login = LoginFile::default();
+        // Not there yet.
+        login.hold(folder.path());
+        fs::create_dir(file.parent().unwrap()).unwrap();
+        fs::write(&file, "of the first one").unwrap();
+
+        // A client has it open just now.
+        let other = File::open(&file).unwrap();
+        login.hold(folder.path());
+        drop(other);
+        fs::write(&file, "still possible").unwrap();
+
+        login.hold(folder.path());
+        assert!(fs::read(&file).is_err());
+        assert!(fs::write(&file, "of the last one").is_err());
+        assert!(fs::remove_file(&file).is_err());
+
+        login.let_go();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "still possible");
     }
 
     #[test]
