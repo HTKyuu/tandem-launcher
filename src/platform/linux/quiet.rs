@@ -5,7 +5,7 @@ pub use super::memory::{merging_hint, ram_limit_hint};
 use super::processes::{Process, find, pids_of};
 use super::runtimes::Kind;
 use super::x11::{self, Window};
-use super::{folders, memory, tree};
+use super::{cores, folders, memory, tree};
 use crate::IDENTIFIER;
 use crate::platform::WindowSize;
 use crate::platform::unix::hidden::{self, Hidden};
@@ -36,6 +36,7 @@ impl Client {
     /// Undoes all of it and brings the window to the front.
     pub fn show(&self) {
         memory::limit(self.process, None);
+        cores::give_all(self.process);
         let windows = self.windows();
         self.put_on_screen(&windows);
         if let Some(main) = windows.first() {
@@ -46,6 +47,7 @@ impl Client {
     /// Undoes `hide`, but leaves the person in the window they are in.
     pub fn put_back(&self) {
         memory::limit(self.process, None);
+        cores::give_all(self.process);
         let windows = self.windows();
         if self.put_on_screen(&windows)
             && let Some(main) = windows.first()
@@ -79,8 +81,13 @@ impl Client {
         memory::limit(self.process, most);
     }
 
-    /// Not here, see `ABILITIES`.
-    pub fn one_core(&self, _on: bool) {}
+    /// Runs on a single processor core, or on all again. Showing it gives it all too.
+    pub fn one_core(&self, on: bool) {
+        match on {
+            true => cores::keep_on_one(self.process),
+            false => cores::give_all(self.process),
+        }
+    }
 
     pub fn window_size(&self) -> Option<WindowSize> {
         let area = self.windows().first()?.area;

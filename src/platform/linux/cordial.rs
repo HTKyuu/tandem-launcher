@@ -103,7 +103,7 @@ pub(super) fn open(launch: &Launch) -> Result<Opened, StartError> {
         command = in_own_group(command);
     }
     Ok(Opened {
-        child: spawn(command)?,
+        child: spawn(command, launch.one_core)?,
         kind: Kind::Cordial,
         logs: vec![app_data(&profile).join("logs")],
         first: (!is_known).then_some(LOG_IN),

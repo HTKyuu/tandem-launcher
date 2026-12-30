@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 use super::flatpak::{Sandbox, Scope, files_of, sandboxes, user_folder};
 use super::network::{self, Way};
 use super::runtimes::{Kind, Opened, UNKNOWN};
-use super::{folders, memory, private_folder, processes, tree};
+use super::{cores, folders, memory, private_folder, processes, tree};
 use crate::IDENTIFIER;
 use crate::light::{Light, POTATO};
 use crate::platform::RuntimeState;
@@ -106,7 +106,7 @@ pub(super) fn open(launch: &Launch) -> Result<Opened, StartError> {
     if env::var_os("XAUTHORITY").is_none() && keys.is_file() {
         command.env("XAUTHORITY", keys);
     }
-    let mut child = spawn(command)?;
+    let mut child = spawn(command, launch.one_core)?;
     let network = match way.map(|way| way.connect(child.id())).transpose() {
         Ok(network) => network,
         Err(error) => {
@@ -127,13 +127,19 @@ pub(super) fn open(launch: &Launch) -> Result<Opened, StartError> {
     })
 }
 
-/// Both without anything to read or write: it would end up in the launcher's.
-pub(super) fn spawn(mut command: Command) -> Result<std::process::Child, StartError> {
+/// Without anything to read or write: it would end up in the launcher's.
+pub(super) fn spawn(
+    mut command: Command,
+    one_core: bool,
+) -> Result<std::process::Child, StartError> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     memory::with_less(&mut command);
+    if one_core {
+        cores::start_on_one(&mut command);
+    }
     command.spawn().map_err(|_| StartError::NotInstalled)
 }
 

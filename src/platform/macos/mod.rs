@@ -32,6 +32,7 @@ pub const ABILITIES: Abilities = Abilities {
     // root), and no app can have the memory of another one compressed or swapped.
     ram_limit: false,
     // macOS decides itself where a program runs.
+    // macOS has nothing for that. With an Apple chip it even ignores the hints.
     one_core: false,
     save_ram: true,
     // No app may make the window of another one see-through.

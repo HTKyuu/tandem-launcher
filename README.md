@@ -94,11 +94,11 @@ On Windows every account needs less memory, also a shown one:
 - **Its allocator reserves less**, with a variable that only this Roblox gets. That is about 55 MB, measured on Roblox's home screen.
 - **It has no crash handler.** Roblox starts a second program for each account that only reports crashes, and needs about 24 MB. The launcher ends it after 15 seconds. So Roblox gets no reports of crashes from accounts you start here.
 
-An account that starts hidden needs less of your computer. On a Mac there are the FPS cap and *Save RAM on macOS*, on Linux the FPS cap and the RAM limit. On Linux nothing has to be put back afterwards, because each account has its own files.
+An account that starts hidden needs less of your computer. On a Mac there are the FPS cap and *Save RAM on macOS*, on Linux the FPS cap, the RAM limit and *One CPU core per account*. On Linux nothing has to be put back afterwards, because each account has its own files.
 
 - **It has an FPS cap**, 15 unless you choose 30 or 60 in **Settings**. For this the launcher changes `FramerateCap` in Roblox's own `GlobalBasicSettings_….xml`. On a Mac that file is in `~/Library/Roblox`.
 - **It has a RAM limit (Windows and Linux)**, 150 MB unless you choose another one or *Off*. This one isn't in a file. It ends when you show the window. On Linux the launcher asks the system from time to time to move what the account uses least to the swap. If it needs more, it gets it, and is above the limit for a while. Nothing is moved when less than a quarter of the swap is free.
-- **It can stay on one processor core (Windows)**, with *One CPU core per account* in **Settings**. It is off by default. It then loads slower and leaves the other cores to your game, and Windows reserves about 40 MB less for it. Several accounts share a core if there are more accounts than cores. It ends when you show the window.
+- **It can stay on one processor core (Windows and Linux)**, with *One CPU core per account* in **Settings**. It is off by default. It then loads slower and leaves the other cores to your game, and Windows reserves about 40 MB less for it. On Linux that wasn't measured. Several accounts share a core if there are more accounts than cores. It ends when you show the window.
 - **It saves RAM (Mac)**, unless you turn off *Save RAM on macOS* in **Settings**. This one counts for shown accounts too. It then draws with a lower resolution and opens with the smallest window Roblox has, 800x600. macOS also gets back at once what it doesn't need anymore. For the window the launcher changes `StartScreenSize`, `StartMaximized` and `Fullscreen` in Roblox's own `GlobalBasicSettings_….xml`. The others are switches that only count for this start.
 
 *Roblox sound* in **Settings** uses the second file too, for hidden and shown accounts. *Potato graphics* writes its flags into the first one, on a Mac in `Roblox.app/Contents/MacOS`.
@@ -125,7 +125,7 @@ The Mac version is the same app with the same window. This is what differs:
 | FPS cap for hidden accounts | yes | yes |
 | *Potato graphics* | yes | yes, with your permission |
 | RAM limit for hidden accounts | yes | no, macOS lets no app limit another one. *Save RAM on macOS* is there instead |
-| One processor core for hidden accounts | yes | no, macOS decides that itself |
+| One processor core for hidden accounts | yes | no, macOS lets nobody choose that |
 | Vulkan | yes | no, Roblox uses Metal there |
 | Automations | yes | yes, with your permission. Hidden windows show up for a moment |
 | Processor and memory use | yes | yes |
@@ -153,6 +153,7 @@ The Linux version is the same app with the same window. Roblox runs in Sober, Co
 | Automations | on X11. Wayland lets no app press keys in another one | the same | the same |
 | FPS cap for hidden accounts, *Potato graphics*, *Roblox sound* | yes. The first start of an account can still have sound | the same | the same |
 | RAM limit | yes, but not as strict as on Windows. It needs swap and Linux 5.19 or newer with systemd | the same | the same |
+| *One CPU core per account* | yes, for hidden accounts | the same | the same |
 | Graphics use | with drivers that tell it: AMD, Intel, NVIDIA | the same | the same |
 
 Good to know:

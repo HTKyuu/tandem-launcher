@@ -276,7 +276,7 @@ impl Runtime {
             command = in_own_group(command);
         }
         Ok(Opened {
-            child: spawn(command)?,
+            child: spawn(command, launch.one_core)?,
             kind: self.kind,
             logs: vec![its.app_data().join("logs")],
             first: (!is_known).then_some(self.log_in),

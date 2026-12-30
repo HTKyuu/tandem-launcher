@@ -5,6 +5,7 @@
 pub mod camera;
 mod cards;
 mod cordial;
+mod cores;
 pub mod drawing;
 mod flatpak;
 pub mod folders;
@@ -43,7 +44,7 @@ pub const ABILITIES: Abilities = Abilities {
     vulkan: false,
     // With swap and systemd, see `memory`. Otherwise the settings say what is missing.
     ram_limit: true,
-    one_core: false,
+    one_core: true,
     save_ram: false,
     // Nobody can make a window see-through for others everywhere.
     unseen_visits: false,
